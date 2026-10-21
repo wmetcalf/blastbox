@@ -54,7 +54,8 @@ def main() -> None:
         os.getgid(),
     )
 
-    control = VsockWarmControl(input_dir=INPUT_DIR, output_dir=OUTPUT_DIR)
+    control = VsockWarmControl(input_dir=INPUT_DIR, output_dir=OUTPUT_DIR,
+                              retire_when_idle=False)
     # The warm/snapshot tier sets BLASTBOX_WARM_IDLE_TIMEOUT_S high (the HOST reaps
     # idle slots): a snapshot-restored guest must NOT self-retire while it sits warm
     # in the pool. The cold tier keeps the modest default. (The guest clock can also

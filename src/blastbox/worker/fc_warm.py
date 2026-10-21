@@ -89,12 +89,18 @@ class VsockWarmControl:
         listener: "socket.socket | None" = None,
         listener_factory: ListenerFactory = _default_vsock_listener,
         ready_socket_factory: Callable[[], "socket.socket"] = _default_vsock_factory,
+        retire_when_idle: bool = True,
     ) -> None:
         self._input_dir = Path(input_dir)
         self._output_dir = Path(output_dir)
         self._ready_port = ready_port
         self._max_input = max_input_bytes
         self._ready_factory = ready_socket_factory
+        # Snapshot pools own slot retirement. Their PID 1 remains alive after the
+        # worker returns, so self-retirement otherwise leaves a live VM with no
+        # consumer for its job socket. Keep waiting until the host assigns/reaps it.
+        # The accepted connection still has the bounded read deadline below.
+        self._retire_when_idle = retire_when_idle
         # Bind the job listener NOW — before signal_ready — so a host connect that
         # races just after READY still finds a listener (listen backlog queues it).
         self._listener = listener if listener is not None else listener_factory(job_port)
@@ -125,7 +131,7 @@ class VsockWarmControl:
             except (TimeoutError, socket.timeout):
                 # Per-tick accept timeout (or a restore jump just reset us): only a
                 # genuinely elapsed idle deadline retires the slot.
-                if idle.expired():
+                if self._retire_when_idle and idle.expired():
                     raise WarmTimeout(
                         f"no job arrived within {timeout_s}s idle timeout"
                     ) from None

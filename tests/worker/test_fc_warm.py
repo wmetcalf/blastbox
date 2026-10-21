@@ -393,3 +393,29 @@ def test_a_guest_that_cannot_ack_refuses_the_job(tmp_path):
 
     with pytest.raises(WarmTimeout, match="acknowledge"):
         guest.wait_for_go(timeout_s=5.0)
+
+
+def test_host_managed_idle_keeps_listener_after_idle_deadline(tmp_path, monkeypatch):
+    """An idle guest must not become a live VM with a dead job listener."""
+    import blastbox.worker.fc_warm as fc
+    host_end, guest_end = socket.socketpair()
+    class IdleThenJob(_FakeListener):
+        def __init__(self, conn):
+            super().__init__(conn)
+            self.idle_polls = 3
+        def accept(self):
+            if self.idle_polls:
+                self.idle_polls -= 1
+                raise TimeoutError('idle')
+            return super().accept()
+    monkeypatch.setattr(fc._RestoreAwareDeadline, 'expired', lambda self: True)
+    src = tmp_path / 'sample';src.write_bytes(b'late job')
+    output = tmp_path / 'out';output.mkdir()
+    host = VsockHostWarmControl(tmp_path / 'u', connect_fn=lambda: host_end)
+    guest = VsockWarmControl(tmp_path / 'in', output, listener=IdleThenJob(guest_end),
+                            retire_when_idle=False)
+    host.signal_go(WarmJobSpec(input_path=src, output_dir=output, params={}))
+    spec = guest.wait_for_go(timeout_s=1)
+    assert spec.input_path.read_bytes() == b'late job'
+    guest.signal_done(status='ok')
+    assert host.wait_for_done(timeout_s=1) == 'ok'
