@@ -1336,6 +1336,7 @@ class TestSignalGoStreaming:
         off += hlen
         # `ack` asks the guest to confirm it HAS the job before it starts work -- the only signal
         # that separates a wedged warm base from a document that hangs a healthy one.
+        assert type(header.pop("host_time")) is float
         assert header == {"filename": "in.docx", "params": {"a": "b"}, "ack": True}
         # Frame 2: the streamed body, wire-identical to send_frame(sock, body).
         (blen,) = struct.unpack(">Q", data[off : off + 8])

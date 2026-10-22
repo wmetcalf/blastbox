@@ -409,8 +409,10 @@ def test_host_managed_idle_keeps_listener_after_idle_deadline(tmp_path, monkeypa
                 raise TimeoutError('idle')
             return super().accept()
     monkeypatch.setattr(fc._RestoreAwareDeadline, 'expired', lambda self: True)
-    src = tmp_path / 'sample';src.write_bytes(b'late job')
-    output = tmp_path / 'out';output.mkdir()
+    src = tmp_path / 'sample'
+    src.write_bytes(b'late job')
+    output = tmp_path / 'out'
+    output.mkdir()
     host = VsockHostWarmControl(tmp_path / 'u', connect_fn=lambda: host_end)
     guest = VsockWarmControl(tmp_path / 'in', output, listener=IdleThenJob(guest_end),
                             retire_when_idle=False)
@@ -419,3 +421,61 @@ def test_host_managed_idle_keeps_listener_after_idle_deadline(tmp_path, monkeypa
     assert spec.input_path.read_bytes() == b'late job'
     guest.signal_done(status='ok')
     assert host.wait_for_done(timeout_s=1) == 'ok'
+
+
+def test_host_clock_is_corrected_before_guest_receives_document(tmp_path, monkeypatch):
+    import time
+    from blastbox.worker.fc_guest import send_frame
+    from blastbox.worker import fc_warm
+    host_end, guest_end = socket.socketpair()
+    target = time.time() + 21600
+    calls = []
+    monkeypatch.setattr(fc_warm.time, 'clock_settime', lambda clock, value: calls.append((clock,value)))
+    guest = VsockWarmControl(tmp_path/'in', tmp_path/'out', listener=_FakeListener(guest_end))
+    send_frame(host_end, json.dumps({'filename':'sample.bin','host_time':target}).encode())
+    send_frame(host_end, b'untrusted')
+    try:
+        spec = guest.wait_for_go(timeout_s=5)
+        assert calls == [(time.CLOCK_REALTIME,target)]
+        assert spec.input_path.read_bytes() == b'untrusted'
+        assert 'host_time' not in spec.params
+    finally:
+        host_end.close()
+        guest_end.close()
+
+
+@pytest.mark.parametrize('value', [True,'1792635000',float('nan'),float('inf'),0,-1,1e100])
+def test_invalid_host_clock_refuses_job(tmp_path, monkeypatch, value):
+    from blastbox.worker.fc_guest import send_frame
+    from blastbox.worker import fc_warm
+    host_end, guest_end = socket.socketpair()
+    monkeypatch.setattr(fc_warm.time, 'clock_settime', lambda *_: pytest.fail('invalid clock applied'))
+    guest = VsockWarmControl(tmp_path/'in',tmp_path/'out',listener=_FakeListener(guest_end))
+    send_frame(host_end,json.dumps({'filename':'sample.bin','host_time':value}).encode())
+    send_frame(host_end,b'untrusted')
+    try:
+        with pytest.raises(WarmTimeout,match='host clock'):
+            guest.wait_for_go(timeout_s=5)
+        assert not (tmp_path/'in'/'sample.bin').exists()
+    finally:
+        host_end.close()
+        guest_end.close()
+
+
+def test_host_clock_permission_failure_refuses_job(tmp_path, monkeypatch):
+    import time
+    from blastbox.worker.fc_guest import send_frame
+    from blastbox.worker import fc_warm
+    host_end, guest_end=socket.socketpair()
+    def denied(*_):raise PermissionError('clock denied')
+    monkeypatch.setattr(fc_warm.time,'clock_settime',denied)
+    guest=VsockWarmControl(tmp_path/'in',tmp_path/'out',listener=_FakeListener(guest_end))
+    send_frame(host_end,json.dumps({'filename':'sample.bin','host_time':time.time()+21600}).encode())
+    send_frame(host_end,b'untrusted')
+    try:
+        with pytest.raises(WarmTimeout,match='clock denied'):
+            guest.wait_for_go(timeout_s=5)
+        assert not (tmp_path/'in'/'sample.bin').exists()
+    finally:
+        host_end.close()
+        guest_end.close()

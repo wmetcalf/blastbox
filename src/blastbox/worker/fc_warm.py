@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import socket
 import time
@@ -150,6 +151,17 @@ class VsockWarmControl:
                 # AttributeError (NOT caught below) — validate the shape so it fails cleanly.
                 raise ValueError("warm job header must be a JSON object")
             header: dict[str, Any] = header_obj
+            # Snapshot clocks can lag hours behind the host. Sync before reading
+            # untrusted input so TLS and document-date checks use current UTC.
+            # This control field is host-generated, never an engine parameter.
+            if "host_time" in header:
+                host_time = header["host_time"]
+                if (type(host_time) not in (int, float)
+                        or not 946684800 <= host_time <= 4102444800 or not math.isfinite(host_time)):
+                    raise ValueError("invalid host clock timestamp")
+                if abs(time.time() - host_time) > 1.0:
+                    time.clock_settime(time.CLOCK_REALTIME, host_time)
+                    _log.info("fc_warm.host_clock synchronized")
             input_bytes = recv_frame(conn, max_len=self._max_input, deadline=deadline)
         except (OSError, ValueError, ConnectionError) as exc:
             try:
