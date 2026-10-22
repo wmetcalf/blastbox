@@ -59,18 +59,16 @@ ListenerFactory = Callable[[int], "socket.socket"]
 
 def _set_host_clock(value: float) -> None:
     """Use PID 1's one-shot clock service when the guest agent is unprivileged."""
-    try:
-        time.clock_settime(time.CLOCK_REALTIME, value)
-    except PermissionError:
-        path = "/tmp/blastbox-clock.sock"
-        if not Path(path).exists():
-            raise
+    path = "/tmp/blastbox-clock.sock"
+    if Path(path).exists():
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as clock:
             clock.settimeout(5)
             clock.connect(path)
             clock.sendall(struct.pack("!d", value))
             if clock.recv(16) != b"OK":
                 raise ValueError("guest host clock service refused synchronization")
+    else:
+        time.clock_settime(time.CLOCK_REALTIME, value)
 
 
 def _default_vsock_listener(port: int) -> "socket.socket":

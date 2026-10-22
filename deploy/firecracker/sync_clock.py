@@ -31,12 +31,16 @@ def synchronize(conn: socket.socket) -> None:
 
 
 def main(user: str) -> None:
-    account = pwd.getpwnam(user)
+    if user.isdecimal():
+        uid = gid = int(user)
+    else:
+        account = pwd.getpwnam(user)
+        uid, gid = account.pw_uid, account.pw_gid
     path = Path(SOCKET_PATH)
     # /tmp was freshly mounted by init. Never replace an unexpected socket.
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         listener.bind(str(path))
-        os.chown(path, account.pw_uid, account.pw_gid)
+        os.chown(path, uid, gid)
         os.chmod(path, 0o600)
         listener.listen(1)
         try:
