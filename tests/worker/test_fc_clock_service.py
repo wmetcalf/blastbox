@@ -51,3 +51,34 @@ def test_nonroot_agent_uses_clock_service_without_forwarding_engine_parameters(m
     monkeypatch.setattr(fc_warm.socket, 'socket', lambda *args: ClockSocket())
     fc_warm._set_host_clock(1792636200.5)
     assert calls == [1792636200.5]
+
+
+def test_numeric_worker_clock_service_exits_after_one_request(tmp_path, monkeypatch):
+    import os
+    import threading
+    import time
+    path = tmp_path/'clock.sock'
+    monkeypatch.setattr(helper, 'SOCKET_PATH', str(path))
+    calls, errors = [], []
+    monkeypatch.setattr(helper.time, 'clock_settime', lambda *args: calls.append(args))
+    monkeypatch.setattr(helper.os, 'chown', lambda p, uid, gid: calls.append(('owner', uid, gid)))
+    def run():
+        try:
+            helper.main('10001')
+        except Exception as exc:
+            errors.append(exc)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if path.exists() and (path.stat().st_mode & 0o777) == 0o600:
+            break
+        time.sleep(.01)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.settimeout(2)
+        client.connect(str(path))
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        client.sendall(struct.pack('!d', 1792636200.5))
+        assert client.recv(16) == b'OK'
+    thread.join(2)
+    assert not thread.is_alive() and not errors and not path.exists()
+    assert calls == [('owner',10001,10001),(helper.time.CLOCK_REALTIME,1792636200.5)]
