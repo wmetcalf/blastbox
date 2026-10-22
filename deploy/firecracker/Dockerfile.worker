@@ -40,6 +40,7 @@ RUN pip install --no-cache-dir /src/blastbox && rm -rf /src
 # Guest agent + engines + PID-1 init. The output-disk mountpoint MUST exist at
 # build time: the root fs boots read-only, so the init cannot mkdir it at runtime.
 COPY deploy/firecracker/run_guest.py /opt/blastbox/run_guest.py
+COPY deploy/firecracker/sync_clock.py /opt/blastbox/sync_clock.py
 COPY deploy/firecracker/engines.py /opt/blastbox/engines.py
 COPY deploy/firecracker/init /init
 RUN chmod +x /init && mkdir -p /mnt/outdisk \

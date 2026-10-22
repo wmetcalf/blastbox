@@ -25,6 +25,7 @@ import logging
 import math
 import os
 import socket
+import struct
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -54,6 +55,22 @@ _VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
 _ACCEPT_POLL_S: float = 1.0
 
 ListenerFactory = Callable[[int], "socket.socket"]
+
+
+def _set_host_clock(value: float) -> None:
+    """Use PID 1's one-shot clock service when the guest agent is unprivileged."""
+    try:
+        time.clock_settime(time.CLOCK_REALTIME, value)
+    except PermissionError:
+        path = "/tmp/blastbox-clock.sock"
+        if not Path(path).exists():
+            raise
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as clock:
+            clock.settimeout(5)
+            clock.connect(path)
+            clock.sendall(struct.pack("!d", value))
+            if clock.recv(16) != b"OK":
+                raise ValueError("guest host clock service refused synchronization")
 
 
 def _default_vsock_listener(port: int) -> "socket.socket":
@@ -159,9 +176,13 @@ class VsockWarmControl:
                 if (type(host_time) not in (int, float)
                         or not 946684800 <= host_time <= 4102444800 or not math.isfinite(host_time)):
                     raise ValueError("invalid host clock timestamp")
-                if abs(time.time() - host_time) > 1.0:
-                    time.clock_settime(time.CLOCK_REALTIME, host_time)
+                if abs(time.time() - host_time) > 1.0 or Path("/tmp/blastbox-clock.sock").exists():
+                    _set_host_clock(host_time)
                     _log.info("fc_warm.host_clock synchronized")
+            elif Path("/tmp/blastbox-clock.sock").exists():
+                # An older host cannot correct the clock, but still retire the
+                # one-shot root service before handing bytes to the engine.
+                _set_host_clock(time.time())
             input_bytes = recv_frame(conn, max_len=self._max_input, deadline=deadline)
         except (OSError, ValueError, ConnectionError) as exc:
             try:

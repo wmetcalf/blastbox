@@ -48,3 +48,19 @@ pytest tests/host/runtime/test_firecracker.py::TestFirecrackerLiveBoot::test_liv
 The job round-trip (GO + input + DONE over vsock, output on `/dev/vdb`) is the
 documented follow-on; it reuses this same vsock channel and the slot the agent
 already holds.
+
+### Restored guest wall clocks
+
+The host includes its current UTC epoch in the vsock job header. Before reading
+input bytes, the guest corrects its realtime clock; monotonic job deadlines are
+unchanged. This prevents old snapshots from producing stale report timestamps,
+false future-document-date indicators, or TLS clock errors.
+
+The guest init starts `/opt/blastbox/sync_clock.py` as a one-shot service. Its Unix
+socket is owned by the worker UID with mode 0600. It accepts one bounded binary
+timestamp, sets only CLOCK_REALTIME, acknowledges, removes its socket, and exits.
+The engine remains non-root; no setuid program or process capability is added.
+Package the new init, service, and `fc_warm.py` together with the host transport.
+A missing/failed clock service refuses a skewed-clock job before engine execution.
+Older hosts omit the timestamp, so mixed-version deployments cannot claim clock
+correction until both host and guest have been upgraded.

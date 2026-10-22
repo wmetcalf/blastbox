@@ -47,6 +47,10 @@ chown "$DROP_USER:$DROP_USER" /mnt/outdisk 2>/dev/null \
 # starts. The cold --convert-to path uses no socket, hence this was never needed.
 ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true
 
+# A restored snapshot needs current UTC before TLS and document date checks.
+# Only this one-shot service stays root; the worker and engine remain non-root.
+python3 /opt/blastbox/sync_clock.py "$DROP_USER" > /dev/console 2>&1 &
+
 echo "blastbox-fc-guest: init up, dropping to $DROP_USER" > /dev/console 2>/dev/null
 
 # Drop privileges and exec the agent. stdout/stderr (opened here as root) are
