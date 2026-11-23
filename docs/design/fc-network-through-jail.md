@@ -370,6 +370,15 @@ The fc-netd ledger code stays on its branch and is not landed.
   Its recovery semantics survive as jail lifecycle rules.
 - Offline FC and every non-upgraded dispatcher behave exactly as they do now.
 
+## Known pre-existing violation (outside this series)
+
+Will's rule (blastbox never writes the host firewall) is not yet true repo-wide. `main` still
+carries host iptables writers outside the Firecracker path: `host/egress.py` (BB-WG-* chains),
+`host/netwire.py` and `host/netd.py` (cold-tier egress wiring). This series adds none and its
+preflight guard (`fc-net`) looks only for Firecracker objects (`bbu*`, `BFC*`/`bfc*`, `BBVM_*`);
+it does not see `ip rule` / table-200 policy routes either. Re-homing the cold-tier writers is a
+separate decision for Will.
+
 ## Open questions for Will
 
 1. Exits: may the mail Tor/VPN exits move into gateway containers (needed for the jailed path)?
