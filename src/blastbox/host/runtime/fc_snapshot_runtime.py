@@ -113,7 +113,10 @@ class SnapshotSlotRuntime:
         settle_s: float = 1.0,
         ack_capable: "AckCapability | None" = None,
         clock: Callable[[], float] = time.monotonic,
+        jailed: bool = False,
     ) -> None:
+        #: net/1 needs the jail helper (U3): an unjailed pool never answers supports_net_policy.
+        self._jailed = jailed
         # Shared with every VsockHostWarmControl handed out (see host_warm_control) AND with the
         # base-build ready listener, which is the only place the advertisement is visible in
         # snapshot mode -- restored guests never signal readiness again.
@@ -278,11 +281,84 @@ class SnapshotSlotRuntime:
         if callable(present):
             # The FC handle answers for itself: a jailed microVM's socket is only visible to
             # the jail helper.
-            return bool(present())
-        try:
-            return Path(handle.vsock_uds).exists()  # type: ignore[attr-defined]
-        except OSError:
+            ready = bool(present())
+        else:
+            try:
+                ready = Path(handle.vsock_uds).exists()  # type: ignore[attr-defined]
+            except OSError:
+                ready = False
+        if ready and self._net_uplink():
+            # A networked pool's slot is usable only once its guest network helper answered:
+            # an egress job is never sent into a guest that cannot be configured.
+            if not getattr(handle, "network_capable", None):
+                from blastbox.host.runtime.fc_guest_net import probe_guest_network
+
+                connect = getattr(handle, "connect_vsock", None)
+                handle.network_capable = bool(  # type: ignore[attr-defined]
+                    callable(connect) and probe_guest_network(connect))
+            return bool(getattr(handle, "network_capable", False))
+        return ready
+
+    # ------------------------------------------------------------------
+    # net/1: networked warm restores (docs/design/fc-network-through-jail.md)
+    # ------------------------------------------------------------------
+
+    def _net_uplink(self) -> str:
+        """This pool's uplink when it is networked: jailed AND BLASTBOX_FC_NET_UPLINK set."""
+        uplink = str(getattr(self._cfg, "fc_net_uplink", "") or "")
+        return uplink if uplink and self._jailed else ""
+
+    def supports_net_policy(self, personality: Any) -> bool:
+        """Whether an egress job with ``personality`` may take a warm slot here: a jailed pool
+        networked through the uplink the personality names, an exit the guest helper speaks,
+        no inspection, and at least one live slot whose guest helper answered."""
+        from blastbox.host.runtime.fc_guest_net import personality_ok
+
+        if not personality_ok(personality, self._net_uplink()):
             return False
+        with self._lock:
+            handles = list(self._handles.values())
+        for h in handles:
+            if getattr(h, "network_capable", None):
+                try:
+                    if self._proc_alive(h):
+                        return True
+                except Exception:  # noqa: BLE001 - an unreachable helper: not this slot
+                    continue
+        return False
+
+    def configure_network(self, slot: Slot, personality: Any) -> "dict[str, Any]":
+        """Open this slot's network and configure its guest, IN ORDER, before any input:
+        the jail was sealed at restore; ``net_up`` opens the jail's path to the uplink
+        (single attempt, helper-side); then the guest helper is told its lease and must
+        acknowledge. Returns the Safety Label evidence. Any failure raises: the dispatcher
+        fails the job and the slot is recycled dirty -- never retried, never sent input."""
+        from blastbox.host.netpolicy import fc_uplink
+        from blastbox.host.runtime.fc_guest_net import configure_guest_network, personality_ok
+
+        uplink = self._net_uplink()
+        if not personality_ok(personality, uplink):
+            raise RuntimeError(f"personality {personality.name!r} (uplink "
+                               f"{fc_uplink(personality)!r}) cannot run on this pool's uplink "
+                               f"{uplink or 'none'!r}")
+        handle: Any = self._get(slot.slot_id)
+        if handle is None or not getattr(handle, "network_capable", None):
+            raise RuntimeError("slot lacks a verified guest network helper")
+        if getattr(handle, "net_evidence", None) is not None:
+            raise RuntimeError("network already activated for this slot")
+        jnet = getattr(handle, "jail_net", None)
+        if jnet is None or jnet.uplink != uplink:
+            raise RuntimeError("slot was not restored on this pool's uplink")
+        # Marked BEFORE the attempt: a failure part-way must not be retried on this slot.
+        handle.net_evidence = {}
+        up = handle.proc.net_up()
+        config = configure_guest_network(handle.connect_vsock, jnet, personality)
+        evidence = {**up, "policy": personality.name, "exit_driver": personality.exit_driver,
+                    "guest_cidr": config["guest_cidr"], "dns": config["dns"]}
+        handle.net_evidence = evidence
+        _log.info("snapshot.net_up slot_id=%s uplink=%s guest=%s policy=%s", slot.slot_id,
+                  evidence.get("uplink"), evidence["guest_cidr"], personality.name)
+        return evidence
 
     def is_alive(self, slot: Slot) -> "bool | None":
         """True iff the restored Firecracker process is still running; None for a jailed slot
@@ -595,6 +671,22 @@ def select_snapshot_runtime(
         _log.warning("%s Snapshot tier unavailable; falling back to cold FC.", msg)
         return None
 
+    uplink = str(getattr(cfg, "fc_net_uplink", "") or "")
+    if uplink and jail is not None and not (
+            getattr(jail, "supports_net", False) and uplink in getattr(jail, "uplinks", {})):
+        # A networked pool the helper cannot serve: refuse the tier (DECIDED -- a restart of
+        # this dispatcher, not a retry, fixes it), never boot it offline and route egress jobs
+        # into slots with no network.
+        msg = (f"BLASTBOX_FC_NET_UPLINK={uplink}: the jail helper "
+               + ("does not offer net/1 (networked jails); upgrade it"
+                  if not getattr(jail, "supports_net", False) else
+                  f"offers no uplink {uplink!r} (it offers "
+                  f"{', '.join(sorted(getattr(jail, 'uplinks', {}))) or 'none'}); add "
+                  f"--uplink {uplink}=/run/netns/<gateway netns> to it"))
+        if require_available:
+            raise FCUnavailable(msg)
+        _log.error("%s. Snapshot tier unavailable.", msg)
+        return None
     base_dir = Path(cfg.scratch_root)  # type: ignore[attr-defined]
     if jail is not None and resolve_mem_dir() is not None:
         msg = ("BLASTBOX_SNAPSHOT_MEM_DIR / BLASTBOX_SNAPSHOT_MEM_TMPFS cannot apply under the "
@@ -638,4 +730,5 @@ def select_snapshot_runtime(
     # Same knob as the gVisor tier: one shared SnapshotManager, one readiness budget,
     # and neither construction site used to pass one (issue #147).
     manager = SnapshotManager.from_env(base_dir, backend, ack_capable=ack_capable)
-    return SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable)
+    return SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable,
+                               jailed=jail is not None)

@@ -1591,19 +1591,25 @@ class Dispatcher:
                     self._grants_defer_floor = 0
 
         # Try the warm path if a pool is configured. EXCEPTION: an egress personality needs the cold
-        # path's netd netns-wiring + dispatcher network args/labels, which the warm tier can't apply
-        # (warm-tier networking is a future phase) — so an egress job on a warm slot would silently
-        # fail closed. Don't claim a warm slot for it: a warm-only sidecar then requeues it for a
-        # cold dispatcher (existing branch below); a warm+cold dispatcher cold-falls-through. Either
-        # way the job runs WITH egress instead of failing.
+        # path's netd netns-wiring + dispatcher network args/labels, which a warm tier can apply
+        # only when it is a JAILED, networked Firecracker snapshot pool on the uplink the
+        # personality names (net/1, docs/design/fc-network-through-jail.md) -- otherwise an egress
+        # job on a warm slot would silently fail closed. Don't claim a warm slot it cannot use: a
+        # warm-only sidecar then requeues it for a cold dispatcher (existing branch below); a
+        # warm+cold dispatcher cold-falls-through. Either way the job runs WITH egress instead of
+        # failing, and never through a network nobody isolated (unjailed FC refuses, U3).
         if self._pool is not None:
             try:
-                egress = self._resolve_personality(job).exit_driver not in ("none", "drop")
-                if egress:
+                personality = self._resolve_personality(job)
+                egress = personality.exit_driver not in ("none", "drop")
+                net_check = getattr(self._pool, "supports_net_policy", None)
+                warm_egress = bool(egress and callable(net_check) and net_check(personality))
+                if egress and not warm_egress:
                     _log.info("net_policy egress job_id=%s → bypassing warm slot (cold wires egress)",
                               job.job_id)
                 phases = _PhaseTimer(job.job_id)
-                slot = None if egress else self._pool.claim(timeout_s=self._warm_claim_timeout_s)
+                slot = (None if egress and not warm_egress
+                        else self._pool.claim(timeout_s=self._warm_claim_timeout_s))
                 # BEFORE the reservation release below, so a slow claim is billed to the claim
                 # and not to whatever runs next.
                 phases.mark("slot_claim")
@@ -1613,7 +1619,7 @@ class Dispatcher:
                 # double-count against idle_count and needlessly gate peers during the detonation.
                 if warm_reserved:
                     self._release_warm_reservation()
-            if not egress:
+            if not egress or warm_egress:
                 record_warm_claim(hit=slot is not None)
             if slot is not None:
                 # WARM PATH — the slot, not input_path/output_dir, owns I/O dirs.
@@ -2121,6 +2127,29 @@ class Dispatcher:
             job.worker_tier = self._tier
 
             # ------------------------------------------------------------------
+            # Step 2a (net/1): an EGRESS job's slot gets its network now -- the jail helper's
+            # net_up (only after seal) and the guest helper's acknowledged configuration --
+            # before any input reaches the guest. Offline jobs never open it, even on a
+            # networked pool. A failure fails the job; the slot is recycled dirty, never retried.
+            # ------------------------------------------------------------------
+            warm_net_personality = self._resolve_personality(job)
+            if warm_net_personality.exit_driver not in ("none", "drop"):
+                try:
+                    net_evidence = self._pool.configure_network(  # type: ignore[union-attr]
+                        slot, warm_net_personality)
+                except Exception as exc:  # noqa: BLE001 - any failure: no input, no GO
+                    from blastbox.host.runtime.fc_jail import JailError
+
+                    # Only a GUEST that would not take its configuration is evidence against this
+                    # slot; the jail helper's plumbing (or its outage) is the host's.
+                    warm_fault = ("unknown" if isinstance(exc, JailError)
+                                  or getattr(exc, "host_io", False) else "worker")
+                    _log.warning("warm_net_setup_failed job_id=%s: %s", job.job_id, exc)
+                    self._fail_job(job, "warm network policy setup failed")
+                    return
+                _log.info("warm_net_up job_id=%s evidence=%s", job.job_id, net_evidence)
+
+            # ------------------------------------------------------------------
             # Step 2b: Materialise the sample on demand (Finding E1) if this node never
             # spooled it locally -- see the identical comment in _dispatch_inner (cold
             # path). Must run BEFORE staging: the vsock seam reads bytes FROM
@@ -2260,12 +2289,13 @@ class Dispatcher:
             # engine is the wrong lever.
             phases.mark("guest")
             finished_at_ms = _attest.now_ms()
-            # Warm slots never carry egress (an egress personality bypassed the slot in
-            # _dispatch_claimed_job), so this is the resolved none/drop the slot runs under --
-            # resolved from this dispatcher's own registry, same inputs as that routing decision.
-            # Containment is by construction of the local warm runtimes this dispatcher launched:
-            # Firecracker slots are booted with no network interface at all, and gVisor slots get
-            # a fresh, empty network namespace (only loopback) in their OCI spec.
+            # A warm slot carries egress ONLY as a networked jailed Firecracker restore (net/1):
+            # Step 2a opened it through the uplink the personality names, after seal. Every other
+            # warm slot runs the resolved none/drop -- an egress personality bypassed it in
+            # _dispatch_claimed_job -- resolved from this dispatcher's own registry, same inputs
+            # as that routing decision. Containment is by construction of the local warm runtimes
+            # this dispatcher launched: offline Firecracker jails have an empty netns, and gVisor
+            # slots get a fresh, empty network namespace (only loopback) in their OCI spec.
             warm_personality = self._resolve_personality(job)
             # The tier that owns THIS slot: a local cascade routes each slot to a member tier
             # (firecracker / gvisor), and "cascade" names the router, not the sandbox.

@@ -49,11 +49,11 @@ CLOCK_NR_X86_64 = {"clock_settime": 227, "clock_adjtime": 305, "settimeofday": 1
                    "adjtimex": 159}
 
 # Every guest-side module that sets the clock or the guest network. They run as root (the clock
-# service) or as the agent, never as the sandboxed parser. The networked-restore PR appends the
-# guest network helper here.
+# service, the network helper) or as the agent, never as the sandboxed parser.
 GUEST_PRIVILEGED_CALLERS: tuple[Path, ...] = (
     _ROOT / "deploy" / "firecracker" / "sync_clock.py",
     _ROOT / "src" / "blastbox" / "worker" / "fc_warm.py",
+    _ROOT / "src" / "blastbox" / "worker" / "fc_network.py",
 )
 
 # Anything that would route a call through the sandbox layer.
@@ -195,8 +195,6 @@ def test_guest_clock_and_network_callers_never_reach_the_sandbox(path: Path) -> 
 def test_each_guest_caller_still_sets_the_clock_itself(path: Path) -> None:
     """Keeps the placement test honest: if a caller stopped setting the clock (moved the call
     elsewhere), the guard above would pass vacuously, so the call must still be here."""
-    if path.name == "fc_network.py":  # the network helper may not touch the clock
-        pytest.skip("network helper")
     assert "clock_settime" in _referenced_names(ast.parse(path.read_text()))
 
 

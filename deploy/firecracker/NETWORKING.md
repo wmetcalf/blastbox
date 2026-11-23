@@ -1,0 +1,82 @@
+# Networked warm Firecracker restores (net/1 uplinks)
+
+Design: `docs/design/fc-network-through-jail.md`. Offline pools are unchanged: a pool is
+networked only when `BLASTBOX_FC_NET_UPLINK` names an uplink, and only under the jail helper.
+
+## The model
+
+The root jail helper builds each networked restore's network **inside the jail's own network
+namespace**: a persistent `tap0` owned by the jail uid (Firecracker attaches to it) and a veth
+`up0` whose peer `bbu<11 hex>` sits in an **operator-declared uplink**, a gateway container's
+netns bound under `/run/netns`. Each clone gets its own guest /30 lease and /31 link.
+
+```text
+guest eth0 <lease .2/30>  -> tap0 <lease .1/30>              [jail netns bbfcj-<id>]
+  -> up0 <link b/31> == veth == bbu<h11> <link a/31>        [gateway netns of the uplink]
+  -> the gateway's own policy (tor TransPort, wg, an allowlist proxy)
+```
+
+- **No netfilter anywhere, and never the host firewall.** Isolation is the private jail netns,
+  strict `rp_filter` (a spoofed guest source dies on `tap0`), IPv6 disabled, and forwarding off
+  until `net_up`. Policy lives in the gateway image, not in blastbox.
+- **Order per job:** `spawn(restore, net)` -> snapshot load (tap0 down) -> resume -> `seal` ->
+  `net_up` -> the guest helper's acknowledged configuration (vsock 10002) -> GO. `net_up` is
+  accepted only after `seal`, once per jail. Offline jobs on a networked pool never open it.
+- **Generations are pinned** to the uplink their base booted with: a networked generation is
+  never restored offline, an offline one never with a network, and changing
+  `BLASTBOX_FC_NET_UPLINK` rebuilds the base.
+- **Unjailed Firecracker (`BLASTBOX_FC_JAILER=off`) has no networked mode.** With an uplink set it
+  logs a warning, runs offline, and egress jobs take the existing cold/requeue path -- never a
+  network nobody isolated.
+
+## Gateway (operator)
+
+Run the gateway as its own container and bind its netns, e.g.
+`ip netns attach bbgw-mailtor <gateway pid>`. It must:
+
+- route the jails' /30s back through the `bbu*` peers (the helper adds those routes) and apply
+  its exit policy to everything that arrives on `bbu*`;
+- drop sibling-to-sibling forwarding (`iifname "bbu*" oifname "bbu*" drop`), or -- for
+  `kind=proxy-only` -- run with forwarding off and serve only its proxy;
+- answer DNS itself (or redirect it) if the personality names resolvers.
+
+The mail Tor/VPN exits that were host `TransPort` / host `wg0` (policy table 200) move into such
+gateway containers. The jail helper only declares them:
+
+```sh
+--uplink mailtor=/run/netns/bbgw-mailtor,kind=routed,max=16
+--net-pool 10.250.0.0/16 --link-pool 10.251.0.0/16
+```
+
+## Dispatcher
+
+```sh
+BLASTBOX_FC_NET_UPLINK=mailtor                     # this pool's bases boot with the NIC
+BLASTBOX_NETPOLICY_MAILTOR='exit=tor,fc_uplink=mailtor,dns=1.1.1.1'
+BLASTBOX_POOL_WARM_SNAPSHOT=1
+BLASTBOX_DISPATCH_WARM_ONLY=1
+BLASTBOX_ENGINE_EMAIL_RENDER_NETPOLICY=mailtor
+BLASTBOX_ENGINE_EMAIL_RENDER_ALLOWED_RUNTIMES=firecracker
+```
+
+A personality reaches a warm slot only when its `fc_uplink` is the pool's uplink, its exit is one
+the guest helper speaks (`none, drop, tor, openvpn, wireguard`), and it does not ask for
+inspection. The tier refuses to start (decided) when the helper lacks net/1 or the uplink.
+
+## Guest
+
+The rootfs must start `python -m blastbox.worker.fc_network` as root from PID 1, before the
+engine's uid is dropped, with a private root-owned `/run` and a writable resolver. It accepts one
+configuration from the host (vsock CID 2 only) and never runs inside the seccomp'd parser child.
+
+## Verification
+
+`blastbox preflight` (`fc-jailer`, `fc-net`, run as root on the host) checks the helper's offer,
+each uplink's netns and gateway process, proxy-only forwarding, orphaned peers, and READS
+`iptables-save` / `nft list ruleset` to prove no blastbox FC object is in the host firewall.
+
+## Rollback
+
+Unset `BLASTBOX_FC_NET_UPLINK` (the pool rebuilds an offline base) or drop the uplink from the
+helper; the helper deletes its `bbu*` peers as each jail goes and sweeps leftovers when it starts.
+Nothing on the host firewall or routing tables is touched in either direction.

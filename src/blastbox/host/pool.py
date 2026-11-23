@@ -1832,6 +1832,19 @@ class WarmPool:
     # Properties
     # ------------------------------------------------------------------
 
+    def supports_net_policy(self, personality: Any) -> bool:
+        """Whether this pool's runtime can run an egress ``personality`` in a warm slot (net/1:
+        a jailed, networked Firecracker snapshot pool). False for every other runtime."""
+        check = getattr(self._runtime, "supports_net_policy", None)
+        return bool(callable(check) and check(personality))
+
+    def configure_network(self, slot: Slot, personality: Any) -> "dict[str, Any]":
+        """Open ``slot``'s network for ``personality`` before its input is sent (net/1)."""
+        configure = getattr(self._runtime, "configure_network", None)
+        if not callable(configure):
+            raise RuntimeError("warm runtime cannot network a slot")
+        return configure(slot, personality)  # type: ignore[no-any-return]
+
     @property
     def runtime(self) -> SlotRuntime:
         """The slot runtime backing this pool (exposes the warm-path seam the

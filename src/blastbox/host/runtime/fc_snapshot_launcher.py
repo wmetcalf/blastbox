@@ -67,6 +67,8 @@ def api_boot_sequence(
     outdisk_path: str = REL_OUTDISK,
     kernel_path: "str | None" = None,
     rootfs_path: "str | None" = None,
+    network_tap: "str | None" = None,
+    guest_mac: "str | None" = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """The ordered ``(api_path, body)`` PUTs that configure + start a base microVM
     over the API — the API-socket equivalent of the cold ``fc-config.json``.
@@ -77,8 +79,12 @@ def api_boot_sequence(
 
     ``kernel_path`` / ``rootfs_path`` override the host paths for a JAILED microVM, whose
     drives are names inside its chroot (the rootfs then bakes into the snapshot as a relative
-    name, like the outdisk)."""
-    return [
+    name, like the outdisk).
+
+    ``network_tap`` (net/1, jailed only): the base gets ONE NIC backed by the jail's own tap.
+    Every restore of it attaches to its own jail's ``tap0`` under the same name, so no
+    ``network_overrides`` is needed on load."""
+    calls: list[tuple[str, dict[str, Any]]] = [
         (
             "/boot-source",
             {"kernel_image_path": kernel_path or cfg.fc_kernel, "boot_args": _BOOT_ARGS},
@@ -124,6 +130,14 @@ def api_boot_sequence(
         ("/entropy", {}),
         ("/actions", {"action_type": "InstanceStart"}),
     ]
+    if network_tap is not None:
+        from blastbox.host.runtime.fc_guest_net import IFACE_ID
+
+        nic: dict[str, Any] = {"iface_id": IFACE_ID, "host_dev_name": network_tap}
+        if guest_mac is not None:
+            nic["guest_mac"] = guest_mac
+        calls.insert(-1, (f"/network-interfaces/{IFACE_ID}", nic))
+    return calls
 
 
 # Guards every stranded-partials ledger. One lock for all of them: these lists are small,
@@ -209,6 +223,11 @@ class _Handle:
         # Stamped by the launcher before the spawn; read by SnapshotManager to confirm the
         # deferred ACK advertisement once this build's artifact is PUBLISHED.
         self.ack_generation: "int | None" = ack_generation
+        #: net/1: this jail's addressing (fc_jail.JailNet) when it was spawned networked; the
+        #: guest-helper probe result and the net_up evidence, both set once by the runtime.
+        self.jail_net: Any = None
+        self.network_capable: "bool | None" = None
+        self.net_evidence: "dict[str, Any] | None" = None
 
     def wait_ready(self, timeout_s: float) -> None:
         if self._ready_check is not None:
@@ -804,6 +823,26 @@ class FcSnapshotLauncher:
             ack_generation=ack_gen,
         )
 
+    @property
+    def net_uplink(self) -> "str | None":
+        """The uplink this launcher's microVMs are networked through (net/1), or None.
+
+        JAILED ONLY (U3): an unjailed firecracker would open its tap in the dispatcher's own
+        network namespace, which nothing isolates -- so with jailing off an uplink is refused
+        here and the pool stays offline (supports_net_policy() is then False)."""
+        uplink = str(getattr(self._cfg, "fc_net_uplink", "") or "")
+        if not uplink:
+            return None
+        if getattr(self, "_jail", None) is None:
+            if not getattr(self, "_warned_unjailed_net", False):
+                self._warned_unjailed_net = True
+                _log.warning("fc_snapshot.net_unjailed BLASTBOX_FC_NET_UPLINK=%s ignored: "
+                             "networked Firecracker needs the jail helper with net/1; this "
+                             "pool runs OFFLINE and egress jobs take the cold/requeue path",
+                             uplink)
+            return None
+        return uplink
+
     def _jail_assets(self) -> "tuple[str, str, tuple[int, ...]]":
         """(kernel asset, rootfs asset, rootfs identity) registered with the helper."""
         kernel, _ = self._jail.asset("kernel", self._cfg.fc_kernel)
@@ -827,9 +866,14 @@ class FcSnapshotLauncher:
         _retry_pending_destroys()
         ack_gen = self._ack_sampler() if self._ack_sampler is not None else None
         jail_id = new_jail_id()
-        kwargs = dict(mode="boot", outdisk_mib=_DEFAULT_OUTDISK_MIB,
-                      mem_mib=int(self._cfg.fc_mem_mib), vcpus=int(self._cfg.fc_vcpu_count),
-                      ready_listener=True)
+        kwargs: dict[str, Any] = dict(
+            mode="boot", outdisk_mib=_DEFAULT_OUTDISK_MIB, mem_mib=int(self._cfg.fc_mem_mib),
+            vcpus=int(self._cfg.fc_vcpu_count), ready_listener=True)
+        uplink = self.net_uplink
+        if uplink is not None:
+            # The base gets the NIC (its tap only: a base is never net_up'd), and the helper
+            # pins the generation to this uplink at publish.
+            kwargs["net"] = uplink
         try:
             kernel, rootfs, key = self._jail_assets()
             listener = self._jail.spawn(jail_id, kernel=kernel, rootfs=rootfs, **kwargs)
@@ -848,9 +892,16 @@ class FcSnapshotLauncher:
         # A NOMINAL path: nothing is created there. The faux slot the READY waiter builds is
         # rooted at it, but its listener is the one the helper bound inside the jail.
         nominal = self._base_dir / f"base-jail-{jail_id}" / REL_VSOCK
+        jnet = self._jail.last_spawn_net(jail_id) if uplink is not None else None
         try:
-            for path, body in api_boot_sequence(self._cfg, kernel_path=JAIL_KERNEL_PATH,
-                                                rootfs_path=JAIL_ROOTFS_PATH):
+            if uplink is not None and jnet is None:
+                raise SnapshotBuildError("the jail helper returned no network for a networked base")
+            from blastbox.host.runtime.fc_guest_net import JAIL_TAP
+
+            for path, body in api_boot_sequence(
+                    self._cfg, kernel_path=JAIL_KERNEL_PATH, rootfs_path=JAIL_ROOTFS_PATH,
+                    network_tap=JAIL_TAP if jnet is not None else None,
+                    guest_mac=jnet.mac if jnet is not None else None):
                 api.put(path, body)
             proc.seal()
             if self._ready_check_factory is None:
@@ -1019,11 +1070,20 @@ class FcSnapshotLauncher:
         _retry_pending_destroys()
         Path(slot_workdir).mkdir(parents=True, exist_ok=True)
         jail_id = new_jail_id()
+        uplink = self.net_uplink
+        net_kw: dict[str, Any] = {"net": uplink} if uplink is not None else {}
         try:
             self._jail.spawn(jail_id, mode="restore", gen=jail_gen,
                              mem_mib=int(self._cfg.fc_mem_mib),
-                             vcpus=int(self._cfg.fc_vcpu_count))
+                             vcpus=int(self._cfg.fc_vcpu_count), **net_kw)
         except JailError as exc:
+            if exc.code == "bad_request" and "generation net" in exc.detail:
+                # The generation was published for another uplink (or none): the pool's uplink
+                # changed under it. Certain, like unknown_gen: rebuild the base.
+                from blastbox.host.runtime.fc_snapshot import SnapshotStale
+
+                raise SnapshotStale(f"generation {jail_gen} is pinned to another network "
+                                    f"({exc.detail}); rebuilding the base") from exc
             if exc.code == "unknown_gen":
                 # The helper no longer has this generation (it restarted, which kills every jail
                 # and forgets every generation). CERTAIN, not flaky: no later restore of it can
@@ -1034,8 +1094,14 @@ class FcSnapshotLauncher:
                                     "rebuilding the base") from exc
             raise SnapshotError(f"jailed restore spawn failed: {exc}") from exc
         proc = JailedProcess(self._jail, jail_id)
-        return _Handle(proc, proc.api_client(), str(Path(slot_workdir) / REL_VSOCK),
-                       jail=self._jail)
+        handle = _Handle(proc, proc.api_client(), str(Path(slot_workdir) / REL_VSOCK),
+                         jail=self._jail)
+        if uplink is not None:
+            handle.jail_net = self._jail.last_spawn_net(jail_id)
+            if handle.jail_net is None or handle.jail_net.guest_cidr is None:
+                _park_or_destroy(proc)
+                raise SnapshotError("the jail helper returned no lease for a networked restore")
+        return handle
 
     def restore_in(self, slot_workdir: Path, *, outdisk_src: Path | None = None,
                    jail_gen: "str | None" = None):

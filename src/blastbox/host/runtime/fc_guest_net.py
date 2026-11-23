@@ -1,0 +1,115 @@
+"""Host side of a networked warm restore's guest configuration (fc-network/1, vsock 10002).
+
+Design: docs/design/fc-network-through-jail.md. The root jail helper builds the jail's network
+(tap0 + a veth to the operator's gateway netns) and ``net_up`` opens it -- after ``seal``. This
+module then tells the restored guest's root network helper (``blastbox.worker.fc_network``) its
+per-lease address, its gateway (the jail's tap0) and its resolvers, and requires the guest's
+acknowledgement before any job input is sent.
+
+Nothing here touches the host network: policy is the gateway's, addressing is the helper's.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import socket
+import time
+from collections.abc import Callable
+from typing import Any
+
+from blastbox.host.netpolicy import Personality, fc_uplink
+
+#: The guest NIC's Firecracker id. Its host device is the jail's own ``tap0``.
+IFACE_ID = "net0"
+#: The jail's tap, by the helper's fixed name (fc_jail_helper.TAP_NAME).
+JAIL_TAP = "tap0"
+#: Exits the guest helper accepts. Every one is enforced by the uplink's gateway, never the host.
+SUPPORTED = frozenset({"none", "drop", "tor", "openvpn", "wireguard"})
+MAX_FRAME = 4096
+_MAX_RESOLVERS = 3
+
+Connect = Callable[[float], socket.socket]
+
+
+def personality_ok(personality: Personality, uplink: str) -> bool:
+    """Whether ``personality`` may run on a pool whose jails use ``uplink``."""
+    return (bool(uplink) and fc_uplink(personality) == uplink
+            and personality.exit_driver in SUPPORTED and not personality.inspect)
+
+
+def _resolvers(personality: Personality) -> list[str]:
+    raw = personality.config.get("dns", "")
+    names = [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
+    if len(names) > _MAX_RESOLVERS:
+        raise ValueError(f"personality {personality.name}: at most {_MAX_RESOLVERS} resolvers")
+    return [str(ipaddress.IPv4Address(n)) for n in names]
+
+
+def guest_config(net: Any, personality: Personality, *, realtime: float) -> "dict[str, Any]":
+    """The ONE frame the guest helper accepts (exact field set, fc-network/1)."""
+    if net.guest_cidr is None or net.gateway_ipv4 is None:
+        raise ValueError("this jail has no lease (a boot jail is never configured)")
+    return {
+        "version": "fc-network/1",
+        "guest_cidr": net.guest_cidr,
+        "gateway_ipv4": net.gateway_ipv4,
+        "dns": _resolvers(personality),
+        "policy": personality.name,
+        "exit_driver": personality.exit_driver,
+        # The jail helper's net_up succeeded: the only path out is the uplink's gateway, whose
+        # standing policy is the enforcement. Never sent before net_up.
+        "enforced": True,
+        "realtime": realtime,
+    }
+
+
+def _exchange(connect: Connect, payload: bytes, timeout_s: float) -> "bytes | None":
+    """CONNECT to the guest's port 10002 through ``connect`` (the jail helper's vsock UDS) and
+    send one line; return the guest's one-line reply (None when it closed without one)."""
+    from blastbox.worker.fc_network import NETWORK_PORT
+
+    sock = connect(timeout_s)
+    with sock:
+        sock.settimeout(timeout_s)
+        sock.sendall(f"CONNECT {NETWORK_PORT}\n".encode())
+        with sock.makefile("rb") as f:
+            if not f.readline(64).startswith(b"OK "):
+                raise ConnectionError("guest network helper unavailable")
+            sock.sendall(payload + b"\n")
+            line = f.readline(MAX_FRAME + 1)
+    return line or None
+
+
+def probe_guest_network(connect: Connect, timeout_s: float = 0.5) -> bool:
+    """Whether the restored guest runs the fc-network/1 helper (asked once per slot)."""
+    try:
+        line = _exchange(connect, b'{"op":"capabilities"}', timeout_s)
+        return line is not None and json.loads(line) == {"version": "fc-network/1"}
+    except (OSError, ValueError):
+        return False
+
+
+def configure_guest_network(connect: Connect, net: Any, personality: Personality, *,
+                            timeout_s: float = 10.0) -> "dict[str, Any]":
+    """Push the configuration and require the guest's digest acknowledgement. Returns the
+    configuration it acknowledged. Retries only the connection, within ``timeout_s``."""
+    from blastbox.worker.fc_network import config_digest
+
+    config = guest_config(net, personality, realtime=time.time())
+    payload = json.dumps(config).encode()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            line = _exchange(connect, payload, max(0.1, deadline - time.monotonic()))
+            break
+        except (OSError, ConnectionError):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("guest network configuration timed out") from None
+            time.sleep(0.05)
+    try:
+        reply = json.loads(line or b"null")
+    except ValueError:
+        reply = None
+    if reply != {"version": "fc-network/1", "digest": config_digest(config)}:
+        raise RuntimeError("guest did not acknowledge network configuration")
+    return config
