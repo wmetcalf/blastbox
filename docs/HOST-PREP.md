@@ -365,6 +365,37 @@ descriptors, never as paths.
 - **Not jailed:** `blastbox`'s build-time CPU-feature probe (`cpu_probe`) still runs firecracker
   directly; it boots the operator's own image, never a sample.
 
+#### Networked jails (net/1 uplinks)
+
+A jail is offline (an empty netns) unless the dispatcher asks for one of the **uplinks the operator
+declared** on the helper's command line. Design: `docs/design/fc-network-through-jail.md`.
+
+```sh
+--uplink mailtor=/run/netns/bbgw-mailtor[,kind=routed|proxy-only][,max=16]   # repeatable
+--net-pool 10.250.0.0/16    # guest /30 leases (private, /16../28, no overlap with a host route)
+--link-pool 10.251.0.0/16   # jail<->gateway veth /31s (same rules, disjoint from --net-pool)
+--sysctl /usr/sbin/sysctl
+```
+
+An uplink is a **gateway container's network namespace**, bound under `/run/netns` by the operator
+(for example `ip netns attach bbgw-mailtor <gateway pid>`). The gateway image owns ALL policy (tor
+TransPort, wg, an allowlist proxy) and must drop sibling-to-sibling forwarding
+(`iifname "bbu*" oifname "bbu*" drop`) or, for `kind=proxy-only`, run with forwarding off. The
+helper never writes the host's firewall, and writes no netfilter anywhere: for a networked restore
+it creates, INSIDE the jail's own netns, a persistent `tap0` owned by the jail uid and a veth `up0`
+whose peer `bbu<11 hex>` it moves into the gateway netns, with strict `rp_filter`, IPv6 disabled and
+forwarding off until the dispatcher's `net_up` (accepted only after `seal`). In the gateway netns it
+adds only the peer's /31 address, brings it up, and adds the route to that jail's /30.
+
+- The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
+  user namespace; not the host's, the helper's or a jail's). A gateway that is not up yet is not
+  fatal at startup -- spawns on it are refused until it is.
+- Addresses are freed only after the jail's netns is gone AND its gateway-side peer is confirmed
+  absent. At startup the helper deletes `bbu*` peers a previous instance left in each uplink netns,
+  and refuses to start if one will not go. One uplink netns belongs to one helper instance.
+- Unjailed Firecracker (`BLASTBOX_FC_JAILER=off`) has no networked mode: networked FC requires this
+  helper.
+
 Removal: `sudo systemctl disable --now blastbox-fc-jail-helper && sudo rm
 /etc/systemd/system/blastbox-fc-jail-helper.service && sudo rm -r /usr/local/libexec/blastbox
 /srv/blastbox-fc-jail` (the helper removes its network namespaces, `bbfcj-*`, and AppArmor profiles,
