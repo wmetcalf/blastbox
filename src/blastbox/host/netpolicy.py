@@ -105,3 +105,25 @@ def resolve_net_policy(
     if engine_default in registry:
         return registry[engine_default]
     return registry.get("none", NONE)
+
+
+#: A personality's Firecracker uplink: ``BLASTBOX_NETPOLICY_<NAME>='exit=...,fc_uplink=<name>'``
+#: names one of the jail helper's operator-declared uplinks (net/1,
+#: docs/design/fc-network-through-jail.md). The uplink is where the policy is enforced -- a
+#: gateway container's netns -- so the personality only says WHICH gateway a job's microVM uses.
+FC_UPLINK_KEY = "fc_uplink"
+ENV_FC_NET_UPLINK = "BLASTBOX_FC_NET_UPLINK"
+
+
+def fc_uplink(personality: Personality) -> str | None:
+    """The jail-helper uplink a personality routes Firecracker through (None = no FC network)."""
+    name = personality.config.get(FC_UPLINK_KEY, "").strip()
+    return name or None
+
+
+def fc_net_uplinks(env: Mapping[str, str]) -> list[str]:
+    """Every uplink this dispatcher may ask the jail helper for: each personality's
+    ``fc_uplink`` plus ``BLASTBOX_FC_NET_UPLINK`` (comma-separated). Sorted, unique."""
+    names = {u for p in parse_personalities(env).values() if (u := fc_uplink(p))}
+    names |= {x.strip() for x in env.get(ENV_FC_NET_UPLINK, "").split(",") if x.strip()}
+    return sorted(names)

@@ -55,7 +55,7 @@ can show it is down.
 |---|---|---|
 | **docker** (cold) | docker daemon, `runsc` registered as a docker runtime (fail-closed without it) | `docker`, `docker-runsc-runtime`, `runsc-host-root`, `sandbox-confinement` |
 | **gvisor** (warm C/R) | the `runsc` binary with checkpoint/restore (driven directly, no docker; root) | `runsc`, `gvisor-rootfs`, `gvisor-rootless`, `gvisor-userns` (when opted in), `snapshot-age`, `runsc-host-root`, `sandbox-confinement` |
-| **firecracker** (warm/cold) | the Firecracker jail helper (default; it needs `/dev/kvm` and `firecracker` ≥ 1.15.1), guest kernel + rootfs readable by the dispatcher. Unjailed (`BLASTBOX_FC_JAILER=off`): `/dev/kvm` read/write and `firecracker` ≥ 1.15.1 in the dispatcher | `fc-jailer`, `fc-guest`, `snapshot-age` (with `BLASTBOX_POOL_WARM_SNAPSHOT`), `sandbox-confinement`, `fc-scratch`; unjailed also `kvm`, `firecracker` |
+| **firecracker** (warm/cold) | the Firecracker jail helper (default; it needs `/dev/kvm` and `firecracker` ≥ 1.15.1), guest kernel + rootfs readable by the dispatcher. Unjailed (`BLASTBOX_FC_JAILER=off`): `/dev/kvm` read/write and `firecracker` ≥ 1.15.1 in the dispatcher | `fc-jailer`, `fc-guest`, `snapshot-age` (with `BLASTBOX_POOL_WARM_SNAPSHOT`), `sandbox-confinement`, `fc-scratch`, `fc-net` (when a personality names an `fc_uplink`); unjailed also `kvm`, `firecracker` |
 | **remote** (static / AWS) | nothing runtime-specific locally; the remote box runs the worker image under its own runsc | common checks only (no docker: no cold path) |
 | every tier | a pool the dispatcher accepts, synced clock, scratch off `/tmp`, a valid `BLASTBOX_CONFINEMENT` | `pool-runtime`, `confinement`, `clock`, `scratch` |
 | every local tier | AppArmor state known, CPU flags reviewed | `apparmor`, `bwrap-userns-restrict`, `userns`, `cpu-flags` |
@@ -453,6 +453,13 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
   previous instance left there. One uplink netns belongs to one helper instance.
 - Unjailed Firecracker (`BLASTBOX_FC_JAILER=off`) has no networked mode: networked FC requires this
   helper.
+- `blastbox preflight` (`fc-net`, run as root on the host) checks each uplink a personality names
+  (`BLASTBOX_NETPOLICY_<NAME>='exit=...,fc_uplink=<uplink>'`, or `BLASTBOX_FC_NET_UPLINK`): its
+  `/run/netns` entry has the inode the helper verified, a live process holds it, a `proxy-only`
+  gateway does not forward, and no `bbu*` peer is orphaned. It also READS `iptables-save`,
+  `ip6tables-save` and `nft list ruleset` and fails if the host firewall holds any blastbox FC object
+  (`bbu*`, `BFC*`/`bfc*`, `BBVM_*`). `fc-jailer` fails a networked pool whose helper lacks net/1 or
+  does not offer its uplink.
 
 Removal: `sudo systemctl disable --now blastbox-fc-jail-helper && sudo rm
 /etc/systemd/system/blastbox-fc-jail-helper.service && sudo rm -r /usr/local/libexec/blastbox
