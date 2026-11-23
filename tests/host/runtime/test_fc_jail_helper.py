@@ -94,6 +94,10 @@ def test_well_formed_requests_validate():
     _spawn_req(ready_listener=1),
     _spawn_req(mode="exec"),
     _spawn_req(kernel="/boot/vmlinuz"),
+    # `$` also matches before a trailing newline: every id must match IN FULL.
+    {"op": "status", "jail": JID + "\n"},
+    {"op": "discard", "gen": "g" + "a" * 32 + "\n"},
+    _spawn_req(kernel="a" + "0" * 32 + "\n"),
 ])
 def test_malformed_requests_are_refused(bad):
     with pytest.raises(h.ProtocolError):

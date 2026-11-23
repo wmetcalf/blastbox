@@ -200,7 +200,7 @@ def _check_value(op: str, key: str, kind: Any, value: object) -> None:
             return
         pattern = {_JAIL: JAIL_ID_RE, _GEN: GEN_ID_RE, _OPT_GEN: GEN_ID_RE,
                    _ASSET: ASSET_ID_RE, _OPT_ASSET: ASSET_ID_RE}[kind]
-        if not isinstance(value, str) or not pattern.match(value):
+        if not isinstance(value, str) or not pattern.fullmatch(value):
             raise ProtocolError(f"{where} is not a valid id")
     else:  # pragma: no cover - schema typo
         raise ProtocolError(f"{where}: unknown schema kind {kind!r}")
@@ -330,7 +330,7 @@ def jailer_argv(cfg: "HelperConfig", jail_id: str, uid: int, *, exec_file: str,
     ``--new-pid-ns`` and ``--daemonize`` are deliberately absent: without them the jailer exec()s
     firecracker IN PLACE, so the pid the helper spawned is the VMM itself (one pidfd tracks it).
     """
-    if not JAIL_ID_RE.match(jail_id):
+    if not JAIL_ID_RE.fullmatch(jail_id):
         raise HelperError("bad_id", jail_id)
     caps = ",".join(["-all", *(f"+{c}" for c in cfg.bounding_caps)])
     argv = [
@@ -446,7 +446,7 @@ class HelperConfig:
 
     def __post_init__(self) -> None:
         for label, path in (("chroot base", str(self.chroot_base)),):
-            if not _SAFE_PATH_RE.match(path) or "/.." in path or "/./" in path:
+            if not _SAFE_PATH_RE.fullmatch(path) or "/.." in path or "/./" in path:
                 raise ValueError(f"{label} {path!r} must be an absolute path of [A-Za-z0-9/_.-]")
         if not (0 < self.uid_min <= self.uid_max):
             raise ValueError(f"bad uid range {self.uid_min}..{self.uid_max}")
@@ -925,13 +925,13 @@ class Helper:
                   if self.cfg.cgroup_parent_rel else None)
         if parent is not None and parent.is_dir():
             for leaf in parent.iterdir():
-                if leaf.is_dir() and JAIL_ID_RE.match(leaf.name):
+                if leaf.is_dir() and JAIL_ID_RE.fullmatch(leaf.name):
                     _kill_cgroup(str(leaf))
         entries = list(base.iterdir()) if base.is_dir() else []
         loaded = set(_loaded_profiles()) if self.apparmor else set()
         for entry in entries:
             jail_id = entry.name[len("firecracker-"):] if entry.name.startswith("firecracker-") else ""
-            if JAIL_ID_RE.match(jail_id):
+            if JAIL_ID_RE.fullmatch(jail_id):
                 if (self._netns_dir / f"bbfcj-{jail_id}").exists():
                     self._run([self.cfg.ip, "netns", "del", f"bbfcj-{jail_id}"],
                               capture_output=True, check=False, timeout=10)
