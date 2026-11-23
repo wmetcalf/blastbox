@@ -51,6 +51,8 @@ class FakeNet:
     #: veth peers whose deletion the kernel finishes "later" (cleanup_net is asynchronous)
     lagging_peers: "set[str]" = field(default_factory=set)
     host_routes: "list[dict]" = field(default_factory=list)
+    #: routes INSIDE a named netns (``ip -n <ns> -j -4 route show table all``)
+    ns_routes: "dict[str, list[dict]]" = field(default_factory=dict)
 
     def add_ns(self, ns: str) -> None:
         (self.netns_dir / ns).write_text("")
@@ -95,6 +97,8 @@ class FakeNet:
             return 0, json.dumps(self.host_routes).encode()
         assert a[1] == "-n", a
         ns, rest = a[2], a[3:]
+        if rest[:2] == ["-j", "-4"]:
+            return 0, json.dumps(self.ns_routes.get(ns, [])).encode()
         links = self.links.setdefault(ns, {})
         if rest[:2] == ["tuntap", "add"]:
             links[rest[3]] = {"kind": "tap", "up": False, "user": rest[rest.index("user") + 1]}
@@ -120,6 +124,8 @@ class FakeNet:
             return 0, out.encode()
         elif rest[:2] == ["addr", "add"]:
             self.addrs.append((ns, rest[4], rest[2]))
+        elif rest[:3] == ["route", "add", "blackhole"]:
+            self.routes.append((ns, "blackhole", rest[3], ""))
         elif rest[:2] == ["route", "add"]:
             self.routes.append((ns, rest[2], rest[4], rest[6]))
         else:
@@ -384,8 +390,8 @@ def test_a_networked_restore_builds_tap_and_veth_inside_its_own_netns(net):
     assert (UPNS, peer, r["uplink_addr"] + "/31") in net.fake.addrs
     assert [x for x in net.fake.routes if x[0] == UPNS] == [
         (UPNS, str(lease), str(ipaddress.ip_address(r["uplink_addr"]) + 1), peer)]
-    # The guest never needs a gateway-side default: nothing in the jail routes anywhere else.
-    assert not [x for x in net.fake.routes if x[0] == ns]
+    # Before net_up the jail routes nowhere: only blackholes (sibling/host/metadata isolation).
+    assert {x[1] for x in net.fake.routes if x[0] == ns} == {"blackhole"}
 
 
 def test_no_netfilter_and_no_host_netns_command_is_ever_run(net):
@@ -418,7 +424,7 @@ def test_argv_derives_only_from_config_constants_allocations_and_the_validated_i
     a = ipaddress.ip_address(reply["net"]["uplink_addr"])
     allowed = {net.cfg.ip, net.cfg.sysctl, f"bbfcj-{JID}", UPNS, str(jail.uid), jail.net_peer,
                str(lease), f"{lease[1]}/30", str(a), str(a + 1), f"{a}/31", f"{a + 1}/31",
-               *h.NET_ARGV_CONSTANTS}
+               net.cfg.net_pool, net.cfg.link_pool, *h.JAIL_BLACKHOLES, *h.NET_ARGV_CONSTANTS}
     for argv in net.fake.ran:
         if argv[0] != net.cfg.ip or argv[1:3] == ["netns", "add"] or argv[1:3] == ["-j", "-4"]:
             continue
@@ -672,7 +678,7 @@ def test_a_spawn_failing_at_any_network_step_leaves_nothing_and_frees_the_lease(
         "addr-up0": lambda a: "addr" in a and "up0" in a,
         "addr-peer": lambda a: "addr" in a and a[2] == UPNS,
         "peer-up": lambda a: a[2:3] == [UPNS] and a[3:5] == ["link", "set"],
-        "route-gw": lambda a: "route" in a and a[2] == UPNS,
+        "route-gw": lambda a: a[3:5] == ["route", "add"] and a[2] == UPNS,
         "sysctl-if": lambda a: "exec" in a and "net.ipv4.conf.tap0.rp_filter=1" in a,
     }[step]
     free = len(net.helper._guest_pool._free), len(net.helper._link_pool._free)
@@ -849,6 +855,11 @@ def test_root_a_real_netns_pair_gets_strict_rp_filter_no_ipv6_and_tears_down(tmp
             assert get("net.ipv6.conf.all.disable_ipv6") == b"1"
             assert get("net.ipv6.conf.tap0.disable_ipv6") == b"1"
             assert get("net.ipv4.ip_forward") == b"0"
+            # Siblings (the rest of the guest pool), metadata and RFC1918 are unreachable from
+            # the jail by its own routing table, before any forwarding exists.
+            for dst in ("10.250.0.10", "169.254.169.254", "172.17.0.1"):
+                got = run(ipb, "-n", jns, "route", "get", dst, check=False)
+                assert got.returncode != 0 or b"blackhole" in got.stdout, (dst, got.stdout)
         finally:
             run(ipb, "netns", "del", jns, check=False)
         import time

@@ -1,0 +1,268 @@
+"""net/1 hardening after the adversarial review (I1 helper side, I3, M1-M6).
+
+I3: guest isolation from siblings, the host and metadata is the HELPER's guarantee, not the
+gateway image's: blackhole routes in the jail netns, before forwarding. M1-M6: numeric netns
+names, isolation vs net_up, teardown that never spins, per-owner uplink share, the caller's own
+netns, gateway-netns pool overlap and late-appearing uplinks. I1: a root-readable uplink map so
+a root preflight can inspect gateways without a hello.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from blastbox.host.runtime import fc_jail_helper as h
+
+from .test_fc_jail_net import CLONE_NEWNET, GEN, JID, JID2, UPLINK, UPNS, NetEnv, _code
+
+JID3 = "2d6b8f3a-3333-4444-8555-b66677778888"
+
+
+@pytest.fixture
+def net(tmp_path):
+    e = NetEnv(tmp_path)
+    yield e
+    for jail in list(e.helper._jails.values()):
+        if jail.proc is not None and jail.proc.poll() is None:
+            jail.proc.kill()
+            jail.proc.wait(5)
+
+
+def _route(fake, ns: str, ip: str) -> str:
+    """Longest-prefix match over the simulated jail netns: connected /30 and /31 (from the
+    addresses), blackholes, the default route and any via-routes. Returns the route kind."""
+    addr = ipaddress.ip_address(ip)
+    table: list[tuple[ipaddress.IPv4Network, str]] = []
+    for ans, dev, cidr in fake.addrs:
+        if ans == ns:
+            table.append((ipaddress.ip_interface(cidr).network, f"connected:{dev}"))
+    for rns, kind, dst, _ in fake.routes:
+        if rns != ns:
+            continue
+        if kind == "blackhole":
+            table.append((ipaddress.ip_network(dst), "blackhole"))
+        elif kind == "default":
+            table.append((ipaddress.ip_network("0.0.0.0/0"), "default"))
+        else:
+            table.append((ipaddress.ip_network(kind), "via"))
+    hits = [(n.prefixlen, k) for n, k in table if addr in n]
+    return max(hits)[1] if hits else "none"
+
+
+# --------------------------------------------------------------------------- I3
+def test_the_jail_blackholes_siblings_host_and_metadata_before_forwarding(net):
+    net.gen()
+    jail, reply = net.spawn_restore(jail_id=JID)
+    _, other = net.spawn_restore(jail_id=JID2)
+    jail.sealed = True
+    net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
+    ns = f"bbfcj-{JID}"
+    holes = {dst for rns, kind, dst, _ in net.fake.routes if rns == ns and kind == "blackhole"}
+    for prefix in (net.cfg.net_pool, net.cfg.link_pool, "169.254.0.0/16", "127.0.0.0/8",
+                   "0.0.0.0/8", "100.64.0.0/10", "224.0.0.0/4", "10.0.0.0/8", "172.16.0.0/12",
+                   "192.168.0.0/16"):
+        assert prefix in holes, prefix
+    # The blackholes exist BEFORE forwarding is turned on.
+    first_fwd = next(i for i, a in enumerate(net.fake.ran) if "net.ipv4.ip_forward=1" in a)
+    last_hole = max(i for i, a in enumerate(net.fake.ran) if "blackhole" in a and ns in a)
+    assert last_hole < first_fwd
+    sibling = ipaddress.ip_interface(other["net"]["guest_cidr"]).ip
+    own = ipaddress.ip_interface(reply["net"]["guest_cidr"]).ip
+    assert _route(net.fake, ns, str(sibling)) == "blackhole"
+    assert _route(net.fake, ns, str(ipaddress.ip_address(other["net"]["uplink_addr"]))) == \
+        "blackhole"                                              # a sibling's link too
+    assert _route(net.fake, ns, "169.254.169.254") == "blackhole"
+    assert _route(net.fake, ns, "172.17.0.1") == "blackhole"     # docker bridge on the gateway
+    assert _route(net.fake, ns, str(own)) == "connected:tap0"
+    assert _route(net.fake, ns, reply["net"]["uplink_addr"]) == "connected:up0"
+    assert _route(net.fake, ns, "93.184.216.34") == "default"   # the internet, via the gateway
+
+
+def test_an_uplink_may_allow_exact_private_prefixes_only(net):
+    up = h.parse_uplink("corp=/run/netns/bbgw-corp,allow=10.20.0.0/16+192.168.5.0/24")
+    assert up.allow == ("10.20.0.0/16", "192.168.5.0/24")
+    for bad in ("corp=/run/netns/x,allow=10.20.0.1/16",         # not an exact prefix
+                "corp=/run/netns/x,allow=8.8.8.0/24",           # not private
+                "corp=/run/netns/x,allow=169.254.0.0/16",       # metadata: never
+                "corp=/run/netns/x,allow=0.0.0.0/0",
+                "corp=/run/netns/x,allow=10.0.0.0/7"):
+        with pytest.raises(ValueError):
+            h.parse_uplink(bad)
+    with pytest.raises(ValueError, match="overlap"):
+        h.HelperConfig(**{**net.cfg.__dict__, "uplinks": (
+            h.Uplink(name=UPLINK, netns=UPNS, allow=("10.250.0.0/24",)),)})
+
+
+def test_an_allowed_prefix_is_routed_to_the_gateway_the_rest_stays_blackholed(tmp_path):
+    e = NetEnv(tmp_path)
+    try:
+        up = h.Uplink(name=UPLINK, netns=UPNS, allow=("10.20.0.0/16",))
+        e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
+        e.helper._uplinks = {UPLINK: up}
+        e.gen()
+        jail, _ = e.spawn_restore()
+        jail.sealed = True
+        e.helper.op_net_up(e.owner, {"op": "net_up", "jail": JID}, [])
+        ns = f"bbfcj-{JID}"
+        assert _route(e.fake, ns, "10.20.3.4") == "via"
+        assert _route(e.fake, ns, "10.21.3.4") == "blackhole"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+# --------------------------------------------------------------------------- M1
+@pytest.mark.parametrize("spec", ["m=/run/netns/1", "m=/run/netns/12345", "m=/run/netns/-x",
+                                  "m=/run/netns/.x"])
+def test_an_uplink_netns_must_start_with_a_letter(spec):
+    """iproute2 reads an all-digit ``netns`` argument as a PID when the name is missing --
+    "1" would be the host's netns."""
+    with pytest.raises(ValueError):
+        h.parse_uplink(spec)
+
+
+# --------------------------------------------------------------------------- M2
+def test_net_up_is_refused_once_the_jail_was_isolated(net):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    net.helper.op_signal(net.owner, {"op": "signal", "jail": JID, "sig": "TERM"}, [])
+    assert _code(lambda: net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])) \
+        in ("isolated", "exited")
+    ns = f"bbfcj-{JID}"
+    assert net.fake.sysctls.get((ns, "net.ipv4.ip_forward")) == "0"
+    jail.proc.wait(5)
+
+
+def test_isolation_waits_for_a_net_up_in_flight(net):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    gate, entered = threading.Event(), threading.Event()
+    real = net.fake.run
+
+    def slow(argv, **kw):
+        if "net.ipv4.ip_forward=1" in argv:
+            entered.set()
+            gate.wait(5)
+        return real(argv, **kw)
+    net.helper._run = slow
+    t = threading.Thread(target=lambda: net.helper.op_net_up(
+        net.owner, {"op": "net_up", "jail": JID}, []), daemon=True)
+    t.start()
+    assert entered.wait(5)
+    done = threading.Event()
+    s = threading.Thread(target=lambda: (net.helper.op_signal(
+        net.owner, {"op": "signal", "jail": JID, "sig": "KILL"}, []), done.set()), daemon=True)
+    s.start()
+    time.sleep(0.2)
+    assert not done.is_set()                     # serialised behind net_up
+    gate.set()
+    t.join(5)
+    s.join(5)
+    # ...and the isolation that ran AFTER net_up is what stands.
+    assert net.fake.sysctls[(f"bbfcj-{JID}", "net.ipv4.ip_forward")] == "0"
+    jail.proc.wait(5)
+
+
+# --------------------------------------------------------------------------- M3
+def test_a_lagging_peer_never_makes_teardown_spin(net):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    net.kill(jail)
+    net.fake.lagging_peers.add(jail.net_peer)
+    t0 = time.monotonic()
+    assert _code(lambda: net.destroy(jail)) == "cleanup_failed"
+    net.helper.monitor_once()
+    assert time.monotonic() - t0 < 0.5           # no busy wait, in the client or the monitor
+    assert JID in net.helper._jails
+
+
+def test_a_peer_that_outlives_the_grace_is_deleted_then_confirmed(net):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    net.kill(jail)
+    peer = jail.net_peer
+    net.fake.lagging_peers.add(peer)
+    assert _code(lambda: net.destroy(jail)) == "cleanup_failed"
+    net.helper._peer_grace_s = 0.0
+    for _ in range(4):
+        net.helper.monitor_once()
+        if JID not in net.helper._jails:
+            break
+    assert JID not in net.helper._jails
+    assert any(a[3:6] == ["link", "del", peer] for a in net.fake.ran)
+
+
+# --------------------------------------------------------------------------- M4
+def test_the_uplink_cap_is_per_dispatcher_with_a_global_total(tmp_path):
+    e = NetEnv(tmp_path, max=1)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        e.gen()
+        e.spawn_restore(jail_id=JID)
+        with pytest.raises(h.HelperError) as exc:
+            e.spawn_restore(jail_id=JID2)
+        assert exc.value.code == "exhausted" and "max=" in exc.value.detail
+        other = e.helper.owner_for(child.pid, os.pidfd_open(child.pid))
+        e.helper._gens[GEN].owner = other
+        other.gens.add(GEN)
+        e.owner, mine = other, e.owner
+        e.spawn_restore(jail_id=JID3)            # another dispatcher still has its share
+        assert len([j for j in e.helper._jails.values() if j.net_lease]) == 2
+        assert h.Uplink(name="x", netns="y").total_max == 4 * h.UPLINK_MAX_JAILS
+        e.owner = mine
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+        child.kill()
+
+
+# --------------------------------------------------------------------------- M5
+def test_an_uplink_that_is_the_callers_own_netns_is_refused(net):
+    net.gen()
+    net.ns.info[f"/proc/{os.getpid()}/ns/net"] = h.NsInfo(ino=555, nstype=CLONE_NEWNET,
+                                                          userns_ino=7)
+    assert _code(lambda: net.spawn_restore()) == "uplink_unavailable"
+
+
+# --------------------------------------------------------------------------- M6
+def test_a_gateway_route_overlapping_a_pool_refuses_startup(net):
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.0/24", "dev": "eth0"}]
+    with pytest.raises(RuntimeError, match="overlaps"):
+        net.helper.sweep_uplinks()
+
+
+def test_an_uplink_absent_at_startup_is_swept_and_checked_before_first_use(net):
+    path = net.fake.netns_dir / UPNS
+    path.unlink()
+    info = net.ns.info.pop(str(path))
+    net.helper.sweep_uplinks()                   # absent: skipped, not fatal
+    net.fake.add_ns(UPNS)
+    net.ns.info[str(path)] = info
+    net.fake.links[UPNS]["bbu0123456789a"] = {"kind": "veth", "up": True}   # a stale peer
+    net.gen()
+    net.spawn_restore()
+    assert "bbu0123456789a" not in net.fake.links[UPNS]
+    net.fake.ns_routes[UPNS] = [{"dst": "10.251.0.0/24", "dev": "eth0"}]
+    net.ns.info[str(path)] = h.NsInfo(ino=777, nstype=CLONE_NEWNET, userns_ino=7)   # replaced
+    assert _code(lambda: net.spawn_restore(jail_id=JID2)) == "uplink_unavailable"
+
+
+# --------------------------------------------------------------------------- I1 (helper side)
+def test_the_helper_publishes_a_root_readable_uplink_map(net, tmp_path):
+    out = tmp_path / "uplinks.json"
+    net.helper.write_uplink_map(out)
+    data = json.loads(out.read_text())
+    assert data == {"features": ["net/1"], "uplinks": {
+        UPLINK: {"netns": UPNS, "kind": "routed", "max": 16, "total": 64, "allow": []}}}
+    assert out.stat().st_mode & 0o777 == 0o640

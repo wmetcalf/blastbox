@@ -371,7 +371,7 @@ A jail is offline (an empty netns) unless the dispatcher asks for one of the **u
 declared** on the helper's command line. Design: `docs/design/fc-network-through-jail.md`.
 
 ```sh
---uplink mailtor=/run/netns/bbgw-mailtor[,kind=routed|proxy-only][,max=16]   # repeatable
+--uplink mailtor=/run/netns/bbgw-mailtor[,kind=routed|proxy-only][,max=16][,total=64][,allow=P+P]
 --net-pool 10.250.0.0/16    # guest /30 leases (private, /16../28, no overlap with a host route)
 --link-pool 10.251.0.0/16   # jail<->gateway veth /31s (same rules, disjoint from --net-pool)
 --sysctl /usr/sbin/sysctl
@@ -387,8 +387,20 @@ whose peer `bbu<11 hex>` it moves into the gateway netns, with strict `rp_filter
 forwarding off until the dispatcher's `net_up` (accepted only after `seal`). In the gateway netns it
 adds only the peer's /31 address, brings it up, and adds the route to that jail's /30.
 
+- Before forwarding is turned on, every networked jail netns gets **blackhole routes** for both
+  lease pools (the other jails), 169.254/16, 127/8, 0/8, 100.64/10, 224/4 and RFC1918: sibling,
+  host and metadata isolation is the helper's guarantee, not the gateway image's. An uplink whose
+  upstream is legitimately RFC1918 names EXACT prefixes with `allow=10.20.0.0/16+192.168.5.0/24`
+  (root config only; never the pools or link-local); those are routed to its gateway.
+- `max` is per dispatcher (one stack cannot starve another), `total` (default 4 x `max`) across all
+  of them; hitting either fails the spawn with `exhausted` and logs an error naming the knob.
+- The helper writes `uplinks.json` (root:<socket group> 0640) next to its socket: the uplink names,
+  netns names, kinds and caps, for a root `blastbox preflight` (the helper never answers root).
+- The uplink netns name must start with a letter (iproute2 reads an all-digit `netns` as a PID).
 - The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
-  user namespace; not the host's, the helper's or a jail's). A gateway that is not up yet is not
+  user namespace; not the host's, the helper's, the calling dispatcher's or a jail's). The first
+  time a gateway netns instance is used (by inode), its orphan peers are swept and its routes are
+  checked against the pools. A gateway that is not up yet is not
   fatal at startup -- spawns on it are refused until it is.
 - Addresses are freed only after the jail's netns is gone AND its gateway-side peer is confirmed
   absent. At startup the helper deletes `bbu*` peers a previous instance left in each uplink netns,
