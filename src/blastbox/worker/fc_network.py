@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -109,6 +110,15 @@ def apply_configuration(
     return {"version": "fc-network/1", "digest": config_digest(config)}
 
 
+def capabilities_reply(which: Callable[[str], "str | None"] = shutil.which) -> bytes:
+    """The readiness probe's answer. ``fc-network/1`` ONLY when this guest can actually apply a
+    configuration (``ip`` is installed): otherwise the host would mark the slot capable, open
+    the jail's network, and only then find the guest cannot configure it."""
+    if which("ip") is None:
+        return b'{"error":"guest cannot configure networking: no ip (install iproute2)"}\n'
+    return b'{"version":"fc-network/1"}\n'
+
+
 def serve() -> None:
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as server:
         server.bind((socket.VMADDR_CID_ANY, NETWORK_PORT))
@@ -127,7 +137,7 @@ def serve() -> None:
                         raise ValueError("invalid network frame")
                     request = json.loads(frame)
                     if request == {"op": "capabilities"}:
-                        conn.sendall(b'{"version":"fc-network/1"}\n')
+                        conn.sendall(capabilities_reply())
                         continue
                     reply = apply_configuration(request)
                 except Exception as exc:

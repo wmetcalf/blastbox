@@ -25,7 +25,7 @@ ARG ENGINE=probe
 # util-linux: `mount` for the init + `setpriv` to drop privileges.
 # poppler-utils: `pdftoppm` for the PDF rasterize engine.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends util-linux poppler-utils \
+    && apt-get install -y --no-install-recommends util-linux iproute2 poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root user that runs the untrusted detonation.

@@ -69,8 +69,10 @@ The shipped `deploy/firecracker/init` starts `python3 -m blastbox.worker.fc_netw
 from PID 1, before the engine's uid is dropped, on a private root-owned `/run` tmpfs with
 `/etc/resolv.conf` bind-mounted from it (only when the installed blastbox has the module). It
 accepts one configuration from the host (vsock CID 2 only) and never runs inside the seccomp'd
-parser child; on an offline pool the host never sends it anything. Rebuild the rootfs to pick it
-up. Slot readiness does not depend on it: a slot whose guest helper does not answer still serves
+parser child; on an offline pool the host never sends it anything. It needs `ip` (iproute2,
+installed in every shipped guest image) and answers the host's readiness probe only when `ip`
+is present, so a guest that could not apply a configuration is never opened. Rebuild the rootfs
+to pick it up. Slot readiness does not depend on it: a slot whose guest helper does not answer still serves
 offline jobs, and egress jobs never claim such a pool.
 
 ## Verification

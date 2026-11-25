@@ -75,3 +75,33 @@ def test_command_failure_no_success_marker(tmp_path):
             resolver=tmp_path / "resolv.conf",
         )
     assert not path.exists()
+
+
+# --- readiness probe: answer only when the guest can actually configure ----------------------
+def test_the_probe_is_answered_only_when_ip_is_installed():
+    """I2 gap: a guest without iproute2 answered the probe, was marked capable, and then failed
+    every egress job AFTER the host's net_up. It must refuse the probe instead."""
+    from blastbox.worker.fc_network import capabilities_reply
+
+    assert capabilities_reply(which=lambda name: "/usr/sbin/ip") == b'{"version":"fc-network/1"}\n'
+    refused = capabilities_reply(which=lambda name: None)
+    assert b"fc-network/1" not in refused and b"ip" in refused
+
+
+def test_a_refused_probe_reads_as_not_capable_on_the_host():
+    import json as _json
+
+    from blastbox.worker.fc_network import capabilities_reply
+
+    line = capabilities_reply(which=lambda name: None)
+    assert _json.loads(line) != {"version": "fc-network/1"}
+
+
+def test_every_shipped_guest_image_installs_iproute2():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "deploy" / "firecracker"
+    images = sorted(root.glob("Dockerfile.*"))
+    assert images
+    for image in images:
+        assert "iproute2" in image.read_text(), image.name
