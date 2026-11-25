@@ -265,12 +265,17 @@ def test_supports_net_policy_is_false_without_a_jailed_networked_pool(tmp_path, 
     assert not rt.supports_net_policy(TOR)
 
 
-def test_a_networked_slot_is_not_ready_until_its_guest_helper_answers(tmp_path):
+def test_a_slot_without_a_guest_net_helper_still_serves_offline_jobs(tmp_path):
+    """I2: readiness is NOT gated on the guest network helper -- a networked pool on an image
+    that lacks it keeps serving offline jobs; only EGRESS claims need the helper's answer."""
     jail = _NetJail(tmp_path)
     rt = _runtime(tmp_path, [_handle(jail, _GuestHelper(capable=False), "j1")])
     slot = rt.spawn()
-    assert not rt.is_ready(slot)
+    assert rt.is_ready(slot)
     assert not rt.supports_net_policy(TOR)
+    with pytest.raises(RuntimeError, match="guest network helper"):
+        rt.configure_network(slot, TOR)
+    assert jail.net_ups == []                     # never opened for a guest that cannot take it
 
 
 def test_configure_network_opens_the_jail_after_seal_then_configures_the_guest(tmp_path):

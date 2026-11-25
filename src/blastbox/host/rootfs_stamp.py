@@ -325,6 +325,7 @@ def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
 #: from them may still be deployed (tests/host/test_guest_clock_contract.py pins the current one).
 KNOWN_CLOCK_INITS = frozenset({
     "2b260d9add59bf29a6f184e999836b6286ed061dda9c68c9caf750fb450e1355",
+    "a522025fc18ef79b85f13e19ec21e32ef6756ea9565a58ba2e032d213e0f106a",   # + guest network helper
 })
 
 

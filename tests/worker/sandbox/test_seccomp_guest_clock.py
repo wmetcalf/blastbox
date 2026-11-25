@@ -221,3 +221,22 @@ def test_pid1_starts_the_clock_service_directly_before_dropping_privileges() -> 
         assert wrapper not in start, (wrapper, start)
     drop = [i for i, ln in enumerate(lines) if ln.startswith("exec setpriv")]
     assert drop and starts[0] < drop[0], "the clock service must start before the agent drop"
+
+
+def test_pid1_starts_the_guest_network_helper_as_root_before_dropping_privileges():
+    """I2: a networked pool needs the fc-network/1 guest helper; it runs as root from PID 1,
+    never inside the seccomp'd child, and before the agent's privilege drop."""
+    init = (_ROOT / "deploy" / "firecracker" / "init").read_text()
+    lines = [ln.strip() for ln in init.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    starts = [i for i, ln in enumerate(lines)
+              if ln.startswith("python3 -m blastbox.worker.fc_network") and ln.endswith("&")]
+    assert len(starts) == 1, starts
+    start = lines[starts[0]]
+    assert "python3 -m blastbox.worker.fc_network" in start, start
+    for wrapper in ("bwrap", "nsjail", "setpriv", "runuser", "su ", "unshare", "capsh"):
+        assert wrapper not in start, (wrapper, start)
+    drop = [i for i, ln in enumerate(lines) if ln.startswith("exec setpriv")]
+    assert drop and starts[0] < drop[0]
+    # Its state and resolver live on a private root-owned /run, mounted before it starts.
+    run = [i for i, ln in enumerate(lines) if ln.startswith("mount -t tmpfs") and " /run" in ln]
+    assert run and run[0] < starts[0]

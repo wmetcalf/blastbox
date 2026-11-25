@@ -287,17 +287,20 @@ class SnapshotSlotRuntime:
                 ready = Path(handle.vsock_uds).exists()  # type: ignore[attr-defined]
             except OSError:
                 ready = False
-        if ready and self._net_uplink():
-            # A networked pool's slot is usable only once its guest network helper answered:
-            # an egress job is never sent into a guest that cannot be configured.
-            if not getattr(handle, "network_capable", None):
-                from blastbox.host.runtime.fc_guest_net import probe_guest_network
-
-                connect = getattr(handle, "connect_vsock", None)
-                handle.network_capable = bool(  # type: ignore[attr-defined]
-                    callable(connect) and probe_guest_network(connect))
-            return bool(getattr(handle, "network_capable", False))
+        if ready and self._net_uplink() and not getattr(handle, "network_capable", None):
+            # Learn whether the guest network helper answers, but do NOT gate readiness on it:
+            # offline jobs run on any slot; only EGRESS claims need a capable slot
+            # (supports_net_policy / configure_network).
+            self._probe_net(handle)
         return ready
+
+    @staticmethod
+    def _probe_net(handle: Any) -> bool:
+        from blastbox.host.runtime.fc_guest_net import probe_guest_network
+
+        connect = getattr(handle, "connect_vsock", None)
+        handle.network_capable = bool(callable(connect) and probe_guest_network(connect))
+        return bool(handle.network_capable)
 
     # ------------------------------------------------------------------
     # net/1: networked warm restores (docs/design/fc-network-through-jail.md)
@@ -342,7 +345,8 @@ class SnapshotSlotRuntime:
                                f"{fc_uplink(personality)!r}) cannot run on this pool's uplink "
                                f"{uplink or 'none'!r}")
         handle: Any = self._get(slot.slot_id)
-        if handle is None or not getattr(handle, "network_capable", None):
+        if handle is None or not (getattr(handle, "network_capable", None)
+                                  or self._probe_net(handle)):
             raise RuntimeError("slot lacks a verified guest network helper")
         if getattr(handle, "net_evidence", None) is not None:
             raise RuntimeError("network already activated for this slot")
