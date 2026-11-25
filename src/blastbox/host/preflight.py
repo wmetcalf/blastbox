@@ -885,6 +885,9 @@ def _check_fc_jailer(host: HostView) -> Check:
         # The helper never allows uid 0: it says "forbidden" (an older helper just closed the
         # connection: "refused"). For a root preflight that is the expected answer, not a fault.
         if code in ("forbidden", "refused") and host.euid == 0:
+            missing = _root_missing_uplinks(host, settings.socket_path)
+            if missing:
+                return Check("fc-jailer", Status.FAIL, missing, doc)
             if mem_knobs and _warm_snapshot(host.env):
                 return Check("fc-jailer", Status.FAIL,
                              f"{' / '.join(mem_knobs)} cannot apply under the jailer: jailed "
@@ -960,7 +963,10 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
         if offered:
             text += "; uplinks " + ", ".join(f"{n} ({offered[n].get('kind')})"
                                              for n in sorted(offered))
-    wanted = fc_net_uplinks(env)
+    try:
+        wanted = fc_net_uplinks(env)
+    except ValueError as exc:
+        return str(exc), text
     if not wanted:
         return "", text
     if NET_FEATURE not in feats:
@@ -1023,25 +1029,86 @@ def _netdev_names(text: str | None) -> list[str]:
     return [ln.split(":", 1)[0].strip() for ln in (text or "").splitlines()[2:] if ":" in ln]
 
 
+def _read_uplink_map(host: HostView, socket_path: str) -> "dict[str, Mapping[str, object]] | None":
+    """The jail helper's root-readable uplink map (``uplinks.json`` next to its socket): what
+    a ROOT preflight uses instead of a hello, which the helper never answers for uid 0."""
+    raw = host.read(os.path.join(os.path.dirname(socket_path), "uplinks.json"))
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    ups = data.get("uplinks") if isinstance(data, dict) else None
+    if not isinstance(ups, dict):
+        return None
+    return {str(k): v for k, v in ups.items() if isinstance(v, Mapping)}
+
+
+def _root_missing_uplinks(host: HostView, socket_path: str) -> str:
+    """For fc-jailer as root: why the helper cannot serve this networked pool ('' = it can, or
+    this cannot be told here)."""
+    from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
+
+    try:
+        wanted = fc_net_uplinks(host.env)
+    except ValueError as exc:
+        return str(exc)
+    declared = _read_uplink_map(host, socket_path) if wanted else None
+    if not wanted or declared is None:
+        return ""
+    missing = [n for n in wanted if n not in declared]
+    return (f"jail helper at {socket_path} does not declare uplink(s) {', '.join(missing)} "
+            f"(its uplinks.json lists {', '.join(sorted(declared)) or 'none'}); add --uplink "
+            "to it") if missing else ""
+
+
 def _check_fc_net(host: HostView) -> Check | None:
-    """Networked Firecracker (net/1): each uplink this dispatcher's personalities use, inspected
-    from the host -- its gateway netns, a live process in it, forwarding as its kind demands, no
-    orphaned peers -- plus a READ of the host ruleset proving no blastbox FC object is in it.
+    """Networked Firecracker (net/1): each uplink this dispatcher's personalities use.
+
+    Split by who runs it, because no single uid can see everything on a real host:
+    - as ROOT on the host (the helper refuses root a hello): the helper's ``uplinks.json``
+      names each uplink's netns; the gateway is inspected by name -- bound, a live process
+      in it, forwarding as its kind demands, no orphaned peers -- and the host ruleset is READ
+      to prove no blastbox FC object is in it;
+    - as the DISPATCHER uid: the helper's hello is checked for the uplinks; gateway processes
+      and the host firewall are not readable from there, so those are left to the root run.
     None when no personality uses an uplink (offline FC is judged exactly as before)."""
     from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
     from blastbox.host.runtime.fc_jail import JailSettings  # noqa: PLC0415
     from blastbox.host.runtime.fc_jail_helper import PEER_RE  # noqa: PLC0415
 
-    wanted = fc_net_uplinks(host.env)
+    doc = f"{DOC}#networked-jails-net1-uplinks"
+    try:
+        wanted = fc_net_uplinks(host.env)
+    except ValueError as exc:
+        return Check("fc-net", Status.FAIL, f"{exc}: the FC tier refuses to start", doc)
     if not wanted:
         return None
-    doc = f"{DOC}#networked-jails-net1-uplinks"
     if not _fc_jailed(host.env):
         return Check("fc-net", Status.WARN,
                      "skipped: networked Firecracker needs the jail helper with net/1 "
                      "(BLASTBOX_FC_JAILER=off runs offline Firecracker only); jobs whose "
                      f"personality names an fc_uplink ({', '.join(wanted)}) are refused by the "
                      "FC tier, never run with direct egress", doc)
+    try:
+        settings = JailSettings.from_env(dict(host.env))
+    except ValueError as exc:
+        return Check("fc-net", Status.FAIL, str(exc), doc)
+    if host.euid != 0:
+        info, code, _ = host.jail_hello(settings.socket_path)
+        if info is None:
+            return Check("fc-net", Status.WARN,
+                         f"the jail helper could not be asked ({code}; see fc-jailer); the "
+                         "gateways are inspected by a preflight run as root on the host", doc)
+        problem, _ = _jail_net_offer(info, host.env)
+        if problem:
+            return Check("fc-net", Status.FAIL, problem, doc)
+        return Check("fc-net", Status.WARN,
+                     f"the jail helper offers {', '.join(wanted)}; the gateway netns, its "
+                     "process, forwarding and the host firewall are checked by preflight run "
+                     "as root on the host (not readable from this uid)", doc)
+
     problems: list[str] = []
     notes: list[str] = []
     passed: list[str] = []
@@ -1050,36 +1117,27 @@ def _check_fc_net(host: HostView) -> Check | None:
         problems.append(guard)
     if note:
         notes.append(note)
-    try:
-        settings = JailSettings.from_env(dict(host.env))
-        info, code, _ = host.jail_hello(settings.socket_path)
-    except ValueError:
-        info, code = None, "unusable"
-    offered = info.get("uplinks") if info is not None else None
-    if not isinstance(offered, Mapping):
-        notes.append(f"the jail helper's uplinks could not be learned here ({code or 'no net/1'}"
-                     "; see fc-jailer)")
-        offered = {}
+    declared = _read_uplink_map(host, settings.socket_path)
     entries = host.listdir("/run/netns")
-    total_peers = 0
-    if entries is None and offered:
+    if declared is None:
+        notes.append(f"no readable uplinks.json beside {settings.socket_path} (a helper without "
+                     "uplinks, or one older than this check): gateways not inspected")
+    elif entries is None:
         notes.append("cannot see /run/netns here: run preflight on the host to inspect the "
                      "gateway netns")
-    elif offered:
-        inode_of = {f"/run/netns/{e}": host.ns_inode(f"/run/netns/{e}") for e in sorted(entries or [])}
+    else:
+        total_peers = 0
         pids = sorted((n for n in host.listdir("/proc") or [] if n.isdigit()), key=int)
         for name in wanted:
-            ent = offered.get(name)
-            if not isinstance(ent, Mapping):
-                continue                        # fc-jailer fails it already
-            ino = ent.get("netns_ino")
-            if not isinstance(ino, int):
-                problems.append(f"{name}: gateway netns absent (helper reports no inode)")
+            ent = declared.get(name)
+            if ent is None:
+                problems.append(f"{name}: not declared on the jail helper (--uplink)")
                 continue
-            path = next((p for p, i in inode_of.items() if i == ino), None)
-            if path is None:
-                problems.append(f"{name}: no /run/netns entry has the inode the helper verified "
-                                f"({ino}); the gateway netns was replaced or is not bound")
+            netns = str(ent.get("netns", ""))
+            path = f"/run/netns/{netns}"
+            ino = host.ns_inode(path) if netns in entries else None
+            if ino is None:
+                problems.append(f"{name}: gateway netns {path} is not bound")
                 continue
             pid = next((p for p in pids if host.readlink(f"/proc/{p}/ns/net") == f"net:[{ino}]"),
                        None)

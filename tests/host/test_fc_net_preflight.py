@@ -5,6 +5,8 @@ preflight FakeHost: nothing here reads the real host or spawns anything.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from blastbox.host import confinement as cf
@@ -28,8 +30,21 @@ def test_the_uplinks_a_dispatcher_uses_come_from_personalities_and_the_explicit_
     assert fc_net_uplinks({}) == []
     assert fc_net_uplinks(_UPLINK_ENV) == ["mailtor"]
     env = {**_UPLINK_ENV, "BLASTBOX_NETPOLICY_REG": "exit=httpproxy,fc_uplink=registry",
-           "BLASTBOX_FC_NET_UPLINK": "registry, extra"}
+           "BLASTBOX_FC_NET_UPLINK": " extra "}
     assert fc_net_uplinks(env) == ["extra", "mailtor", "registry"]
+
+
+@pytest.mark.parametrize("raw", ["a,b", "registry, extra", "Bad", "/run/netns/x"])
+def test_the_explicit_knob_names_exactly_one_uplink_as_the_runtime_reads_it(raw):
+    """M7: FCConfig takes ONE uplink name; preflight must read the variable the same way."""
+    with pytest.raises(ValueError):
+        fc_net_uplinks({"BLASTBOX_FC_NET_UPLINK": raw})
+
+
+def test_preflight_fails_a_list_in_the_explicit_knob():
+    host = _healthy(env={"BLASTBOX_FC_NET_UPLINK": "a,b"})
+    c = _by_name(pf.run_preflight(host, ["firecracker"]))["fc-net"]
+    assert c.status is Status.FAIL and "one uplink" in c.detail
 
 
 # --------------------------------------------------------------------------- confinement.py
@@ -139,13 +154,28 @@ class NetHost(FakeHost):
         return self.ns_inodes.get(path)
 
 
+_MAP = "/run/blastbox-fc-jail/uplinks.json"
+_FORBIDDEN = (None, "forbidden", "uid 0 is not allowed (--allow-uid)")
+
+
+def _uplink_map(**uplinks: str) -> str:
+    return json.dumps({"features": ["net/1"], "uplinks": {
+        name: {"netns": f"bbgw-{name}", "kind": kind, "max": 16, "total": 64, "allow": []}
+        for name, kind in uplinks.items()}})
+
+
 def _net_host(*, snmp_forwarding: int = 1, bbu: int = 1, vmms: int = 1, ruleset: str = "",
-              env: "dict[str, str] | None" = None, hello=_NEW, **over) -> NetHost:
+              env: "dict[str, str] | None" = None, root: bool = True, hello=_NEW,
+              **over) -> NetHost:
+    """A host as the REAL helper presents it: a root preflight is refused a hello (the helper
+    never answers uid 0) and reads the helper's root-readable uplink map instead; the
+    dispatcher uid gets the hello but cannot inspect another container's /proc."""
     base = _healthy(env={**_UPLINK_ENV, **(env or {})}, **over)
     host = NetHost.__new__(NetHost)
     host.__dict__.update(base.__dict__)
-    host.jail = (hello, "", "")
-    host.euid = 0
+    host.jail = _FORBIDDEN if root else (hello, "", "")
+    host.euid = 0 if root else 10001
+    host.files[_MAP] = _uplink_map(mailtor="routed", registry="proxy-only")
     host.paths |= {"/run/netns", "/run/netns/bbgw-mailtor", "/proc/4242"}
     host.ns_inodes = {"/run/netns/bbgw-mailtor": 555}
     host.links["/proc/4242/ns/net"] = "net:[555]"            # the gateway container's process
@@ -208,6 +238,49 @@ def test_the_ruleset_guard_also_reads_nft():
     assert c.status is Status.FAIL and "host firewall" in c.detail
 
 
+def test_the_fixture_models_a_real_root_preflight():
+    host = _net_host()
+    assert host.jail_hello("/run/blastbox-fc-jail/helper.sock")[1] == "forbidden"
+
+
+def test_a_root_preflight_inspects_gateways_from_the_uplink_map_without_a_hello():
+    """I1: the helper never answers root, so this used to WARN 'uplinks could not be learned'
+    everywhere -- even a forwarding proxy-only gateway was never failed."""
+    c = _fc_net(_net_host())
+    assert c.status is Status.PASS and "bbgw-mailtor" in c.detail
+
+
+def test_a_root_preflight_fails_an_uplink_the_helper_does_not_declare():
+    host = _net_host()
+    host.files[_MAP] = _uplink_map(registry="proxy-only")
+    by = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert by["fc-net"].status is Status.FAIL and "mailtor" in by["fc-net"].detail
+    assert by["fc-jailer"].status is Status.FAIL and "mailtor" in by["fc-jailer"].detail
+
+
+def test_a_root_preflight_without_an_uplink_map_says_why():
+    host = _net_host()
+    del host.files[_MAP]
+    c = _fc_net(host)
+    assert c.status is Status.WARN and "uplinks.json" in c.detail
+
+
+def test_the_dispatcher_uid_verifies_the_offer_and_defers_gateways_to_root():
+    host = _net_host(root=False)
+    by = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert by["fc-jailer"].status is Status.PASS
+    c = by["fc-net"]
+    assert c.status is Status.WARN and "as root" in c.detail
+    assert "no live process" not in c.detail          # not a FAIL it cannot know
+    assert not [a for a in host.ran if "iptables-save" in a[0]]   # root-only listing
+
+
+def test_the_dispatcher_uid_fails_an_offer_without_the_uplink():
+    host = _net_host(root=False, hello={**_NEW, "uplinks": {}})
+    c = _fc_net(host)
+    assert c.status is Status.FAIL and "mailtor" in c.detail
+
+
 def test_a_proxy_only_uplink_must_not_forward():
     host = _net_host(snmp_forwarding=1, env={"BLASTBOX_FC_NET_UPLINK": "registry"})
     host.paths.add("/run/netns/bbgw-registry")
@@ -230,12 +303,12 @@ def test_an_uplink_netns_without_a_live_process_fails():
     assert c.status is Status.FAIL and "no live process" in c.detail
 
 
-def test_an_uplink_netns_whose_inode_disagrees_with_hello_fails():
+def test_a_declared_uplink_whose_netns_is_not_bound_fails():
     host = _net_host()
-    host.ns_inodes["/run/netns/bbgw-mailtor"] = 999
-    host.links["/proc/4242/ns/net"] = "net:[999]"
+    host.paths.discard("/run/netns/bbgw-mailtor")
+    del host.ns_inodes["/run/netns/bbgw-mailtor"]
     c = _fc_net(host)
-    assert c.status is Status.FAIL and "mailtor" in c.detail
+    assert c.status is Status.FAIL and "mailtor" in c.detail and "not bound" in c.detail
 
 
 def test_more_gateway_peers_than_networked_jails_warns_of_orphans():

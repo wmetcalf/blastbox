@@ -123,7 +123,16 @@ def fc_uplink(personality: Personality) -> str | None:
 
 def fc_net_uplinks(env: Mapping[str, str]) -> list[str]:
     """Every uplink this dispatcher may ask the jail helper for: each personality's
-    ``fc_uplink`` plus ``BLASTBOX_FC_NET_UPLINK`` (comma-separated). Sorted, unique."""
+    ``fc_uplink`` plus ``BLASTBOX_FC_NET_UPLINK`` (ONE name; a list raises ValueError).
+    Sorted, unique."""
     names = {u for p in parse_personalities(env).values() if (u := fc_uplink(p))}
-    names |= {x.strip() for x in env.get(ENV_FC_NET_UPLINK, "").split(",") if x.strip()}
+    explicit = env.get(ENV_FC_NET_UPLINK, "").strip()
+    if explicit:
+        from blastbox.host.runtime.fc_jail_helper import UPLINK_NAME_RE
+
+        # ONE name, exactly as FCConfig reads it: the pool's bases boot with one uplink.
+        if not UPLINK_NAME_RE.fullmatch(explicit):
+            raise ValueError(f"{ENV_FC_NET_UPLINK}={explicit!r}: one uplink name "
+                             f"({UPLINK_NAME_RE.pattern}), not a list")
+        names.add(explicit)
     return sorted(names)

@@ -453,9 +453,11 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
   previous instance left there. One uplink netns belongs to one helper instance.
 - Unjailed Firecracker (`BLASTBOX_FC_JAILER=off`) has no networked mode: networked FC requires this
   helper.
-- `blastbox preflight` (`fc-net`, run as root on the host) checks each uplink a personality names
-  (`BLASTBOX_NETPOLICY_<NAME>='exit=...,fc_uplink=<uplink>'`, or `BLASTBOX_FC_NET_UPLINK`): its
-  `/run/netns` entry has the inode the helper verified, a live process holds it, a `proxy-only`
+- `blastbox preflight` (`fc-net`) checks each uplink a personality names
+  (`BLASTBOX_NETPOLICY_<NAME>='exit=...,fc_uplink=<uplink>'`, or `BLASTBOX_FC_NET_UPLINK`, ONE
+  name). Run it TWICE: as the dispatcher uid it checks the helper's hello offers the uplinks; as
+  root on the host (the helper never answers root) it reads the helper's `uplinks.json` and
+  checks that the uplink's `/run/netns` entry is bound, a live process holds it, a `proxy-only`
   gateway does not forward, and no `bbu*` peer is orphaned. It also READS `iptables-save`,
   `ip6tables-save` and `nft list ruleset` and fails if the host firewall holds any blastbox FC object
   (`bbu*`, `BFC*`/`bfc*`, `BBVM_*`). `fc-jailer` fails a networked pool whose helper lacks net/1 or
