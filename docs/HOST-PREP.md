@@ -400,11 +400,15 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
 - The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
   user namespace; not the host's, the helper's, the calling dispatcher's or a jail's). The first
   time a gateway netns instance is used (by inode), its orphan peers are swept and its routes are
-  checked against the pools. A gateway that is not up yet is not
-  fatal at startup -- spawns on it are refused until it is.
+  checked against the pools: a route INSIDE a pool, or an on-link network overlapping one, is a
+  conflict; supernets (OpenVPN `def1` 0.0.0.0/1 + 128.0.0.0/1, a pushed 10.0.0.0/8) are not.
+- Nothing about one uplink is fatal to the helper: a gateway that is not up, a conflicting route
+  or a peer that will not go marks THAT uplink unavailable (hello reports `netns_ino: null` and
+  `error`; spawns and `net_up` on it are refused, naming it) and offline jails keep running. A
+  host route conflicting with a pool disables networked jails the same way.
 - Addresses are freed only after the jail's netns is gone AND its gateway-side peer is confirmed
-  absent. At startup the helper deletes `bbu*` peers a previous instance left in each uplink netns,
-  and refuses to start if one will not go. One uplink netns belongs to one helper instance.
+  absent. At startup (and on first use of a gateway netns) the helper deletes `bbu*` peers a
+  previous instance left there. One uplink netns belongs to one helper instance.
 - Unjailed Firecracker (`BLASTBOX_FC_JAILER=off`) has no networked mode: networked FC requires this
   helper.
 

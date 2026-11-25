@@ -97,7 +97,7 @@ def test_an_uplink_may_allow_exact_private_prefixes_only(net):
             h.parse_uplink(bad)
     with pytest.raises(ValueError, match="overlap"):
         h.HelperConfig(**{**net.cfg.__dict__, "uplinks": (
-            h.Uplink(name=UPLINK, netns=UPNS, allow=("10.250.0.0/24",)),)})
+            h.Uplink(name=UPLINK, netns=UPNS, allow=("10.250.0.4/30",)),)})
 
 
 def test_an_allowed_prefix_is_routed_to_the_gateway_the_rest_stays_blackholed(tmp_path):
@@ -236,10 +236,10 @@ def test_an_uplink_that_is_the_callers_own_netns_is_refused(net):
 
 
 # --------------------------------------------------------------------------- M6
-def test_a_gateway_route_overlapping_a_pool_refuses_startup(net):
-    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.0/24", "dev": "eth0"}]
-    with pytest.raises(RuntimeError, match="overlaps"):
-        net.helper.sweep_uplinks()
+def test_a_gateway_route_inside_a_pool_marks_the_uplink_unavailable(net):
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.4/30", "dev": "eth0"}]
+    net.helper.sweep_uplinks()
+    assert "overlaps" in net.helper._uplink_bad[UPLINK]
 
 
 def test_an_uplink_absent_at_startup_is_swept_and_checked_before_first_use(net):
@@ -253,7 +253,7 @@ def test_an_uplink_absent_at_startup_is_swept_and_checked_before_first_use(net):
     net.gen()
     net.spawn_restore()
     assert "bbu0123456789a" not in net.fake.links[UPNS]
-    net.fake.ns_routes[UPNS] = [{"dst": "10.251.0.0/24", "dev": "eth0"}]
+    net.fake.ns_routes[UPNS] = [{"dst": "10.251.0.0/29", "dev": "eth0"}]
     net.ns.info[str(path)] = h.NsInfo(ino=777, nstype=CLONE_NEWNET, userns_ino=7)   # replaced
     assert _code(lambda: net.spawn_restore(jail_id=JID2)) == "uplink_unavailable"
 
@@ -266,3 +266,97 @@ def test_the_helper_publishes_a_root_readable_uplink_map(net, tmp_path):
     assert data == {"features": ["net/1"], "uplinks": {
         UPLINK: {"netns": UPNS, "kind": "routed", "max": 16, "total": 64, "allow": []}}}
     assert out.stat().st_mode & 0o777 == 0o640
+
+
+# --------------------------------------------------------------------------- round 2: N1
+@pytest.mark.parametrize("allow", [("10.0.0.0/8",), ("172.16.0.0/12",), ("192.168.0.0/16",),
+                                   ("10.20.0.0/16", "10.20.0.0/16")])
+def test_an_allow_equal_to_a_blackhole_or_listed_twice_still_opens(tmp_path, allow):
+    """N1: the allowed route must REPLACE its blackhole, not be added over it (EEXIST), and a
+    duplicate must not be added twice -- either would fail every net_up."""
+    up = h.Uplink(name=UPLINK, netns=UPNS, allow=allow)
+    assert len(up.allow) == len(set(allow))
+    e = NetEnv(tmp_path)
+    try:
+        e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
+        e.helper._uplinks = {UPLINK: up}
+        e.gen()
+        jail, _ = e.spawn_restore()
+        jail.sealed = True
+        e.helper.op_net_up(e.owner, {"op": "net_up", "jail": JID}, [])
+        ns = f"bbfcj-{JID}"
+        probe = str(ipaddress.ip_network(allow[0])[5])
+        assert _route(e.fake, ns, probe) == "via"
+        assert _route(e.fake, ns, "169.254.169.254") == "blackhole"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+# --------------------------------------------------------------------------- round 2: N2
+@pytest.mark.parametrize("routes", [
+    [{"dst": "0.0.0.0/1", "gateway": "10.8.0.1", "dev": "tun0"},       # OpenVPN def1
+     {"dst": "128.0.0.0/1", "gateway": "10.8.0.1", "dev": "tun0"}],
+    [{"dst": "10.0.0.0/8", "gateway": "10.8.0.1", "dev": "tun0"}],     # a pushed corporate /8
+    [{"dst": "default", "gateway": "172.17.0.1", "dev": "eth0"}],
+])
+def test_supernet_gateway_routes_are_not_conflicts(net, routes):
+    """N2: a supernet of a pool never mis-delivers -- the per-lease /30 and /31 are more
+    specific. Only a route INSIDE a pool (or a connected one overlapping it) conflicts."""
+    net.fake.ns_routes[UPNS] = routes
+    net.helper.sweep_uplinks()
+    net.gen()
+    net.spawn_restore()
+
+
+@pytest.mark.parametrize("route", [
+    {"dst": "10.250.0.4/30", "gateway": "172.17.0.9", "dev": "eth0"},  # inside the net pool
+    {"dst": "10.251.0.0/28", "dev": "eth1"},                           # equal to the link pool
+    {"dst": "10.0.0.0/8", "dev": "eth1", "scope": "link", "protocol": "kernel"},  # connected
+])
+def test_a_gateway_route_inside_a_pool_marks_only_that_uplink_unavailable(net, route):
+    net.fake.ns_routes[UPNS] = [route]
+    net.helper.sweep_uplinks()                         # NOT fatal: offline FC keeps running
+    reply, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert reply["uplinks"][UPLINK]["netns_ino"] is None
+    assert "overlaps" in reply["uplinks"][UPLINK]["error"]
+    net.gen()
+    with pytest.raises(h.HelperError) as exc:
+        net.spawn_restore()
+    assert exc.value.code == "uplink_unavailable" and UPLINK in exc.value.detail
+
+
+def test_a_bad_uplink_at_startup_leaves_the_helper_serving_offline_jails(net):
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.0/24", "dev": "eth0", "scope": "link"}]
+    net.fake.host_routes = [{"dst": "10.251.0.0/24", "dev": "eth9", "scope": "link"}]   # connected
+    net.helper.check_net_pools()                       # a host conflict disables net, not FC
+    net.helper.sweep_uplinks()
+    net.gen(net=None)
+    jail, reply = net.spawn_restore(net=None)
+    assert "net" not in reply and jail.proc.poll() is None
+
+
+def test_net_up_on_an_uplink_that_went_bad_names_it(net):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    net.helper._uplink_bad[UPLINK] = "gateway route 10.250.0.0/24 overlaps --net-pool"
+    with pytest.raises(h.HelperError) as exc:
+        net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
+    assert exc.value.code == "uplink_unavailable" and UPLINK in exc.value.detail
+
+
+def test_the_first_use_gateway_check_runs_outside_the_global_lock(net):
+    """Nit: a slow sweep/route dump of a new gateway netns must not stall every client."""
+    real = net.fake.run
+    seen = []
+
+    def run(argv, **kw):
+        if "-j" in argv and UPNS in argv:
+            seen.append(net.helper._lock._is_owned())  # type: ignore[attr-defined]
+        return real(argv, **kw)
+    net.helper._run = run
+    net.gen()
+    net.spawn_restore()
+    assert seen and not any(seen)

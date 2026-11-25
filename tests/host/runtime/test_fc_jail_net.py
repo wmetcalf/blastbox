@@ -81,10 +81,12 @@ class FakeNet:
             if not (self.netns_dir / ns).exists():
                 return 1, b""
             (self.netns_dir / ns).unlink()
+            self.routes = [r for r in self.routes if r[0] != ns]
             for name, link in self.links.pop(ns, {}).items():
                 peer = link.get("peer")
                 if peer and peer[1] not in self.lagging_peers:
                     self.links.get(peer[0], {}).pop(peer[1], None)
+                    self._drop_routes(*peer)
             return 0, b""
         if a[1:3] == ["netns", "exec"]:
             ns = a[3]
@@ -117,20 +119,31 @@ class FakeNet:
             gone = links.pop(rest[2], None)
             if gone is None:
                 return 1, b""
+            self._drop_routes(ns, rest[2])
             if gone.get("peer"):
                 self.links.get(gone["peer"][0], {}).pop(gone["peer"][1], None)
+                self._drop_routes(*gone["peer"])
         elif rest[:3] == ["-o", "link", "show"]:
             out = "".join(f"{i + 2}: {n}@if9: <BROADCAST>\n" for i, n in enumerate(links))
             return 0, out.encode()
         elif rest[:2] == ["addr", "add"]:
             self.addrs.append((ns, rest[4], rest[2]))
-        elif rest[:3] == ["route", "add", "blackhole"]:
-            self.routes.append((ns, "blackhole", rest[3], ""))
         elif rest[:2] == ["route", "add"]:
-            self.routes.append((ns, rest[2], rest[4], rest[6]))
+            dst = rest[3] if rest[2] == "blackhole" else rest[2]
+            if any(r[0] == ns and (r[2] if r[1] == "blackhole" else r[1]) == dst
+                   for r in self.routes):
+                return 2, b"RTNETLINK answers: File exists"      # the kernel's EEXIST
+            if rest[2] == "blackhole":
+                self.routes.append((ns, "blackhole", rest[3], ""))
+            else:
+                self.routes.append((ns, rest[2], rest[4], rest[6]))
         else:
             raise AssertionError(f"unexpected ip argv {a}")
         return 0, b""
+
+    def _drop_routes(self, ns: str, dev: str) -> None:
+        """The kernel removes a deleted link's routes with it."""
+        self.routes = [r for r in self.routes if not (r[0] == ns and r[3] == dev)]
 
     def finish_cleanup(self) -> None:
         """The kernel's cleanup_net catching up: lagging peers of dead pairs disappear."""
@@ -140,6 +153,7 @@ class FakeNet:
                     peer = links[name].get("peer")
                     if peer is None or peer[1] not in self.links.get(peer[0], {}):
                         del links[name]
+                        self._drop_routes(ns, name)
         self.lagging_peers.clear()
 
 
@@ -346,10 +360,10 @@ def test_duplicate_uplinks_are_refused(tmp_path):
             _cfg(tmp_path, uplinks=ups)
 
 
-def test_a_net_pool_overlapping_a_host_route_refuses_startup(net):
-    net.fake.host_routes = [{"dst": "10.250.0.0/24", "dev": "eth9"}]
-    with pytest.raises(RuntimeError, match="overlaps"):
-        net.helper.check_net_pools()
+def test_a_net_pool_overlapping_a_host_route_disables_networked_jails_only(net):
+    net.fake.host_routes = [{"dst": "10.250.0.0/29", "dev": "eth9"}]
+    net.helper.check_net_pools()                   # not fatal: offline jails keep running
+    assert "overlaps" in net.helper._net_bad
     net.fake.host_routes = [{"dst": "default", "gateway": "192.0.2.1"},
                             {"dst": "10.0.0.0/24", "dev": "eth0"}]
     net.helper.check_net_pools()
@@ -723,12 +737,12 @@ def test_restart_sweep_deletes_orphan_peers_before_listening(net):
     assert set(net.fake.links[UPNS]) == {"eth0"}
 
 
-def test_a_failed_sweep_refuses_startup(net):
+def test_a_failed_sweep_marks_the_uplink_unavailable_not_the_helper(net):
     net.fake.links[UPNS]["bbu0123456789a"] = {"kind": "veth", "up": True}
     net.fake.fail = lambda a: a[3:5] == ["link", "del"]
     net.helper._peer_wait_s = 0.0
-    with pytest.raises(RuntimeError, match="sweep"):
-        net.helper.sweep_uplinks()
+    net.helper.sweep_uplinks()
+    assert "sweep" in net.helper._uplink_bad[UPLINK]
 
 
 def test_the_sweep_skips_a_missing_uplink_but_spawns_on_it_are_refused(net):
