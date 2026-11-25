@@ -88,13 +88,59 @@ def test_the_probe_is_answered_only_when_ip_is_installed():
     assert b"fc-network/1" not in refused and b"ip" in refused
 
 
-def test_a_refused_probe_reads_as_not_capable_on_the_host():
-    import json as _json
+def _guest_helper(which):
+    """A guest fc-network/1 helper behind a host-side vsock connect: CONNECT handshake, then
+    the real capabilities_reply for this ``which``."""
+    import socket
+    import threading
 
     from blastbox.worker.fc_network import capabilities_reply
 
-    line = capabilities_reply(which=lambda name: None)
-    assert _json.loads(line) != {"version": "fc-network/1"}
+    def connect(timeout_s=None):
+        a, b = socket.socketpair()
+
+        def serve():
+            with b, b.makefile("rb") as f:
+                f.readline(64)
+                b.sendall(b"OK 1073741824\n")
+                f.readline(4096)
+                b.sendall(capabilities_reply(which=which))
+        threading.Thread(target=serve, daemon=True).start()
+        return a
+    return connect
+
+
+@pytest.mark.parametrize("ip,capable", [("/usr/sbin/ip", True), (None, False)])
+def test_the_host_probe_reads_the_guest_answer(ip, capable):
+    from blastbox.host.runtime.fc_guest_net import probe_guest_network
+
+    assert probe_guest_network(_guest_helper(lambda name: ip), timeout_s=2.0) is capable
+
+
+def _installed_packages(dockerfile: str) -> set[str]:
+    """Packages named by every apt-get install / apk add in a Dockerfile (continuations joined,
+    comments dropped) -- so a mention in a comment does not count."""
+    import re
+    import shlex
+
+    text = re.sub(r"\\\n", " ", "\n".join(ln for ln in dockerfile.splitlines()
+                                       if not ln.lstrip().startswith("#")))
+    pkgs: set[str] = set()
+    for line in text.splitlines():
+        for cmd in re.split(r"&&|;", line):
+            words = shlex.split(cmd, comments=True)
+            for verb in (["apt-get", "install"], ["apt", "install"], ["apk", "add"]):
+                for i in range(len(words) - 1):
+                    if words[i:i + 2] == verb:
+                        pkgs |= {w for w in words[i + 2:] if not w.startswith("-")}
+    return pkgs
+
+
+def test_the_package_parser_ignores_comments():
+    assert _installed_packages("# iproute2\nRUN apt-get install -y curl\n") == {"curl"}
+    assert "iproute2" in _installed_packages(
+        "RUN apt-get update \\\n    && apt-get install -y --no-install-recommends a iproute2 \\\n"
+        "    && rm -rf /x\n")
 
 
 def test_every_shipped_guest_image_installs_iproute2():
@@ -104,4 +150,4 @@ def test_every_shipped_guest_image_installs_iproute2():
     images = sorted(root.glob("Dockerfile.*"))
     assert images
     for image in images:
-        assert "iproute2" in image.read_text(), image.name
+        assert "iproute2" in _installed_packages(image.read_text()), image.name
