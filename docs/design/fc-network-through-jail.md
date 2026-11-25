@@ -114,9 +114,14 @@ baked into it would be the same behind every veth. There are two ways out:
 **Recommend (b)**: zero netfilter in the helper. The helper already returns the lease addressing
 in the spawn reply, and the guest helper protocol (`fc-network/1`) already carries `guest_cidr`
 and `gateway_ipv4`. This is the addressing shown in the diagram above. Sibling isolation
-holds because each jail's only path is its own veth. In the gateway netns, sibling-to-sibling
-forwarding is the gateway image's static rule (`iifname "bbu*" oifname "bbu*" drop`), or is
-impossible because forwarding is off for proxy-only gateways.
+holds because each jail's only path is its own veth, and is enforced by the helper itself, not
+left to the gateway image: before forwarding is turned on, every networked jail netns gets
+blackhole routes for both lease pools (the other jails), link-local/metadata, loopback,
+"this network", CGNAT, multicast and RFC1918 (no netfilter; an uplink may route exact RFC1918
+prefixes to its gateway with the root-config `allow=`). The gateway image's static rule
+(`iifname "bbu*" oifname "bbu*" drop`), or forwarding off for proxy-only gateways, is defence
+in depth on top. (Added after the adversarial review; the first-use gateway sweep and route
+check run outside the helper's global lock, serialised per uplink.)
 
 Firecracker itself opens `/dev/net/tun` with `TUNSETIFF` as the jail uid. The tap is
 persistent and owned by that uid and gid, so this needs no capability. Firecracker opens no
