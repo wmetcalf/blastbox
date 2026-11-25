@@ -269,7 +269,7 @@ def test_the_helper_publishes_a_root_readable_uplink_map(net, tmp_path):
 
 
 # --------------------------------------------------------------------------- round 2: N1
-@pytest.mark.parametrize("allow", [("10.0.0.0/8",), ("172.16.0.0/12",), ("192.168.0.0/16",),
+@pytest.mark.parametrize("allow", [("172.16.0.0/12",), ("192.168.0.0/16",),
                                    ("10.20.0.0/16", "10.20.0.0/16")])
 def test_an_allow_equal_to_a_blackhole_or_listed_twice_still_opens(tmp_path, allow):
     """N1: the allowed route must REPLACE its blackhole, not be added over it (EEXIST), and a
@@ -328,8 +328,9 @@ def test_a_gateway_route_inside_a_pool_marks_only_that_uplink_unavailable(net, r
 
 
 def test_a_bad_uplink_at_startup_leaves_the_helper_serving_offline_jails(net):
-    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.0/24", "dev": "eth0", "scope": "link"}]
-    net.fake.host_routes = [{"dst": "10.251.0.0/24", "dev": "eth9", "scope": "link"}]   # connected
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.4/30", "dev": "eth0", "scope": "link"}]
+    net.fake.host_routes = [{"dst": "10.251.0.0/24", "dev": "eth9", "scope": "link",
+                             "protocol": "kernel"}]                                   # connected
     net.helper.check_net_pools()                       # a host conflict disables net, not FC
     net.helper.sweep_uplinks()
     net.gen(net=None)
@@ -360,3 +361,102 @@ def test_the_first_use_gateway_check_runs_outside_the_global_lock(net):
     net.gen()
     net.spawn_restore()
     assert seen and not any(seen)
+
+
+
+# --------------------------------------------------------------------------- round 3
+def _cfg_with(net, *allow):
+    return h.HelperConfig(**{**net.cfg.__dict__, "uplinks": (
+        h.Uplink(name=UPLINK, netns=UPNS, allow=tuple(allow)),)})
+
+
+@pytest.mark.parametrize("which", ["net", "link"])
+def test_an_allow_equal_to_a_lease_pool_is_refused(net, which):
+    """R2-I1: allow=<a pool> used to pass and drop that pool's blackhole -- a sibling guest
+    became reachable through the gateway."""
+    pool = net.cfg.net_pool if which == "net" else net.cfg.link_pool
+    with pytest.raises(ValueError, match="pool"):
+        _cfg_with(net, pool)
+
+
+@pytest.mark.parametrize("allow", ["10.0.0.0/8", "10.250.0.0/24", "10.250.0.4/30",
+                                   "10.0.0.0/255.0.0.0"])
+def test_an_allow_overlapping_a_lease_pool_in_any_way_is_refused(net, allow):
+    with pytest.raises(ValueError, match="pool"):
+        _cfg_with(net, allow)
+
+
+def test_pool_blackholes_are_never_skipped_whatever_allow_says(net):
+    """Defence in depth: even an Uplink built around the config check cannot lift a pool's
+    blackhole -- only RFC1918 JAIL_BLACKHOLES entries may be replaced by an allow."""
+    up = h.Uplink(name=UPLINK, netns=UPNS)
+    object.__setattr__(up, "allow", (net.cfg.net_pool, net.cfg.link_pool, "169.254.0.0/16"))
+    lease = net.helper._allocate_lease(up, 555)
+    holes = {a[-1] for a in h.net_plumb_argvs(net.cfg, "bbfcj-x", 1, lease) if "blackhole" in a}
+    for prefix in (net.cfg.net_pool, net.cfg.link_pool, "169.254.0.0/16"):
+        assert prefix in holes, prefix
+    net.helper._release_lease(lease)
+
+
+@pytest.mark.parametrize("raw,canon", [("192.168.0.0/255.255.0.0", "192.168.0.0/16"),
+                                       ("172.16.0.0/12", "172.16.0.0/12")])
+def test_allow_entries_are_normalised_before_dedupe_and_skip(raw, canon):
+    up = h.Uplink(name="x", netns="y", allow=(raw, canon))
+    assert up.allow == (canon,)
+
+
+@pytest.mark.parametrize("route", [
+    {"dst": "10.0.0.0/8", "dev": "wg0", "scope": "link"},              # wg-quick AllowedIPs
+    {"dst": "0.0.0.0/1", "dev": "tun0", "scope": "link"},              # tun2socks / tor
+    {"dst": "128.0.0.0/1", "dev": "tun0", "scope": "link"},
+])
+def test_device_route_supernets_are_not_conflicts(net, route):
+    net.fake.ns_routes[UPNS] = [route]
+    net.helper.sweep_uplinks()
+    assert UPLINK not in net.helper._uplink_bad
+    net.gen()
+    net.spawn_restore()
+
+
+def test_a_device_route_inside_a_pool_still_conflicts(net):
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.4/30", "dev": "eth1", "scope": "link"}]
+    net.helper.sweep_uplinks()
+    assert "overlaps" in net.helper._uplink_bad[UPLINK]
+
+
+def test_a_networked_spawn_is_refused_after_a_host_route_conflict(net):
+    net.fake.host_routes = [{"dst": "10.250.0.4/30", "dev": "eth9"}]
+    net.helper.check_net_pools()
+    net.gen()
+    with pytest.raises(h.HelperError) as exc:
+        net.spawn_restore()
+    assert exc.value.code == "uplink_unavailable" and UPLINK in exc.value.detail
+    assert JID not in net.helper._jails
+
+
+def test_a_gateway_replaced_between_prepare_and_registration_is_refused(net, monkeypatch):
+    real = net.helper._prepare_for_spawn
+    path = str(net.fake.netns_dir / UPNS)
+
+    def prepare_then_swap(owner, req):
+        real(owner, req)
+        net.ns.info[path] = h.NsInfo(ino=778, nstype=CLONE_NEWNET, userns_ino=7)
+    monkeypatch.setattr(net.helper, "_prepare_for_spawn", prepare_then_swap)
+    net.gen()
+    with pytest.raises(h.HelperError) as exc:
+        net.spawn_restore()
+    assert exc.value.code == "uplink_unavailable" and "changed during the spawn" in exc.value.detail
+    assert JID not in net.helper._jails
+
+
+def test_an_uplink_recovers_once_its_routes_are_fixed(net):
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.4/30", "dev": "eth0"}]
+    net.helper.sweep_uplinks()
+    net.gen()
+    with pytest.raises(h.HelperError):
+        net.spawn_restore()
+    net.fake.ns_routes[UPNS] = []                       # the operator fixes the gateway
+    net.spawn_restore()                                 # re-prepared on the next spawn
+    assert UPLINK not in net.helper._uplink_bad
+    reply, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert "error" not in reply["uplinks"][UPLINK]

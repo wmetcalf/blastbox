@@ -497,8 +497,8 @@ SYSCTL_SETTING_RE = re.compile(r"net\.ipv[46]\.(conf\.(all|default|tap0|up0)\.)?
 #: route EXACT RFC1918 prefixes to its gateway (--uplink ...,allow=), root config only.
 JAIL_BLACKHOLES = ("169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "100.64.0.0/10",
                    "224.0.0.0/4", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-_RFC1918 = tuple(ipaddress.IPv4Network(n) for n in
-                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_RFC1918_BLACKHOLES = frozenset({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"})
+_RFC1918 = tuple(ipaddress.IPv4Network(n) for n in sorted(_RFC1918_BLACKHOLES))
 #: Every literal token a network argv may contain (pinned by a property test).
 NET_ARGV_CONSTANTS = frozenset({
     "-n", "-q", "-w", "-o", "-j", "-4", "netns", "exec", "del", "tuntap", "add", "dev",
@@ -525,8 +525,16 @@ class Uplink:
     def __post_init__(self) -> None:
         if not self.total_max:
             object.__setattr__(self, "total_max", UPLINK_TOTAL_FACTOR * self.max_jails)
+        canon = []
+        for prefix in self.allow:
+            try:
+                # strict: an EXACT prefix; canonical CIDR, so "10.0.0.0/255.0.0.0" compares
+                # (and dedupes, and replaces its blackhole) as "10.0.0.0/8".
+                canon.append(str(ipaddress.IPv4Network(prefix)))
+            except ValueError as exc:
+                raise ValueError(f"uplink {self.name}: allow {prefix!r}: {exc}") from exc
         # Once each: a duplicate route add is EEXIST, which would fail every net_up.
-        object.__setattr__(self, "allow", tuple(dict.fromkeys(self.allow)))
+        object.__setattr__(self, "allow", tuple(dict.fromkeys(canon)))
         if not UPLINK_NAME_RE.fullmatch(self.name):
             raise ValueError(f"uplink name {self.name!r} must match {UPLINK_NAME_RE.pattern}")
         if (not _NETNS_NAME_RE.fullmatch(self.netns) or self.netns in (".", "..")
@@ -702,11 +710,12 @@ def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int,
         _ns_sysctl(cfg, ns, IF_SYSCTLS),
         [ip, "-n", ns, "addr", "add", f"{lease.gateway_ipv4}/30", "dev", TAP_NAME],
         [ip, "-n", ns, "addr", "add", f"{lease.jail_addr}/31", "dev", UP_NAME],
-        # An allowed prefix EQUAL to a blackholed block replaces it (net_up routes it to the
-        # gateway); adding the route over the blackhole would be EEXIST.
+        # The pools (the other jails) and the non-RFC1918 blocks are ALWAYS blackholed. Only an
+        # allowed prefix EQUAL to an RFC1918 block replaces that block's blackhole (net_up
+        # routes it to the gateway); adding the route over the blackhole would be EEXIST.
         *([ip, "-n", ns, "route", "add", "blackhole", prefix]
           for prefix in (cfg.net_pool, cfg.link_pool, *JAIL_BLACKHOLES)
-          if prefix not in lease.uplink.allow),
+          if not (prefix in _RFC1918_BLACKHOLES and prefix in lease.uplink.allow)),
         [ip, "-n", upns, "addr", "add", f"{lease.uplink_addr}/31", "dev", lease.peer],
         [ip, "-n", upns, "link", "set", lease.peer, "up"],
         [ip, "-n", upns, "route", "add", str(lease.guest_net), "via", lease.jail_addr,
@@ -788,12 +797,12 @@ class HelperConfig:
         for up in self.uplinks:
             for prefix in up.allow:
                 allowed = ipaddress.IPv4Network(prefix)
-                # A SUPERNET of a pool is fine (10.0.0.0/8): the pool blackholes are more
-                # specific and stay. Inside a pool, or straddling one, is not.
-                for pool in (guest, link):
-                    if allowed.overlaps(pool) and not pool.subnet_of(allowed):
-                        raise ValueError(f"uplink {up.name}: allow {prefix} overlaps a lease "
-                                         "pool")
+                # ANY overlap with a lease pool -- inside, equal or a supernet -- is refused:
+                # the pools are the other jails, and their blackholes are never negotiable.
+                for label, pool in (("--net-pool", guest), ("--link-pool", link)):
+                    if allowed.overlaps(pool):
+                        raise ValueError(f"uplink {up.name}: allow {prefix} overlaps the lease "
+                                         f"pool {label} {pool}")
         names = [u.name for u in self.uplinks]
         nss = [u.netns for u in self.uplinks]
         if len(set(names)) != len(names) or len(set(nss)) != len(nss):
@@ -1445,7 +1454,10 @@ class Helper:
             # A SUPERNET of a pool (OpenVPN def1's 0.0.0.0/1, a pushed 10.0.0.0/8) never
             # mis-delivers: the per-lease /30 and /31 are more specific. Conflicts are a route
             # INSIDE a pool, or an on-link (connected) network overlapping one.
-            connected = route.get("scope") == "link" or route.get("protocol") == "kernel"
+            # Connected = a kernel-made subnet route (an interface address). A device route an
+            # operator or a VPN added (wg-quick's `10.0.0.0/8 dev wg0`, tun2socks' `0/1 dev
+            # tun0`) is scope link too but is a supernet, harmless like any other.
+            connected = route.get("protocol") == "kernel"
             for label, pool in pools:
                 if net.subnet_of(pool) or (connected and pool.overlaps(net)):
                     raise RuntimeError(f"{label} {pool} overlaps {where} route {dst}")

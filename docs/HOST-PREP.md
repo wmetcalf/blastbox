@@ -391,7 +391,8 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
   lease pools (the other jails), 169.254/16, 127/8, 0/8, 100.64/10, 224/4 and RFC1918: sibling,
   host and metadata isolation is the helper's guarantee, not the gateway image's. An uplink whose
   upstream is legitimately RFC1918 names EXACT prefixes with `allow=10.20.0.0/16+192.168.5.0/24`
-  (root config only; never the pools or link-local); those are routed to its gateway.
+  (root config only; canonicalised; refused if it overlaps a lease pool in any way, or is not inside
+  RFC1918); those are routed to its gateway. The pool and non-RFC1918 blackholes are never lifted.
 - `max` is per dispatcher (one stack cannot starve another), `total` (default 4 x `max`) across all
   of them; hitting either fails the spawn with `exhausted` and logs an error naming the knob.
 - The helper writes `uplinks.json` (root:<socket group> 0640) next to its socket: the uplink names,
@@ -400,8 +401,11 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
 - The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
   user namespace; not the host's, the helper's, the calling dispatcher's or a jail's). The first
   time a gateway netns instance is used (by inode), its orphan peers are swept and its routes are
-  checked against the pools: a route INSIDE a pool, or an on-link network overlapping one, is a
-  conflict; supernets (OpenVPN `def1` 0.0.0.0/1 + 128.0.0.0/1, a pushed 10.0.0.0/8) are not.
+  checked against the pools: a route INSIDE a pool, or a kernel (connected, `proto kernel`) subnet
+  overlapping one, is a conflict; supernets (OpenVPN `def1` 0.0.0.0/1 + 128.0.0.0/1, a pushed
+  10.0.0.0/8, wg-quick's `10.0.0.0/8 dev wg0`, tun2socks' `0.0.0.0/1 dev tun0`) are not. An uplink
+  marked unavailable is re-checked on the next networked spawn and recovers once its routes are
+  fixed.
 - Nothing about one uplink is fatal to the helper: a gateway that is not up, a conflicting route
   or a peer that will not go marks THAT uplink unavailable (hello reports `netns_ino: null` and
   `error`; spawns and `net_up` on it are refused, naming it) and offline jails keep running. A
