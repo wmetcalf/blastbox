@@ -688,6 +688,20 @@ def _ns_sysctl(cfg: "HelperConfig", ns: str, settings: "tuple[str, ...]") -> "li
     return [cfg.ip, "netns", "exec", ns, cfg.sysctl, "-q", "-w", *settings]
 
 
+def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]") -> "list[str]":
+    """The prefixes a networked jail blackholes, each ONCE (a repeat is EEXIST). The two pools
+    come first and ALWAYS (they are the other jails; no allow can lift them). A reserved block
+    equal to a pool is the pool's blackhole already; an RFC1918 block equal to an allowed prefix
+    is replaced by the route net_up adds."""
+    pools = [str(ipaddress.IPv4Network(cfg.net_pool)), str(ipaddress.IPv4Network(cfg.link_pool))]
+    out = list(dict.fromkeys(pools))
+    for prefix in JAIL_BLACKHOLES:
+        if prefix in out or (prefix in _RFC1918_BLACKHOLES and prefix in allow):
+            continue
+        out.append(prefix)
+    return out
+
+
 def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int,
                     lease: "NetLease | None") -> "list[list[str]]":
     """What ``spawn`` runs to give jail netns ``ns`` its network, in order. A boot jail
@@ -714,8 +728,7 @@ def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int,
         # allowed prefix EQUAL to an RFC1918 block replaces that block's blackhole (net_up
         # routes it to the gateway); adding the route over the blackhole would be EEXIST.
         *([ip, "-n", ns, "route", "add", "blackhole", prefix]
-          for prefix in (cfg.net_pool, cfg.link_pool, *JAIL_BLACKHOLES)
-          if not (prefix in _RFC1918_BLACKHOLES and prefix in lease.uplink.allow)),
+          for prefix in _jail_blackholes(cfg, lease.uplink.allow)),
         [ip, "-n", upns, "addr", "add", f"{lease.uplink_addr}/31", "dev", lease.peer],
         [ip, "-n", upns, "link", "set", lease.peer, "up"],
         [ip, "-n", upns, "route", "add", str(lease.guest_net), "via", lease.jail_addr,

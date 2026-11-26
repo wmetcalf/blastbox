@@ -431,6 +431,7 @@ def test_a_networked_spawn_is_refused_after_a_host_route_conflict(net):
     with pytest.raises(h.HelperError) as exc:
         net.spawn_restore()
     assert exc.value.code == "uplink_unavailable" and UPLINK in exc.value.detail
+    assert "overlaps" in exc.value.detail             # refused FOR the host conflict
     assert JID not in net.helper._jails
 
 
@@ -460,3 +461,34 @@ def test_an_uplink_recovers_once_its_routes_are_fixed(net):
     assert UPLINK not in net.helper._uplink_bad
     reply, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
     assert "error" not in reply["uplinks"][UPLINK]
+
+
+
+# --------------------------------------------------------------------------- round 4
+@pytest.mark.parametrize("pool", ["192.168.0.0/16", "172.16.0.0/16"])
+def test_a_pool_equal_to_a_reserved_block_is_blackholed_once(tmp_path, pool):
+    """R3-M1: a pool equal to a JAIL_BLACKHOLES entry emitted that blackhole twice (EEXIST),
+    failing every networked spawn. The pool blackhole is always emitted; the duplicate goes."""
+    e = NetEnv(tmp_path)
+    try:
+        cfg = h.HelperConfig(**{**e.cfg.__dict__, "net_pool": pool})
+        e.helper.cfg = cfg
+        e.helper._guest_pool = h.AddrPool(ipaddress.IPv4Network(pool), 30)
+        e.gen()
+        jail, _ = e.spawn_restore()
+        holes = [a[-1] for a in e.fake.ran if "blackhole" in a and f"bbfcj-{JID}" in a]
+        assert pool in holes and len(holes) == len(set(holes))
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_a_pool_blackhole_survives_a_bypassed_allow_equal_to_it(net):
+    up = h.Uplink(name=UPLINK, netns=UPNS)
+    cfg = h.HelperConfig(**{**net.cfg.__dict__, "net_pool": "192.168.0.0/16"})
+    object.__setattr__(up, "allow", ("192.168.0.0/16",))
+    lease = net.helper._allocate_lease(up, 555)
+    holes = [a[-1] for a in h.net_plumb_argvs(cfg, "bbfcj-x", 1, lease) if "blackhole" in a]
+    assert holes.count("192.168.0.0/16") == 1
+    net.helper._release_lease(lease)
