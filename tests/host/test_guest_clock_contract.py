@@ -172,7 +172,7 @@ def test_the_shipped_init_counts_as_starting_the_service():
     "PYTHONUNBUFFERED=1 python3 /opt/blastbox/sync_clock.py &",
     "python3 /opt/blastbox/sync_clock.py&",
     "setsid python3 /opt/blastbox/sync_clock.py &",
-    "true && python3.12 /opt/blastbox/sync_clock.py x > /dev/console 2>&1 &",
+    "true; python3.12 /opt/blastbox/sync_clock.py x > /dev/console 2>&1 &",
 ])
 def test_every_ordinary_way_to_start_the_service_counts(line):
     """S6: parsed (shlex), not an anchored regex."""
@@ -199,15 +199,16 @@ def test_a_plainly_absent_service_is_absent_even_with_an_unjudgeable_init(tmp_pa
     assert rs.detect_guest_features(t) == "-"
 
 
-def test_an_unjudgeable_first_init_falls_through_to_the_next(tmp_path):
-    """S7: /init a directory, a good sbin/init -> judged by sbin/init."""
+def test_an_unjudgeable_init_is_unknown_even_with_a_good_sbin_init(tmp_path):
+    """T7 (supersedes round 3's S7 tree 2): FC boots init=/init only; a directory there is
+    unjudgeable, whatever sbin/init says."""
     t = tmp_path / "t"
     (t / "opt" / "blastbox").mkdir(parents=True)
     (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
     (t / "init").mkdir()
     (t / "sbin").mkdir()
     (t / "sbin" / "init").write_text("python3 /opt/blastbox/sync_clock.py &\n")
-    assert rs.detect_guest_features(t) == "clock-sync"
+    assert rs.detect_guest_features(t) == ""
 
 
 def test_only_unjudgeable_inits_is_unknown(tmp_path):
@@ -216,3 +217,66 @@ def test_only_unjudgeable_inits_is_unknown(tmp_path):
     (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
     (t / "init").mkdir()
     assert rs.detect_guest_features(t) == ""
+
+
+# --------------------------------------------------------------------------- marla round 4
+_P = "/opt/blastbox/sync_clock.py"
+
+
+@pytest.mark.parametrize("line,want", [
+    # PASS: an unconditional top-level start
+    (f'python3 {_P} "$U" &', "clock-sync"),
+    (f"python3 {_P} > /dev/console 2>&1 &", "clock-sync"),
+    (f'python3 {_P} "$DROP_USER" \\\n    > /dev/console 2>&1 &', "clock-sync"),
+    (f"</dev/null python3 {_P} &", "clock-sync"),
+    (f"python3 -W ignore {_P} &", "clock-sync"),
+    (f"true; python3 -u {_P} &", "clock-sync"),
+    (f"exec {_P}", "clock-sync"),
+    # WARN (''): a mention that is not a provable start
+    (f"while true; do python3 {_P}; sleep 1; done &", ""),
+    (f"( python3 {_P} & )", ""),
+    (f"{{ python3 {_P}; }} &", ""),
+    (f"if [ -x /usr/bin/python3 ]; then python3 {_P} & fi", ""),
+    (f"test -f /run/enable-clock && python3 {_P} &", ""),
+    (f"command -v {_P} >/dev/null || echo missing", ""),
+    (f": > {_P}", ""),
+    ("> sync_clock.py", ""),
+    (f"python3 -c'print(1)' {_P}", ""),
+    (f"python3 -m runpy {_P}", ""),
+    (f"echo {_P}", ""),
+    (f'python3 "unterminated {_P}', ""),
+    # FAIL ('-'): init never mentions it
+    (f"# python3 {_P} &", "-"),
+    ("exec setpriv --reuid x python3 /opt/blastbox/run_guest.py", "-"),
+])
+def test_the_clock_start_verdict_is_conservative(line, want):
+    """T6: PASS only for a provable unconditional start, FAIL only when init never names the
+    service; everything ambiguous is '' (preflight WARNs), so no parser gap FAILs a good image."""
+    assert rs._init_clock_verdict(f"#!/bin/sh\n{line}\n".encode()) == want
+
+
+def _linked_init_tree(tmp_path, name, init_text, sbin_text):
+    t = tmp_path / name
+    (t / "opt" / "blastbox").mkdir(parents=True)
+    (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
+    (t / "opt" / "blastbox" / "init.sh").write_text(init_text)
+    os.symlink("opt/blastbox/init.sh", t / "init")
+    (t / "sbin").mkdir()
+    (t / "sbin" / "init").write_text(sbin_text)
+    return t
+
+
+def test_only_slash_init_is_judged_because_fc_boots_init_slash_init(tmp_path):
+    """T7: an unjudgeable /init is '' whatever sbin/init says (the kernel never falls back)."""
+    start = f"python3 {_P} &\n"
+    assert rs.detect_guest_features(_linked_init_tree(tmp_path, "a", start, "#!/bin/sh\n")) == ""
+    assert rs.detect_guest_features(_linked_init_tree(tmp_path, "b", "#!/bin/sh\n", start)) == ""
+    t = tmp_path / "c"
+    (t / "opt" / "blastbox").mkdir(parents=True)
+    (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
+    (t / "init").write_text(start)
+    (t / "sbin").mkdir()
+    (t / "sbin" / "init").write_text("#!/bin/sh\n")
+    assert rs.detect_guest_features(t) == "clock-sync"
+    (t / "init").unlink()
+    assert rs.detect_guest_features(t) == "-"                # no /init: nothing starts it

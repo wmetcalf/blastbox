@@ -275,7 +275,6 @@ def write_into_tree(
 #: The guest clock service a warm restore needs before input (deploy/firecracker/sync_clock.py,
 #: started by PID 1): without it a non-root agent refuses a skewed restore, fail-closed.
 CLOCK_SERVICE_PATH = "opt/blastbox/sync_clock.py"
-_INIT_PATHS = ("init", "sbin/init")
 _INIT_READ_CAP = 256 * 1024
 
 
@@ -319,68 +318,99 @@ def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
 
 
 #: Words that run the NEXT word as the command (with their own options), and interpreters.
-_WRAPPERS = frozenset({"exec", "nohup", "env", "setsid", "nice", "ionice", "chrt", "stdbuf",
-                       "command", "builtin"})
-_INTERPRETER = re.compile(r"python3?(\.\d+)?")
+_WRAPPERS = frozenset({"exec", "nohup", "env", "setsid", "nice", "ionice", "chrt", "stdbuf"})
+_INTERPRETER = re.compile(r"python(3(\.\d+)?)?")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
-_SEPARATORS = frozenset({"&", ";", "|", "&&", "||", ";;", "&;", "|&"})
+#: Separators; a segment after one of the first two runs unconditionally.
+_UNCONDITIONAL_SEPS = frozenset({";", "&"})
+_SEPARATORS = frozenset({";", "&", "|", "&&", "||", ";;", "|&", "&;"})
+#: A line opening with one of these is a compound command: never provably unconditional.
+_SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "fi", "while", "until", "do", "done",
+                             "for", "case", "esac", "(", ")", "{", "}", "!", "time", "select",
+                             "function", "((", "))", "[[", "]]"})
+#: Interpreter flags that take the NEXT word as their argument.
+_FLAG_WITH_ARG = frozenset({"-W", "-X", "-Q"})
 
 
-def _segment_runs_clock_service(words: "list[str]") -> bool:
+def _starts_here(words: "list[str]") -> bool:
+    """One unconditional segment's words (redirections removed): its first real command word
+    runs the service file -- directly, or via a python interpreter with flags."""
     i = 0
     while i < len(words) and (_ASSIGNMENT.fullmatch(words[i])
                               or os.path.basename(words[i]) in _WRAPPERS):
         i += 1
-        # a wrapper's own options (nice -n 5, env -i, chrt -f 1)
-        while i < len(words) and words[i].startswith("-"):
+        while i < len(words) and words[i].startswith("-"):     # the wrapper's own options
             i += 1
             if i < len(words) and words[i].isdigit():
                 i += 1
     if i < len(words) and _INTERPRETER.fullmatch(os.path.basename(words[i])):
         i += 1
         while i < len(words) and words[i].startswith("-"):
-            if words[i] in ("-c", "-m"):      # running something else, not the service file
+            if words[i][:2] in ("-c", "-m"):     # runs something else, not the service file
                 return False
-            i += 1
+            i += 2 if words[i] in _FLAG_WITH_ARG else 1
     return i < len(words) and os.path.basename(words[i]) == "sync_clock.py"
 
 
-def _init_starts_clock_service(init: bytes) -> bool:
-    """Whether a shell init STARTS the clock service: parsed (shlex, comments dropped, split
-    on & ; | && ||), skipping VAR= assignments, wrappers (exec, nohup, env, setsid, ...) and a
-    python interpreter with its options. A mention, an echo or a comment does not count; an
-    unparsable line counts as not starting it (fail-closed)."""
+def _init_clock_verdict(init: bytes) -> str:
+    """Tri-state, CONSERVATIVE (no parser gap can FAIL a good image):
+
+    ``clock-sync`` -- some line has an UNCONDITIONAL top-level segment (opening the line or after
+    ``;``/``&``, the line not a compound command) whose first real command word starts the
+    service; ``-`` -- no lexed token anywhere names the service; ``""`` -- every other case (a
+    mention that is not a provable start: echo, loops, subshells, guards, ``&&``, a lex error)."""
     import shlex
 
-    for raw in init.decode("utf-8", "replace").splitlines():
-        if "sync_clock.py" not in raw:
-            continue
+    text = re.sub(r"\\\r?\n", " ", init.decode("utf-8", "replace"))   # join continuations
+    mentioned = False
+    for raw in text.splitlines():
         try:
             lexer = shlex.shlex(raw, posix=True, punctuation_chars=True)
             lexer.whitespace_split = True
             lexer.commenters = "#"
             tokens = list(lexer)
         except ValueError:
+            if "sync_clock.py" in raw.split("#", 1)[0]:
+                mentioned = True                 # a mention we cannot judge: ambiguous
             continue
+        if not any(os.path.basename(t) == "sync_clock.py" for t in tokens):
+            continue
+        mentioned = True
+        if tokens and tokens[0] in _SHELL_KEYWORDS:
+            continue                             # a compound command: never provable
         segment: list[str] = []
+        unconditional = True
+        skip_target = False
         for tok in [*tokens, ";"]:
-            if tok in _SEPARATORS or (tok and set(tok) <= set("&;|")):
-                if _segment_runs_clock_service(segment):
-                    return True
+            if skip_target:
+                skip_target = False
+                continue
+            if tok in _SEPARATORS:
+                if unconditional and segment and segment[0] not in _SHELL_KEYWORDS \
+                        and _starts_here(segment):
+                    return "clock-sync"
                 segment = []
-            elif tok[:1] in "<>" or tok[-1:] in "<>":
-                continue                       # a redirection operator, not a command word
-            else:
-                segment.append(tok)
-    return False
+                unconditional = tok in _UNCONDITIONAL_SEPS
+                continue
+            if set(tok) <= set("<>&|") and ("<" in tok or ">" in tok):
+                # a redirection: drop it, its target word, and an fd digit before it
+                if segment and segment[-1].isdigit():
+                    segment.pop()
+                skip_target = True
+                continue
+            segment.append(tok)
+    return "" if mentioned else "-"
+
+
+def _init_starts_clock_service(init: bytes) -> bool:
+    return _init_clock_verdict(init) == "clock-sync"
 
 
 def detect_guest_features(tree: Path | str) -> str:
-    """What the image in ``tree`` can do, as the stamp records it: ``clock-sync`` when it ships
-    the guest clock service AND an init starts it (an uncommented invocation); ``-`` when it
-    positively does not; ``""`` (unknown, never judged as absent) when it could not be told.
-    A service plainly absent is ``-`` without reading any init; each init path is tried, and
-    one that cannot be judged does not stop the next."""
+    """What the image in ``tree`` can do, as the stamp records it: ``clock-sync`` (it ships the
+    guest clock service AND /init provably starts it), ``-`` (the service is absent, or /init
+    never names it, or there is no /init), ``""`` (unknown: anything that could not be judged).
+    Only ``/init`` is judged: Firecracker boots ``init=/init`` and the kernel never falls back."""
     tree = Path(tree)
     try:
         service = _read_tree_file(tree, CLOCK_SERVICE_PATH, 1) is not None
@@ -388,16 +418,14 @@ def detect_guest_features(tree: Path | str) -> str:
         return ""
     if not service:
         return "-"
-    undecided = False
-    for p in _INIT_PATHS:
-        try:
-            init = _read_tree_file(tree, p, _INIT_READ_CAP)
-        except _CannotTell:
-            undecided = True
-            continue
-        if init is not None:
-            return "clock-sync" if _init_starts_clock_service(init) else "-"
-    return "" if undecided else "-"
+    try:
+        init = _read_tree_file(tree, "init", _INIT_READ_CAP)
+    except _CannotTell:
+        return ""
+    if init is None:
+        return "-"
+    verdict = _init_clock_verdict(init)
+    return verdict
 
 
 def clock_verdict(stamp: "RootfsStamp") -> "tuple[str, str]":
