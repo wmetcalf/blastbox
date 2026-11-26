@@ -22,14 +22,16 @@ _OLD = {"protocol": 1, "firecracker": "1.16.0", "apparmor": True, "ready_port": 
 _NEW = {**_OLD, "features": ["net/1"],
         "uplinks": {"mailtor": {"kind": "routed", "netns_ino": 555},
                     "registry": {"kind": "proxy-only", "netns_ino": 556}}}
-_UPLINK_ENV = {"BLASTBOX_NETPOLICY_MAIL": "exit=tor,fc_uplink=mailtor"}
+_PERSONALITY = {"BLASTBOX_NETPOLICY_MAIL": "exit=tor,fc_uplink=mailtor"}
+#: A networked POOL: its bases boot with this uplink (what fc-jailer/fc-net gate on).
+_UPLINK_ENV = {**_PERSONALITY, "BLASTBOX_FC_NET_UPLINK": "mailtor"}
 
 
 # --------------------------------------------------------------------------- which uplinks
 def test_the_uplinks_a_dispatcher_uses_come_from_personalities_and_the_explicit_knob():
     assert fc_net_uplinks({}) == []
-    assert fc_net_uplinks(_UPLINK_ENV) == ["mailtor"]
-    env = {**_UPLINK_ENV, "BLASTBOX_NETPOLICY_REG": "exit=httpproxy,fc_uplink=registry",
+    assert fc_net_uplinks(_PERSONALITY) == ["mailtor"]
+    env = {**_PERSONALITY, "BLASTBOX_NETPOLICY_REG": "exit=httpproxy,fc_uplink=registry",
            "BLASTBOX_FC_NET_UPLINK": " extra "}
     assert fc_net_uplinks(env) == ["extra", "mailtor", "registry"]
 
@@ -154,7 +156,7 @@ class NetHost(FakeHost):
         return self.ns_inodes.get(path)
 
 
-_MAP = "/run/blastbox-fc-jail/uplinks.json"
+_MAP = "/run/blastbox-fc-jail/helper.sock.uplinks.json"
 _FORBIDDEN = (None, "forbidden", "uid 0 is not allowed (--allow-uid)")
 
 
@@ -222,7 +224,8 @@ def test_fc_net_only_runs_read_only_commands():
 
 @pytest.mark.parametrize("ruleset", [
     "-A FORWARD -i bbu0123456789a -j ACCEPT\n",
-    ":BFC-mail - [0:0]\n",
+    ":BFCN_3f2a9c1d0b7e4a5f6c8d - [0:0]\n",
+    "-A FORWARD -i bfc0123456789a -j BFCF_3f2a9c1d0b7e4a5f6c8d\n",
     "-A PREROUTING -j BBVM_10_250_0_2\n",
 ])
 def test_the_host_ruleset_guard_fails_on_any_blastbox_fc_object(ruleset):
@@ -233,7 +236,7 @@ def test_the_host_ruleset_guard_fails_on_any_blastbox_fc_object(ruleset):
 def test_the_ruleset_guard_also_reads_nft():
     host = _net_host()
     host.commands[("/usr/sbin/nft", "list", "ruleset")] = (
-        0, "table ip bfc_mail {\n chain x {\n }\n}\n", "")
+        0, "table ip filter {\n chain BFCI_3f2a9c1d0b7e4a5f6c8d {\n }\n}\n", "")
     c = _fc_net(host)
     assert c.status is Status.FAIL and "host firewall" in c.detail
 
@@ -293,7 +296,9 @@ def test_a_proxy_only_uplink_must_not_forward():
     c = _fc_net(host)
     assert c.status is Status.FAIL and "registry" in c.detail and "forward" in c.detail
     host.files["/proc/4243/net/snmp"] = "Ip: Forwarding DefaultTTL\nIp: 2 64\n"
-    assert _fc_net(host).status is Status.PASS
+    c = _fc_net(host)
+    # Not forwarding now; only the cold-personality note (mailtor is not this pool's) remains.
+    assert c.status is Status.WARN and "forward" not in c.detail and "mailtor" in c.detail
 
 
 def test_an_uplink_netns_without_a_live_process_fails():
@@ -332,3 +337,44 @@ def test_unjailed_networked_fc_is_skipped_with_the_reason():
 
 def test_no_networked_pool_no_fc_net_check():
     assert "fc-net" not in _by_name(pf.run_preflight(_healthy(), ["firecracker"]))
+
+
+
+# --------------------------------------------------------------------------- marla round 1
+@pytest.mark.parametrize("line", [
+    "-A INPUT -s 2001:db8::bfc3/128 -j ACCEPT",            # an IPv6 group
+    "-A INPUT -s fd00:1:2:3::bfc1/128 -j DROP",
+    "# keep the bfcache warm",                             # a comment
+    "-A OUTPUT -m comment --comment bbuffer -j ACCEPT",
+])
+def test_the_ruleset_guard_matches_only_real_fc_netd_object_names(line):
+    """C12: the guard matched any token starting with bfc/bbu."""
+    c = _fc_net(_net_host(ruleset="*filter\n" + line + "\n"))
+    assert c.status is Status.PASS, c.detail
+
+
+def test_a_personality_uplink_without_a_networked_pool_only_warns():
+    """C9: an offline pool sharing a personality that names an uplink is not a FAIL -- the
+    runtime only ever uses BLASTBOX_FC_NET_UPLINK; those jobs run cold."""
+    host = _healthy(env={"BLASTBOX_NETPOLICY_REGISTRY": "exit=httpproxy,fc_uplink=registry"})
+    host.jail = (_OLD, "", "")
+    by = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert by["fc-jailer"].status is Status.PASS
+    assert by["fc-net"].status is Status.WARN and "cold" in by["fc-net"].detail
+    assert "registry" in by["fc-net"].detail
+
+
+def test_a_pool_uplink_the_helper_lacks_still_fails():
+    host = _healthy(env={"BLASTBOX_FC_NET_UPLINK": "mailtor"})
+    host.jail = (_OLD, "", "")
+    assert _by_name(pf.run_preflight(host, ["firecracker"]))["fc-jailer"].status is Status.FAIL
+
+
+def test_the_profile_self_test_says_what_it_does_and_does_not_check(monkeypatch):
+    """C13: it judges the dispatcher package's render, not the installed helper's loaded
+    profiles -- the message must say so."""
+    real = h.render_profile
+    monkeypatch.setattr(h, "render_profile",
+                        lambda *a, **kw: real(*a, **kw).replace("  deny mount,\n", ""))
+    c = _by_name(pf.run_preflight(_healthy(), ["firecracker"]))["sandbox-confinement"]
+    assert c.status is Status.FAIL and "not the installed" in c.detail

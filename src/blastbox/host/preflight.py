@@ -25,6 +25,7 @@ import subprocess
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 
 DOC = "docs/HOST-PREP.md"
 
@@ -964,9 +965,10 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
             text += "; uplinks " + ", ".join(f"{n} ({offered[n].get('kind')})"
                                              for n in sorted(offered))
     try:
-        wanted = fc_net_uplinks(env)
+        fc_net_uplinks(env)                        # validates BLASTBOX_FC_NET_UPLINK
     except ValueError as exc:
         return str(exc), text
+    wanted = _pool_uplinks(env)
     if not wanted:
         return "", text
     if NET_FEATURE not in feats:
@@ -984,9 +986,11 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
 
 
 #: Host-firewall objects only a blastbox FC data plane would name: the gateway-side veth peers
-#: (bbu<11 hex>), and the retired fc-netd chains (BFC*/bfc*, BBVM_*). Will's standing rule is
+#: (bbu<11 hex>), and the retired fc-netd objects (taps bfc<11 hex>, chains BFCN_/BFCI_/BFCF_*,
+#: BBVM_/BBVMIN_*) -- whole names only, never a prefix of an IPv6 group. Will's standing rule is
 #: that blastbox never writes the host firewall; this guard reads it to prove that.
-_HOST_RULESET_FC = re.compile(r"\b(bbu[0-9a-f]{11}|BFC|bfc|BBVM)")
+_HOST_RULESET_FC = re.compile(
+    r"\b(bbu[0-9a-f]{11}|bfc[0-9a-f]{11}|BFC[NIF]_\w+|BBVM(IN)?_\w+)\b")
 
 
 def _host_ruleset_guard(host: HostView) -> tuple[str, str]:
@@ -1029,10 +1033,20 @@ def _netdev_names(text: str | None) -> list[str]:
     return [ln.split(":", 1)[0].strip() for ln in (text or "").splitlines()[2:] if ":" in ln]
 
 
+def _pool_uplinks(env: Mapping[str, str]) -> list[str]:
+    """The uplink THIS pool's bases boot with (BLASTBOX_FC_NET_UPLINK), as a 0/1-item list."""
+    from blastbox.host.netpolicy import ENV_FC_NET_UPLINK  # noqa: PLC0415
+
+    name = env.get(ENV_FC_NET_UPLINK, "").strip()
+    return [name] if name else []
+
+
 def _read_uplink_map(host: HostView, socket_path: str) -> "dict[str, Mapping[str, object]] | None":
-    """The jail helper's root-readable uplink map (``uplinks.json`` next to its socket): what
+    """The jail helper's root-readable uplink map (``<socket>.uplinks.json``): what
     a ROOT preflight uses instead of a hello, which the helper never answers for uid 0."""
-    raw = host.read(os.path.join(os.path.dirname(socket_path), "uplinks.json"))
+    from blastbox.host.runtime.fc_jail_helper import uplink_map_path  # noqa: PLC0415
+
+    raw = host.read(str(uplink_map_path(Path(socket_path))))
     if raw is None:
         return None
     try:
@@ -1051,9 +1065,10 @@ def _root_missing_uplinks(host: HostView, socket_path: str) -> str:
     from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
 
     try:
-        wanted = fc_net_uplinks(host.env)
+        fc_net_uplinks(host.env)
     except ValueError as exc:
         return str(exc)
+    wanted = _pool_uplinks(host.env)
     declared = _read_uplink_map(host, socket_path) if wanted else None
     if not wanted or declared is None:
         return ""
@@ -1080,11 +1095,19 @@ def _check_fc_net(host: HostView) -> Check | None:
 
     doc = f"{DOC}#networked-jails-net1-uplinks"
     try:
-        wanted = fc_net_uplinks(host.env)
+        named = fc_net_uplinks(host.env)
     except ValueError as exc:
         return Check("fc-net", Status.FAIL, f"{exc}: the FC tier refuses to start", doc)
-    if not wanted:
+    if not named:
         return None
+    wanted = _pool_uplinks(host.env)
+    # The runtime only ever uses THIS pool's uplink: personalities naming another (or any,
+    # on an offline pool) run cold -- reported, never a FAIL.
+    cold = [u for u in named if u not in wanted]
+    cold_note = (f"personalities naming fc_uplink {', '.join(cold)} run cold here: this pool's "
+                 f"BLASTBOX_FC_NET_UPLINK is {wanted[0] if wanted else 'unset'}") if cold else ""
+    if not wanted:
+        return Check("fc-net", Status.WARN, cold_note, doc)
     if not _fc_jailed(host.env):
         return Check("fc-net", Status.WARN,
                      "skipped: networked Firecracker needs the jail helper with net/1 "
@@ -1163,6 +1186,8 @@ def _check_fc_net(host: HostView) -> Check | None:
             notes.append(f"{total_peers - networked} gateway peer(s) with no networked jail "
                          "visible (orphans, or jails mid-spawn): the helper sweeps them when "
                          "it restarts")
+    if cold_note:
+        notes.append(cold_note)
     if problems:
         return Check("fc-net", Status.FAIL, "; ".join(problems + notes), doc)
     if notes:
@@ -1719,7 +1744,9 @@ def _check_sandbox_confinement(host: HostView, procs: Sequence[_Proc],
         bad = _jail_profile_variant_problems()
         if bad:
             return Check("sandbox-confinement", Status.FAIL,
-                         "the per-jail AppArmor profile this blastbox renders is wrong: "
+                         "the per-jail AppArmor profile TEMPLATE in this blastbox package is wrong "
+                         "(a self-test of the dispatcher's render, not the installed helper's "
+                         "loaded profiles): "
                          + "; ".join(bad), doc)
     if not procs:
         return Check("sandbox-confinement", Status.PASS,
