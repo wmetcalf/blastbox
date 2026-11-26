@@ -1266,8 +1266,10 @@ class Helper:
         self._uplink_bad: dict[str, str] = {}
         #: Set when a HOST route conflicts with a pool: every uplink is unavailable.
         self._net_bad = ""
-        #: Every IPv4 address on the host's interfaces as /32 (read at startup).
+        #: Every IPv4 address on the host's interfaces as /32 (re-read per spawn and net_up).
         self._host_blackholes: "tuple[str, ...]" = ()
+        #: The last failed read's error ("" after a good one): transient, never latched.
+        self._host_addrs_err = ""
         self._prepare_locks: dict[str, threading.Lock] = {
             u.name: threading.Lock() for u in cfg.uplinks}
         self._fchown = fchown
@@ -1413,17 +1415,21 @@ class Helper:
             _log.error("fc_jail.net_disabled %s: networked jails refused until the helper is "
                        "restarted with non-conflicting pools", self._net_bad)
 
-    def _host_view(self, jail: Jail) -> "tuple[tuple[str, ...], tuple[str, ...]]":
-        """(host /32s, the jail's effective allow) as of NOW: the addresses are re-read."""
-        if self.cfg.uplinks:
-            self.read_host_addresses()
+    def _host_view(self, jail: Jail, *, fresh: bool = True
+                   ) -> "tuple[tuple[str, ...], tuple[str, ...]]":
+        """(host /32s, the jail's effective allow) as of NOW: the addresses are re-read, and an
+        unreadable list refuses THIS op (fail-closed, never a stale list) without latching."""
+        if self.cfg.uplinks and fresh and not self.read_host_addresses():
+            raise HelperError("uplink_unavailable",
+                              f"cannot read the host's addresses: {self._host_addrs_err}")
         lease = jail.net_lease
         allow = effective_allow(lease.uplink, self._host_blackholes) if lease else ()
         return self._host_blackholes, allow
 
-    def read_host_addresses(self) -> None:
-        """The host's own IPv4 addresses, blackholed (/32) in every networked jail. Unreadable
-        = networked jails disabled (that guarantee cannot be made without them)."""
+    def read_host_addresses(self) -> bool:
+        """The host's own IPv4 addresses, blackholed (/32) in every networked jail. False when
+        they could not be read: the CURRENT op is refused, and the error (``_host_addrs_err``)
+        clears on the next good read -- a transient failure never latches (S2)."""
         try:
             proc = self._run([self.cfg.ip, "-j", "-4", "addr", "show"], capture_output=True,
                              check=True, timeout=10)
@@ -1439,8 +1445,12 @@ class Helper:
                         found.append(f"{addr}/32")
             self._host_blackholes = tuple(dict.fromkeys(found))
         except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
-            self._net_bad = f"cannot read the host's addresses: {exc}"
-            _log.error("fc_jail.net_disabled %s", self._net_bad)
+            self._host_addrs_err = str(exc) or type(exc).__name__
+            _log.error("fc_jail.host_addresses_unreadable %s (this op refused; retried on the "
+                       "next)", self._host_addrs_err)
+            return False
+        self._host_addrs_err = ""
+        return True
 
     def _uplink_peers(self, up: Uplink) -> "list[str]":
         proc = self._run([self.cfg.ip, "-n", up.netns, "-o", "link", "show"],
@@ -1586,7 +1596,11 @@ class Helper:
         elif info.userns_ino != init_user:
             why = "not owned by the initial user namespace"
         elif expect_ino is not None and info.ino != expect_ino:
-            why = "the gateway netns was replaced since this jail was spawned"
+            # Its own code: the SLOT is stale (its veth went with the old gateway), not the job
+            # and not the uplink -- the client recycles every slot of that gateway generation.
+            raise HelperError("uplink_replaced",
+                              f"{up.name}: the gateway netns was replaced since this jail was "
+                              f"spawned (gen {expect_ino} -> {info.ino})")
         else:
             with self._lock:
                 netns = [j.netns for j in self._jails.values() if not j.destroyed]
@@ -1832,6 +1846,9 @@ class Helper:
             uplinks[up.name] = {"kind": up.kind, "netns_ino": ino}
             if bad:
                 uplinks[up.name]["error"] = bad
+            elif self._host_addrs_err:
+                uplinks[up.name]["error"] = ("transient: cannot read the host's addresses: "
+                                             f"{self._host_addrs_err}")
         return {"protocol": PROTOCOL_VERSION, "firecracker": self.fc_version,
                 "apparmor": self.apparmor, "ready_port": READY_PORT,
                 "features": list(FEATURES), "uplinks": uplinks}, []
@@ -2034,6 +2051,9 @@ class Helper:
                 "guest_cidr": lease.guest_cidr if lease else None,
                 "gateway_ipv4": lease.gateway_ipv4 if lease else None,
                 "uplink_addr": lease.uplink_addr if lease else None,
+                # The gateway netns instance this jail's veth lives in (S4): a later
+                # `uplink_replaced` refusal invalidates every slot of this generation.
+                "uplink_gen": lease.uplink_ino if lease else None,
             }
         return reply, ([listener_fd] if listener_fd is not None else [])
 
@@ -2090,6 +2110,10 @@ class Helper:
             ino = self._verify_uplink(up)
         except HelperError:
             return
+        if not self.read_host_addresses():
+            # Refused (capacity), never plumbed with a stale list.
+            raise HelperError("uplink_unavailable",
+                              f"cannot read the host's addresses: {self._host_addrs_err}")
         with self._prepare_locks.setdefault(up.name, threading.Lock()):
             try:
                 self._prepare_uplink(up, ino)
@@ -2187,7 +2211,8 @@ class Helper:
             if jail.net is not None:
                 # Inside the jail's OWN netns, as root, before the jailer exists: the tap must be
                 # there before a snapshot load opens it. Links down, forwarding off.
-                host, allow = self._host_view(jail)
+                # Read by _prepare_for_spawn just before (outside the global lock).
+                host, allow = self._host_view(jail, fresh=False)
                 self._net_run(net_plumb_argvs(cfg, jail.netns, jail.uid, jail.net_lease, host,
                                               allow))
                 if jail.net_lease is not None:
@@ -2335,8 +2360,6 @@ class Helper:
             # The host's addresses NOW (DHCP, a late docker bridge): any new /32 is blackholed
             # before forwarding, and an allow that now covers one is skipped.
             host, allow = self._host_view(jail)
-            if self._net_bad:
-                raise HelperError("uplink_unavailable", f"uplink {jail.net}: {self._net_bad}")
             needed = _jail_blackholes(self.cfg, allow, host)
             add = tuple(p for p in needed if p not in jail.net_holes)
             # An allow whose block is blackholed in this jail (it covered a host address at

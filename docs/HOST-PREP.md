@@ -390,7 +390,9 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
 - Before forwarding is turned on, every networked jail netns gets **blackhole routes** for both
   lease pools (the other jails), every IPv4 address on the host's own interfaces (/32, read at
   helper start and RE-READ at every spawn and net_up, so a DHCP or late docker-bridge address is
-  covered; the unit orders the helper after `network-online.target`), 169.254/16, 127/8, 0/8, 100.64/10, 224/4, 198.18/15, 240/4 and RFC1918: sibling,
+  covered for jails that reach net_up after it appears; an unreadable list refuses only that
+  spawn/net_up and clears on the next good read; the unit orders the helper after
+  `network-online.target`), 169.254/16, 127/8, 0/8, 100.64/10, 224/4, 198.18/15, 240/4 and RFC1918: sibling,
   host and metadata isolation is the helper's guarantee, not the gateway image's. An uplink whose
   upstream is legitimately RFC1918 names EXACT prefixes with `allow=10.20.0.0/16+192.168.5.0/24`
   (an allow equal to or containing a host address is skipped, with an error naming it -- the host

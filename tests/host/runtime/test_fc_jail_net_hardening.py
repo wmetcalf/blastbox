@@ -669,3 +669,58 @@ def test_the_helper_unit_waits_for_the_network():
     after = " ".join(ln for ln in unit.splitlines() if ln.startswith("After="))
     wants = " ".join(ln for ln in unit.splitlines() if ln.startswith("Wants="))
     assert "network-online.target" in after and "network-online.target" in wants
+
+
+# --------------------------------------------------------------------------- marla round 3
+def test_one_failed_host_address_read_fails_only_that_op(net):
+    """S2: a transient `ip -j -4 addr show` failure used to latch _net_bad forever, disabling
+    every networked jail until a helper restart."""
+    net.gen()
+    jail, _ = net.spawn_restore(jail_id=JID)
+    jail.sealed = True
+    state = {"n": 0}
+
+    def fail(a):
+        if a[1:3] == ["-j", "-4"] and "addr" in a and state["n"] == 0:
+            state["n"] += 1
+            return True
+        return False
+    net.fake.fail = fail
+    assert _code(lambda: net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])) \
+        == "uplink_unavailable"
+    net.fake.fail = None
+    assert net.helper._net_bad == ""
+    net.fake.host_addrs = [_addr("203.0.113.7")]
+    j2, _ = net.spawn_restore(jail_id=JID2)
+    j2.sealed = True
+    net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID2}, [])
+    assert _route(net.fake, f"bbfcj-{JID2}", "203.0.113.7") == "blackhole"
+    assert net.helper._host_addrs_err == ""
+
+
+def test_a_spawn_whose_host_address_read_fails_is_refused_not_stale(net):
+    net.gen()
+    net.fake.fail = lambda a: a[1:3] == ["-j", "-4"] and "addr" in a
+    assert _code(lambda: net.spawn_restore()) == "uplink_unavailable"
+    assert JID not in net.helper._jails
+    reply, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert "transient" in reply["uplinks"][UPLINK]["error"]
+    net.fake.fail = None
+    net.spawn_restore()                                # recovers on the next good read
+
+
+def test_the_spawn_reply_names_the_gateway_generation(net):
+    """S4: the gateway netns inode the helper verified, so a client can tell stale slots."""
+    net.gen()
+    _, reply = net.spawn_restore()
+    assert reply["net"]["uplink_gen"] == 555
+
+
+def test_net_up_after_the_gateway_was_replaced_says_so_distinctly(net):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=556, nstype=CLONE_NEWNET,
+                                                           userns_ino=7)
+    assert _code(lambda: net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])) \
+        == "uplink_replaced"

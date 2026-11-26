@@ -464,7 +464,7 @@ def test_a_boot_jail_gets_only_its_tap_and_no_lease(net):
     jail, reply = net.spawn_boot()
     assert set(net.fake.links[f"bbfcj-{JID}"]) == {"tap0"}
     assert reply["net"] == {"uplink": UPLINK, "mac": h.GUEST_MAC, "guest_cidr": None,
-                            "gateway_ipv4": None, "uplink_addr": None}
+                            "gateway_ipv4": None, "uplink_addr": None, "uplink_gen": None}
     assert net.fake.links[UPNS] == {}
     jail.sealed = True
     with pytest.raises(h.HelperError) as exc:
@@ -629,7 +629,7 @@ def test_net_up_refuses_when_the_gateway_netns_was_replaced_since_spawn(net):
     net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=556, nstype=CLONE_NEWNET,
                                                            userns_ino=7)
     assert _code(lambda: net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])) \
-        == "uplink_unavailable"
+        == "uplink_replaced"
 
 
 # --------------------------------------------------------------------------- lifecycle

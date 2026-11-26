@@ -72,7 +72,8 @@ _SLOW_OPS = {"asset": 900.0, "spawn": 900.0, "publish": 900.0}
 _TICK_BUDGET_S = 5.0
 #: spawn errors the helper raises before the jail is registered: nothing to clean up.
 _REFUSED_BEFORE_REGISTRATION = frozenset({"unknown_asset", "unknown_gen", "exists", "exhausted",
-                                          "bad_request", "unknown_jail", "uplink_unavailable"})
+                                          "bad_request", "unknown_jail", "uplink_unavailable",
+                                          "uplink_replaced"})
 _BUSY_RETRIES = 6
 
 
@@ -100,6 +101,9 @@ class JailNet:
     guest_cidr: "str | None"
     gateway_ipv4: "str | None"
     uplink_addr: "str | None"
+    #: The gateway netns generation (its inode) this jail was spawned against; None from a
+    #: helper that predates it.
+    uplink_gen: "int | None" = None
 
     @classmethod
     def from_reply(cls, raw: object) -> "JailNet":
@@ -109,7 +113,9 @@ class JailNet:
             return cls(uplink=str(raw["uplink"]), mac=str(raw["mac"]),
                        guest_cidr=_opt_str(raw["guest_cidr"]),
                        gateway_ipv4=_opt_str(raw["gateway_ipv4"]),
-                       uplink_addr=_opt_str(raw["uplink_addr"]))
+                       uplink_addr=_opt_str(raw["uplink_addr"]),
+                       uplink_gen=(int(raw["uplink_gen"]) if isinstance(raw.get("uplink_gen"), int)
+                                   and not isinstance(raw.get("uplink_gen"), bool) else None))
         except KeyError as exc:
             raise JailError("protocol", f"spawn: net reply lacks {exc}") from exc
 
