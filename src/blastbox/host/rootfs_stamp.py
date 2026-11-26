@@ -318,38 +318,86 @@ def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
         os.close(fd)
 
 
-#: An uncommented INVOCATION of the service: its path as a command word (optionally behind an
-#: interpreter), not a mention in an echo or a comment.
-_CLOCK_INVOCATION = re.compile(r"^(?:\S*python3?\S*\s+)?(?:\S*/)?sync_clock\.py(?:\s|$)")
+#: Words that run the NEXT word as the command (with their own options), and interpreters.
+_WRAPPERS = frozenset({"exec", "nohup", "env", "setsid", "nice", "ionice", "chrt", "stdbuf",
+                       "command", "builtin"})
+_INTERPRETER = re.compile(r"python3?(\.\d+)?")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+_SEPARATORS = frozenset({"&", ";", "|", "&&", "||", ";;", "&;", "|&"})
+
+
+def _segment_runs_clock_service(words: "list[str]") -> bool:
+    i = 0
+    while i < len(words) and (_ASSIGNMENT.fullmatch(words[i])
+                              or os.path.basename(words[i]) in _WRAPPERS):
+        i += 1
+        # a wrapper's own options (nice -n 5, env -i, chrt -f 1)
+        while i < len(words) and words[i].startswith("-"):
+            i += 1
+            if i < len(words) and words[i].isdigit():
+                i += 1
+    if i < len(words) and _INTERPRETER.fullmatch(os.path.basename(words[i])):
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            if words[i] in ("-c", "-m"):      # running something else, not the service file
+                return False
+            i += 1
+    return i < len(words) and os.path.basename(words[i]) == "sync_clock.py"
 
 
 def _init_starts_clock_service(init: bytes) -> bool:
+    """Whether a shell init STARTS the clock service: parsed (shlex, comments dropped, split
+    on & ; | && ||), skipping VAR= assignments, wrappers (exec, nohup, env, setsid, ...) and a
+    python interpreter with its options. A mention, an echo or a comment does not count; an
+    unparsable line counts as not starting it (fail-closed)."""
+    import shlex
+
     for raw in init.decode("utf-8", "replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        if "sync_clock.py" not in raw:
             continue
-        if _CLOCK_INVOCATION.match(line):
-            return True
+        try:
+            lexer = shlex.shlex(raw, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            lexer.commenters = "#"
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        segment: list[str] = []
+        for tok in [*tokens, ";"]:
+            if tok in _SEPARATORS or (tok and set(tok) <= set("&;|")):
+                if _segment_runs_clock_service(segment):
+                    return True
+                segment = []
+            elif tok[:1] in "<>" or tok[-1:] in "<>":
+                continue                       # a redirection operator, not a command word
+            else:
+                segment.append(tok)
     return False
 
 
 def detect_guest_features(tree: Path | str) -> str:
     """What the image in ``tree`` can do, as the stamp records it: ``clock-sync`` when it ships
-    the guest clock service AND its init starts it (an uncommented invocation); ``-`` when it
-    positively does not; ``""`` (unknown, never judged as absent) when a file could not be
-    read or judged."""
+    the guest clock service AND an init starts it (an uncommented invocation); ``-`` when it
+    positively does not; ``""`` (unknown, never judged as absent) when it could not be told.
+    A service plainly absent is ``-`` without reading any init; each init path is tried, and
+    one that cannot be judged does not stop the next."""
     tree = Path(tree)
     try:
         service = _read_tree_file(tree, CLOCK_SERVICE_PATH, 1) is not None
-        init = b""
-        for p in _INIT_PATHS:
-            got = _read_tree_file(tree, p, _INIT_READ_CAP)
-            if got is not None:
-                init = got
-                break
     except _CannotTell:
         return ""
-    return "clock-sync" if service and _init_starts_clock_service(init) else "-"
+    if not service:
+        return "-"
+    undecided = False
+    for p in _INIT_PATHS:
+        try:
+            init = _read_tree_file(tree, p, _INIT_READ_CAP)
+        except _CannotTell:
+            undecided = True
+            continue
+        if init is not None:
+            return "clock-sync" if _init_starts_clock_service(init) else "-"
+    return "" if undecided else "-"
 
 
 def clock_verdict(stamp: "RootfsStamp") -> "tuple[str, str]":

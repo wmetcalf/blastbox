@@ -160,3 +160,59 @@ def test_an_unknown_stamp_warns_in_preflight():
 def test_the_shipped_init_counts_as_starting_the_service():
     init = (Path(__file__).resolve().parents[2] / "deploy" / "firecracker" / "init").read_bytes()
     assert rs._init_starts_clock_service(init)
+
+
+# --------------------------------------------------------------------------- marla round 3
+@pytest.mark.parametrize("line", [
+    'python3 /opt/blastbox/sync_clock.py "$U" &',
+    "python3 -u /opt/blastbox/sync_clock.py &",
+    "exec python3 /opt/blastbox/sync_clock.py",
+    "nohup python3 /opt/blastbox/sync_clock.py &",
+    "/usr/bin/env python3 /opt/blastbox/sync_clock.py &",
+    "PYTHONUNBUFFERED=1 python3 /opt/blastbox/sync_clock.py &",
+    "python3 /opt/blastbox/sync_clock.py&",
+    "setsid python3 /opt/blastbox/sync_clock.py &",
+    "true && python3.12 /opt/blastbox/sync_clock.py x > /dev/console 2>&1 &",
+])
+def test_every_ordinary_way_to_start_the_service_counts(line):
+    """S6: parsed (shlex), not an anchored regex."""
+    assert rs._init_starts_clock_service(f"#!/bin/sh\n{line}\n".encode())
+
+
+@pytest.mark.parametrize("line", [
+    "# python3 /opt/blastbox/sync_clock.py &",
+    "echo python3 /opt/blastbox/sync_clock.py",
+    "echo 'see sync_clock.py docs'  # sync_clock.py",
+    "cat /opt/blastbox/sync_clock.py",
+    "python3 -c 'print(1)' /opt/blastbox/sync_clock.py",
+    'python3 "unterminated /opt/blastbox/sync_clock.py',
+])
+def test_mentions_comments_and_garbage_do_not_count(line):
+    assert not rs._init_starts_clock_service(f"#!/bin/sh\n{line}\n".encode())
+
+
+def test_a_plainly_absent_service_is_absent_even_with_an_unjudgeable_init(tmp_path):
+    """S7: no service file -> '-' without reading init (a usrmerge /sbin link is irrelevant)."""
+    t = tmp_path / "t"
+    (t / "usr" / "sbin").mkdir(parents=True)
+    os.symlink("usr/sbin", t / "sbin")
+    assert rs.detect_guest_features(t) == "-"
+
+
+def test_an_unjudgeable_first_init_falls_through_to_the_next(tmp_path):
+    """S7: /init a directory, a good sbin/init -> judged by sbin/init."""
+    t = tmp_path / "t"
+    (t / "opt" / "blastbox").mkdir(parents=True)
+    (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
+    (t / "init").mkdir()
+    (t / "sbin").mkdir()
+    (t / "sbin" / "init").write_text("python3 /opt/blastbox/sync_clock.py &\n")
+    assert rs.detect_guest_features(t) == "clock-sync"
+
+
+def test_only_unjudgeable_inits_is_unknown(tmp_path):
+    t = tmp_path / "t"
+    (t / "opt" / "blastbox").mkdir(parents=True)
+    (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
+    (t / "init").mkdir()
+    assert rs.detect_guest_features(t) == ""
