@@ -591,3 +591,81 @@ def test_the_hosts_own_addresses_and_reserved_ranges_are_blackholed(net):
     assert _route(net.fake, ns, "93.184.216.34") == "default"
     holes = [a[-1] for a in net.fake.ran if "blackhole" in a and ns in a]
     assert "203.0.113.10/32" in holes and len(holes) == len(set(holes))
+
+
+# --------------------------------------------------------------------------- marla round 2
+def _addr(ip):
+    return {"ifname": "eth0", "addr_info": [{"family": "inet", "local": ip}]}
+
+
+def test_an_address_that_appears_after_startup_is_blackholed_at_net_up(net):
+    """R4 / DQ2: host addresses are re-read at every net_up (DHCP, a late docker bridge)."""
+    net.fake.host_addrs = []
+    net.helper.read_host_addresses()                  # helper start: before DHCP
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    net.fake.host_addrs = [_addr("203.0.113.10")]
+    net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
+    ns = f"bbfcj-{JID}"
+    assert _route(net.fake, ns, "203.0.113.10") == "blackhole"
+    first_fwd = next(i for i, a in enumerate(net.fake.ran) if "net.ipv4.ip_forward=1" in a)
+    hole = max(i for i, a in enumerate(net.fake.ran) if "203.0.113.10/32" in a)
+    assert hole < first_fwd
+
+
+@pytest.mark.parametrize("allow", ["192.168.5.10/32", "192.168.5.0/24"])
+def test_an_allow_equal_to_or_containing_a_host_address_never_opens_it(tmp_path, allow, caplog):
+    """R6 / DQ2: the host blackhole wins -- the allow route is skipped with an error naming it;
+    never EEXIST, never a path to the host."""
+    up = h.Uplink(name=UPLINK, netns=UPNS, allow=(allow,))
+    e = NetEnv(tmp_path)
+    try:
+        e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
+        e.helper._uplinks = {UPLINK: up}
+        e.fake.host_addrs = [_addr("192.168.5.10")]
+        e.helper.read_host_addresses()
+        e.gen()
+        jail, _ = e.spawn_restore()
+        jail.sealed = True
+        e.helper.op_net_up(e.owner, {"op": "net_up", "jail": JID}, [])
+        ns = f"bbfcj-{JID}"
+        assert _route(e.fake, ns, "192.168.5.10") == "blackhole"
+        assert _route(e.fake, ns, "192.168.5.20") == "blackhole"   # 192.168/16 still holds
+        assert allow in caplog.text
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_an_allow_whose_host_address_appears_late_is_still_closed(tmp_path):
+    """An allow=192.168.0.0/16 lifts that block's blackhole at spawn; a host address inside it
+    appearing before net_up puts the block's blackhole back instead of routing it."""
+    up = h.Uplink(name=UPLINK, netns=UPNS, allow=("192.168.0.0/16",))
+    e = NetEnv(tmp_path)
+    try:
+        e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
+        e.helper._uplinks = {UPLINK: up}
+        e.gen()
+        jail, _ = e.spawn_restore()
+        jail.sealed = True
+        e.fake.host_addrs = [_addr("192.168.5.10")]
+        e.helper.op_net_up(e.owner, {"op": "net_up", "jail": JID}, [])
+        ns = f"bbfcj-{JID}"
+        assert _route(e.fake, ns, "192.168.5.10") == "blackhole"
+        assert _route(e.fake, ns, "192.168.9.9") == "blackhole"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_the_helper_unit_waits_for_the_network():
+    from pathlib import Path
+
+    unit = (Path(__file__).resolve().parents[3] / "deploy" / "systemd"
+            / "blastbox-fc-jail-helper.service").read_text()
+    after = " ".join(ln for ln in unit.splitlines() if ln.startswith("After="))
+    wants = " ".join(ln for ln in unit.splitlines() if ln.startswith("Wants="))
+    assert "network-online.target" in after and "network-online.target" in wants

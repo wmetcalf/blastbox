@@ -710,7 +710,8 @@ def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]",
 
 
 def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int, lease: "NetLease | None",
-                    host_blackholes: "tuple[str, ...]" = ()) -> "list[list[str]]":
+                    host_blackholes: "tuple[str, ...]" = (),
+                    allow: "tuple[str, ...] | None" = None) -> "list[list[str]]":
     """What ``spawn`` runs to give jail netns ``ns`` its network, in order. A boot jail
     (``lease`` None) gets only its tap: the base needs the NIC, never a path out. Links stay
     DOWN and forwarding OFF here; only ``net_up`` opens the jail."""
@@ -735,7 +736,8 @@ def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int, lease: "NetLease | N
         # allowed prefix EQUAL to an RFC1918 block replaces that block's blackhole (net_up
         # routes it to the gateway); adding the route over the blackhole would be EEXIST.
         *([ip, "-n", ns, "route", "add", "blackhole", prefix]
-          for prefix in _jail_blackholes(cfg, lease.uplink.allow, host_blackholes)),
+          for prefix in _jail_blackholes(
+              cfg, lease.uplink.allow if allow is None else allow, host_blackholes)),
         [ip, "-n", upns, "addr", "add", f"{lease.uplink_addr}/31", "dev", lease.peer],
         [ip, "-n", upns, "link", "set", lease.peer, "up"],
         [ip, "-n", upns, "route", "add", str(lease.guest_net), "via", lease.jail_addr,
@@ -743,17 +745,37 @@ def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int, lease: "NetLease | N
     ]
 
 
-def net_up_argvs(cfg: "HelperConfig", ns: str, lease: NetLease) -> "list[list[str]]":
-    """Open a SEALED jail's network: links, the default route, and forwarding LAST."""
+def net_up_argvs(cfg: "HelperConfig", ns: str, lease: NetLease, *,
+                 add_blackholes: "tuple[str, ...]" = (),
+                 allow: "tuple[str, ...] | None" = None) -> "list[list[str]]":
+    """Open a SEALED jail's network: any blackhole that became necessary since spawn (a host
+    address that appeared), links, the default route, the allowed routes, forwarding LAST."""
     ip = cfg.ip
     return [
+        *([ip, "-n", ns, "route", "add", "blackhole", prefix] for prefix in add_blackholes),
         [ip, "-n", ns, "link", "set", UP_NAME, "up"],
         [ip, "-n", ns, "link", "set", TAP_NAME, "up"],
         [ip, "-n", ns, "route", "add", "default", "via", lease.uplink_addr, "dev", UP_NAME],
         *([ip, "-n", ns, "route", "add", prefix, "via", lease.uplink_addr, "dev", UP_NAME]
-          for prefix in lease.uplink.allow),
+          for prefix in (lease.uplink.allow if allow is None else allow)),
         _ns_sysctl(cfg, ns, ("net.ipv4.ip_forward=1",)),
     ]
+
+
+def effective_allow(up: Uplink, host: "tuple[str, ...]") -> "tuple[str, ...]":
+    """``up.allow`` minus every prefix equal to or containing a host address: the host
+    blackhole always wins (D1) -- such an allow is skipped, loudly, never routed over it."""
+    hosts = [ipaddress.IPv4Network(h) for h in host]
+    out = []
+    for prefix in up.allow:
+        net = ipaddress.IPv4Network(prefix)
+        hit = next((h for h in hosts if h.subnet_of(net)), None)
+        if hit is not None:
+            _log.error("fc_jail.allow_skipped uplink=%s allow=%s contains host address %s: "
+                       "the host blackhole wins; that allow is not routed", up.name, prefix, hit)
+            continue
+        out.append(prefix)
+    return tuple(out)
 
 
 def net_isolate_argvs(cfg: "HelperConfig", ns: str, lease: "NetLease | None") -> "list[list[str]]":
@@ -932,6 +954,8 @@ class Jail:
     net_released: bool = False
     #: When teardown first found the peer still present (monotonic; 0 = not yet).
     net_peer_seen: float = 0.0
+    #: Prefixes blackholed in this jail's netns so far (plumb, then any net_up added).
+    net_holes: "tuple[str, ...]" = ()
     #: Serialises net_up against isolation (signal/kill/reap): never left forwarding.
     net_lock: Any = field(default_factory=threading.RLock)
 
@@ -1388,6 +1412,14 @@ class Helper:
             self._net_bad = str(exc) or type(exc).__name__
             _log.error("fc_jail.net_disabled %s: networked jails refused until the helper is "
                        "restarted with non-conflicting pools", self._net_bad)
+
+    def _host_view(self, jail: Jail) -> "tuple[tuple[str, ...], tuple[str, ...]]":
+        """(host /32s, the jail's effective allow) as of NOW: the addresses are re-read."""
+        if self.cfg.uplinks:
+            self.read_host_addresses()
+        lease = jail.net_lease
+        allow = effective_allow(lease.uplink, self._host_blackholes) if lease else ()
+        return self._host_blackholes, allow
 
     def read_host_addresses(self) -> None:
         """The host's own IPv4 addresses, blackholed (/32) in every networked jail. Unreadable
@@ -2155,8 +2187,11 @@ class Helper:
             if jail.net is not None:
                 # Inside the jail's OWN netns, as root, before the jailer exists: the tap must be
                 # there before a snapshot load opens it. Links down, forwarding off.
-                self._net_run(net_plumb_argvs(cfg, jail.netns, jail.uid, jail.net_lease,
-                                              self._host_blackholes))
+                host, allow = self._host_view(jail)
+                self._net_run(net_plumb_argvs(cfg, jail.netns, jail.uid, jail.net_lease, host,
+                                              allow))
+                if jail.net_lease is not None:
+                    jail.net_holes = tuple(_jail_blackholes(cfg, allow, host))
             if self.apparmor:
                 jail.profile = profile_name(jail.id)
                 text = render_profile(cfg, jail.id, boot=jail.mode == "boot",
@@ -2297,9 +2332,21 @@ class Helper:
             if bad:
                 raise HelperError("uplink_unavailable", f"uplink {jail.net}: {bad}")
             ino = self._verify_uplink(lease.uplink, expect_ino=lease.uplink_ino, owner=owner)
+            # The host's addresses NOW (DHCP, a late docker bridge): any new /32 is blackholed
+            # before forwarding, and an allow that now covers one is skipped.
+            host, allow = self._host_view(jail)
+            if self._net_bad:
+                raise HelperError("uplink_unavailable", f"uplink {jail.net}: {self._net_bad}")
+            needed = _jail_blackholes(self.cfg, allow, host)
+            add = tuple(p for p in needed if p not in jail.net_holes)
+            # An allow whose block is blackholed in this jail (it covered a host address at
+            # spawn) stays closed: routing over it would be EEXIST.
+            allow = tuple(p for p in allow if p not in jail.net_holes)
             jail.net_state = "tried"
             try:
-                self._net_run(net_up_argvs(self.cfg, jail.netns, lease))
+                self._net_run(net_up_argvs(self.cfg, jail.netns, lease, add_blackholes=add,
+                                           allow=allow))
+                jail.net_holes = (*jail.net_holes, *add)
             except HelperError:
                 jail.net_isolated = False
                 self._isolate_net(jail)

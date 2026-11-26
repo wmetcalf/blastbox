@@ -18,9 +18,11 @@ Description=blastbox Firecracker jail helper (root launcher for jailed microVMs)
 # Before docker, with the socket directory made by ExecStartPre (which completes before the
 # unit counts as started): dispatcher containers bind-mount it, and a missing bind source is
 # created by dockerd -- not root-owned under userns-remap, which the helper refuses.
-After=local-fs.target apparmor.service
+# network-online: the helper blackholes the host's own addresses in every networked jail and
+# re-reads them at each net_up; starting before DHCP/cloud addressing would only delay that.
+After=local-fs.target apparmor.service network-online.target
 Before=docker.service
-Wants=apparmor.service
+Wants=apparmor.service network-online.target
 
 [Service]
 Type=simple
