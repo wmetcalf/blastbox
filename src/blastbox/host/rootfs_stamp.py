@@ -279,32 +279,91 @@ _INIT_PATHS = ("init", "sbin/init")
 _INIT_READ_CAP = 256 * 1024
 
 
+class _CannotTell(Exception):
+    """A file in the tree exists but could not be judged (unreadable, a link, not regular)."""
+
+
 def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
-    """A regular file inside an UNTRUSTED tree, never following a link at any component."""
+    """A regular file inside an UNTRUSTED tree: None when it is ABSENT; _CannotTell when it is
+    there but cannot be judged. Checked with lstat (no follow) BEFORE anything is opened -- a
+    device node opened at stamp time can have host side effects -- then re-checked by fstat.
+    Never read through priv."""
+    path = tree / rel
     try:
         _refuse_links(tree, rel)
-        fd = os.open(tree / rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except (OSError, RootfsStampError):
-        return None
+    except RootfsStampError as exc:
+        raise _CannotTell(str(exc)) from exc
     try:
-        if not _stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _CannotTell(str(exc)) from exc
+    if not _stat.S_ISREG(st.st_mode):
+        raise _CannotTell(f"{rel} is not a regular file")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _CannotTell(str(exc)) from exc
+    try:
+        fst = os.fstat(fd)
+        if not _stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            raise _CannotTell(f"{rel} changed while it was read")
         return os.read(fd, cap)
+    except OSError as exc:
+        raise _CannotTell(str(exc)) from exc
     finally:
         os.close(fd)
 
 
+#: An uncommented INVOCATION of the service: its path as a command word (optionally behind an
+#: interpreter), not a mention in an echo or a comment.
+_CLOCK_INVOCATION = re.compile(r"^(?:\S*python3?\S*\s+)?(?:\S*/)?sync_clock\.py(?:\s|$)")
+
+
+def _init_starts_clock_service(init: bytes) -> bool:
+    for raw in init.decode("utf-8", "replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _CLOCK_INVOCATION.match(line):
+            return True
+    return False
+
+
 def detect_guest_features(tree: Path | str) -> str:
     """What the image in ``tree`` can do, as the stamp records it: ``clock-sync`` when it ships
-    the guest clock service AND its init starts it; ``-`` for nothing."""
+    the guest clock service AND its init starts it (an uncommented invocation); ``-`` when it
+    positively does not; ``""`` (unknown, never judged as absent) when a file could not be
+    read or judged."""
     tree = Path(tree)
-    features = []
-    service = _read_tree_file(tree, CLOCK_SERVICE_PATH, 1) is not None
-    init = next((b for b in (_read_tree_file(tree, p, _INIT_READ_CAP) for p in _INIT_PATHS)
-                 if b is not None), b"")
-    if service and b"sync_clock.py" in init:
-        features.append("clock-sync")
-    return ",".join(features) or "-"
+    try:
+        service = _read_tree_file(tree, CLOCK_SERVICE_PATH, 1) is not None
+        init = b""
+        for p in _INIT_PATHS:
+            got = _read_tree_file(tree, p, _INIT_READ_CAP)
+            if got is not None:
+                init = got
+                break
+    except _CannotTell:
+        return ""
+    return "clock-sync" if service and _init_starts_clock_service(init) else "-"
+
+
+def clock_verdict(stamp: "RootfsStamp") -> "tuple[str, str]":
+    """(level, message) for a WARM Firecracker restore of this image: ``("fail", ...)`` when
+    it positively lacks the clock service, ``("warn", ...)`` when that could not be told,
+    ``("", "")`` when it has it."""
+    features = stamp.guest_features
+    if "clock-sync" in features.split(","):
+        return "", ""
+    if not features:
+        return "warn", ("whether the image ships the guest clock service could not be "
+                        "determined (a stamp older than the check, or files the export could "
+                        "not read); a non-root agent without it refuses every skewed warm job")
+    return "fail", clock_problem_of(stamp)
 
 
 def clock_problem_of(stamp: "RootfsStamp") -> str:
@@ -318,13 +377,12 @@ def clock_problem_of(stamp: "RootfsStamp") -> str:
             "every warm job (fail-closed). Rebuild the rootfs with the current init")
 
 
-def guest_clock_problem(rootfs: str) -> str:
-    """clock_problem_of for an artifact on disk; "" when its stamp cannot be read (judged by
-    guest_problem instead)."""
+def guest_clock_problem(rootfs: str) -> "tuple[str, str]":
+    """clock_verdict for an artifact on disk; an unreadable stamp is ("warn", ...)."""
     try:
-        return clock_problem_of(read(rootfs))
+        return clock_verdict(read(rootfs))
     except Exception:  # noqa: BLE001 - a diagnostic never fails the caller
-        return ""
+        return "warn", "the guest clock service could not be checked (rootfs stamp unreadable)"
 
 
 def _refuse_links(tree: Path, rel: str) -> None:

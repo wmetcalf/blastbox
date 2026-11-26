@@ -48,7 +48,7 @@ def test_a_symlinked_init_is_not_followed(tmp_path):
     host_file.write_text("python3 /opt/blastbox/sync_clock.py &\n")
     (tree / "init").unlink()
     (tree / "init").symlink_to(host_file)
-    assert rs.detect_guest_features(tree) == "-"
+    assert rs.detect_guest_features(tree) == ""        # never read through the link: unknown
 
 
 def test_a_legacy_stamp_has_no_features_and_is_not_judged():
@@ -64,7 +64,8 @@ class _Host(type(_healthy())):  # type: ignore[misc]
 def _warm(problem: str):
     host = _healthy(env={"BLASTBOX_POOL_WARM_SNAPSHOT": "1"})
     host.clock_problems = {"/var/lib/blastbox/fc/rootfs.ext4": problem}
-    host.rootfs_clock_problem = lambda p: host.clock_problems.get(p, "")  # type: ignore[method-assign]
+    host.rootfs_clock_problem = lambda p: (  # type: ignore[method-assign]
+        ("fail", host.clock_problems[p]) if host.clock_problems.get(p) else ("", ""))
     return host
 
 
@@ -79,7 +80,7 @@ def test_preflight_passes_a_warm_image_with_it_and_ignores_cold():
     assert {c.name: c for c in pf.run_preflight(host, ["firecracker"])}["fc-guest"].status \
         is Status.PASS
     cold = _healthy()
-    cold.rootfs_clock_problem = lambda p: "image lacks the guest clock service"  # type: ignore[method-assign]
+    cold.rootfs_clock_problem = lambda p: ("fail", "image lacks the guest clock service")  # type: ignore[method-assign]
     assert {c.name: c for c in pf.run_preflight(cold, ["firecracker"])}["fc-guest"].status \
         is Status.PASS                              # cold FC boots fresh: no restore skew
 
@@ -87,3 +88,75 @@ def test_preflight_passes_a_warm_image_with_it_and_ignores_cold():
 def test_the_clock_problem_names_the_fix():
     msg = rs.clock_problem_of(rs.RootfsStamp(blastbox_version="0.1.50", guest_features="-"))
     assert "sync_clock.py" in msg and "init" in msg
+
+
+# --------------------------------------------------------------------------- marla round 2
+import os  # noqa: E402
+import stat  # noqa: E402
+
+
+def _good_tree(tmp_path, init=b"#!/bin/sh\npython3 /opt/blastbox/sync_clock.py \"$U\" &\nexec x\n"):
+    t = tmp_path / "t"
+    (t / "opt" / "blastbox").mkdir(parents=True)
+    (t / "opt" / "blastbox" / "sync_clock.py").write_text("print()\n")
+    (t / "init").write_bytes(init)
+    return t
+
+
+def test_an_unreadable_clock_service_is_unknown_not_absent(tmp_path):
+    """R9: EACCES (an image exported unprivileged) is 'cannot tell', not 'absent'."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads anything")
+    t = _good_tree(tmp_path)
+    os.chmod(t / "opt" / "blastbox" / "sync_clock.py", 0)
+    assert rs.detect_guest_features(t) == ""
+
+
+def test_a_symlinked_init_is_unknown_not_absent(tmp_path):
+    t = _good_tree(tmp_path)
+    (t / "init").rename(t / "opt" / "blastbox" / "init")
+    os.symlink("/opt/blastbox/init", t / "init")
+    assert rs.detect_guest_features(t) == ""
+
+
+@pytest.mark.parametrize("init", [
+    b"#!/bin/sh\n# python3 /opt/blastbox/sync_clock.py &\nexec x\n",
+    b"#!/bin/sh\n    # start /opt/blastbox/sync_clock.py later\nexec x\n",
+    b"#!/bin/sh\necho 'see sync_clock.py docs'  # sync_clock.py\nexec x\n",
+])
+def test_a_commented_or_mentioned_service_does_not_count(tmp_path, init):
+    """R10: only an uncommented INVOCATION counts as init starting the service."""
+    assert rs.detect_guest_features(_good_tree(tmp_path, init)) == "-"
+
+
+def test_a_planted_node_is_never_opened(tmp_path, monkeypatch):
+    """R11: lstat and require a regular file BEFORE opening anything from the image (a char
+    device opened at stamp time can have host side effects)."""
+    t = tmp_path / "t"
+    (t / "opt" / "blastbox").mkdir(parents=True)
+    os.mkfifo(t / "init")
+    os.mkfifo(t / "opt" / "blastbox" / "sync_clock.py")
+    opened = []
+    real = os.open
+
+    def spy(path, flags, *a, **k):
+        fd = real(path, flags, *a, **k)
+        opened.append((str(path), stat.S_ISFIFO(os.fstat(fd).st_mode)))
+        return fd
+    monkeypatch.setattr(rs.os, "open", spy)
+    assert rs.detect_guest_features(t) == ""
+    assert not [o for o in opened if o[1]]
+
+
+def test_an_unknown_stamp_warns_in_preflight():
+    level, msg = rs.clock_verdict(rs.RootfsStamp(blastbox_version="0.1.50", guest_features=""))
+    assert level == "warn" and "could not" in msg
+    host = _healthy(env={"BLASTBOX_POOL_WARM_SNAPSHOT": "1"})
+    host.rootfs_clock_problem = lambda p: ("warn", "clock service could not be checked")  # type: ignore[method-assign]
+    c = {c.name: c for c in pf.run_preflight(host, ["firecracker"])}["fc-guest"]
+    assert c.status is Status.WARN and "clock service" in c.detail
+
+
+def test_the_shipped_init_counts_as_starting_the_service():
+    init = (Path(__file__).resolve().parents[2] / "deploy" / "firecracker" / "init").read_bytes()
+    assert rs._init_starts_clock_service(init)
