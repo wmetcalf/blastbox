@@ -84,6 +84,8 @@ class JailError(RuntimeError):
         super().__init__(f"fc jail helper: {code}{': ' + detail if detail else ''}")
         self.code = code
         self.detail = detail
+        #: Structured facts of a refusal (e.g. ``current_gen`` for uplink_replaced).
+        self.info: dict[str, Any] = {}
         #: The helper answered and the answer will not change by retrying (this uid is not
         #: allowed, the protocols disagree): a startup gate must DECIDE on it, not defer it.
         self.decided = decided or code == "forbidden"
@@ -143,6 +145,15 @@ class JailSettings:
             raise ValueError(f"{ENV_JAILER}={raw!r}: expected 'on' (default) or 'off'")
         sock = env.get(ENV_JAIL_SOCKET, "").strip() or DEFAULT_SOCKET
         return cls(enabled=enabled, socket_path=sock)
+
+
+def error_from_reply(reply: object) -> JailError:
+    """The JailError a refusal reply stands for, structured facts kept in ``.info``."""
+    if not isinstance(reply, dict):
+        return JailError("protocol", "")
+    exc = JailError(str(reply.get("error", "error")), str(reply.get("detail", "")))
+    exc.info = {k: v for k, v in reply.items() if k not in ("ok", "error", "detail")}
+    return exc
 
 
 def opt_out_hint() -> str:
@@ -252,9 +263,7 @@ class JailClient:
         if not isinstance(reply, dict) or not reply.get("ok"):
             for fd in got:
                 os.close(fd)
-            code = reply.get("error", "error") if isinstance(reply, dict) else "protocol"
-            detail = reply.get("detail", "") if isinstance(reply, dict) else ""
-            raise JailError(str(code), str(detail))
+            raise error_from_reply(reply)
         return reply, got
 
     def _one_fd(self, op: str, **fields: Any) -> "tuple[dict[str, Any], int]":

@@ -318,7 +318,7 @@ def test_hello_advertises_net1_and_the_verified_uplinks(net):
     reply, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
     assert reply["protocol"] == h.PROTOCOL_VERSION == 1
     assert "net/1" in reply["features"]
-    assert reply["uplinks"] == {UPLINK: {"kind": "routed", "netns_ino": 555}}
+    assert reply["uplinks"] == {UPLINK: {"kind": "routed", "netns_ino": 555, "netns_id": 555}}
 
 
 def test_hello_without_uplinks_has_net1_but_no_uplinks(tmp_path):

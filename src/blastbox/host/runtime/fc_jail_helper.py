@@ -184,10 +184,12 @@ class ProtocolError(ValueError):
 class HelperError(RuntimeError):
     """A well-formed request the helper refuses or could not complete."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", **extra: Any) -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
         self.detail = detail
+        #: Structured, JSON-able facts merged into the refusal reply (e.g. current_gen).
+        self.extra = extra
 
 
 def validate_request(msg: object, nfds: int) -> "dict[str, Any]":
@@ -605,6 +607,15 @@ class NsInfo:
     ino: int
     nstype: int
     userns_ino: int
+    #: The kernel's namespace ID (NS_GET_ID: unique, never reused), or its netns cookie; None
+    #: when neither is available (then the inode stands in, with net_up's liveness check).
+    nsid: "int | None" = None
+
+    @property
+    def gen(self) -> int:
+        """The namespace's IDENTITY for "is this still the same gateway": the never-reused ID
+        when the kernel has one, else the (recyclable) inode."""
+        return self.nsid if self.nsid is not None else self.ino
 
 
 def _inspect_netns(path: str) -> NsInfo:
@@ -616,19 +627,51 @@ def _inspect_netns(path: str) -> NsInfo:
     try:
         nstype = fcntl.ioctl(fd, _NS_GET_NSTYPE)
         ino = os.fstat(fd).st_ino
+        nsid = _namespace_id(fd) if nstype == _CLONE_NEWNET else None
         try:
             ufd = fcntl.ioctl(fd, _NS_GET_USERNS)
         except OSError:
             if nstype != 0x10000000:      # a user namespace has no owning-userns to fetch
                 raise
-            return NsInfo(ino=ino, nstype=nstype, userns_ino=ino)
+            return NsInfo(ino=ino, nstype=nstype, userns_ino=ino, nsid=nsid)
         try:
             uino = os.fstat(ufd).st_ino
         finally:
             os.close(ufd)
     finally:
         os.close(fd)
-    return NsInfo(ino=ino, nstype=nstype, userns_ino=uino)
+    return NsInfo(ino=ino, nstype=nstype, userns_ino=uino, nsid=nsid)
+
+
+#: _IOR(0xb7, 13, __u64): the namespace's 64-bit ID, unique for the boot and never reused.
+_NS_GET_ID = 0x8008B70D
+_SO_NETNS_COOKIE = 71
+
+
+def _namespace_id(fd: int) -> "int | None":
+    """NS_GET_ID, else the netns cookie (SO_NETNS_COOKIE, Linux 5.14+) of a socket made inside
+    that netns on a short-lived thread (setns is per thread), else None."""
+    try:
+        raw = fcntl.ioctl(fd, _NS_GET_ID, bytes(8))
+        value = int.from_bytes(raw[:8], sys.byteorder)
+        if value:
+            return value
+    except OSError:
+        pass
+    found: "list[int]" = []
+
+    def _cookie() -> None:
+        try:
+            os.setns(fd, _CLONE_NEWNET)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                found.append(int.from_bytes(
+                    sock.getsockopt(socket.SOL_SOCKET, _SO_NETNS_COOKIE, 8)[:8], sys.byteorder))
+        except (OSError, AttributeError):
+            pass
+    t = threading.Thread(target=_cookie, daemon=True, name="fcj-netns-cookie")
+    t.start()
+    t.join(2.0)
+    return found[0] if found and found[0] else None
 
 
 class AddrPool:
@@ -1595,12 +1638,12 @@ class Helper:
             why = "is the calling dispatcher's own network namespace"
         elif info.userns_ino != init_user:
             why = "not owned by the initial user namespace"
-        elif expect_ino is not None and info.ino != expect_ino:
+        elif expect_ino is not None and info.gen != expect_ino:
             # Its own code: the SLOT is stale (its veth went with the old gateway), not the job
             # and not the uplink -- the client recycles every slot of that gateway generation.
             raise HelperError("uplink_replaced",
                               f"{up.name}: the gateway netns was replaced since this jail was "
-                              f"spawned (gen {expect_ino} -> {info.ino})")
+                              f"spawned (gen {expect_ino} -> {info.gen})", current_gen=info.gen)
         else:
             with self._lock:
                 netns = [j.netns for j in self._jails.values() if not j.destroyed]
@@ -1611,7 +1654,9 @@ class Helper:
                         break
         if why:
             raise HelperError("uplink_unavailable", f"{up.name}: {why}")
-        return info.ino
+        # The gateway's GENERATION: the never-reused namespace ID when the kernel has one (an
+        # nsfs inode is recycled as soon as the old gateway is gone).
+        return info.gen
 
     def _allocate_lease(self, up: Uplink, ino: int) -> NetLease:
         gi = self._guest_pool.take()
@@ -1843,7 +1888,11 @@ class Helper:
                 ino: "int | None" = None if bad else self._verify_uplink(up)
             except HelperError:
                 ino = None
-            uplinks[up.name] = {"kind": up.kind, "netns_ino": ino}
+            netns_ino = None
+            if ino is not None:
+                with contextlib.suppress(OSError):
+                    netns_ino = self._ns_inspect(_jp(str(self._netns_dir), up.netns)).ino
+            uplinks[up.name] = {"kind": up.kind, "netns_ino": netns_ino, "netns_id": ino}
             if bad:
                 uplinks[up.name]["error"] = bad
             elif self._host_addrs_err:
@@ -2357,6 +2406,16 @@ class Helper:
             if bad:
                 raise HelperError("uplink_unavailable", f"uplink {jail.net}: {bad}")
             ino = self._verify_uplink(lease.uplink, expect_ino=lease.uplink_ino, owner=owner)
+            # On every kernel: the jail's up0 and its gateway-side peer must both still exist.
+            # A gateway that died took the veth pair with it -- even when its replacement got
+            # the same (recycled) identity, this jail's path is gone: the SLOT is stale (T1).
+            for ns, dev in ((jail.netns, UP_NAME), (lease.uplink.netns, lease.peer)):
+                show = self._run([self.cfg.ip, "-n", ns, "link", "show", "dev", dev],
+                                 capture_output=True, check=False, timeout=10)
+                if show.returncode != 0:
+                    raise HelperError("uplink_replaced",
+                                      f"uplink {jail.net}: {dev} is gone (the gateway this "
+                                      "jail was spawned against died)", current_gen=ino)
             # The host's addresses NOW (DHCP, a late docker bridge): any new /32 is blackholed
             # before forwarding, and an allow that now covers one is skipped.
             host, allow = self._host_view(jail)
@@ -2890,7 +2949,8 @@ class Helper:
                 result, out_fds = self.handle(owner, req, fds)
                 reply = {"ok": True, **result}
             except HelperError as exc:
-                reply = {"ok": False, "error": exc.code, "detail": exc.detail[:2000]}
+                reply = {**exc.extra, "ok": False, "error": exc.code,
+                         "detail": exc.detail[:2000]}
             except Exception as exc:  # noqa: BLE001 - reported, never crashes the helper
                 _log.exception("fc_jail.op_failed op=%s", req.get("op"))
                 reply = {"ok": False, "error": "internal", "detail": type(exc).__name__}

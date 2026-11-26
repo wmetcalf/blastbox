@@ -724,3 +724,75 @@ def test_net_up_after_the_gateway_was_replaced_says_so_distinctly(net):
                                                            userns_ino=7)
     assert _code(lambda: net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])) \
         == "uplink_replaced"
+
+
+# --------------------------------------------------------------------------- marla round 4
+def test_a_gateway_replaced_on_a_recycled_inode_is_uplink_replaced(net):
+    """T1: the old gateway died (its veth pairs with it) and the new one got the SAME nsfs
+    inode -- a missing up0/peer is uplink_replaced, never a net_failed charged to the job."""
+    net.gen()
+    jail, reply = net.spawn_restore()
+    jail.sealed = True
+    net.fake.links[UPNS].pop(jail.net_lease.peer, None)
+    net.fake.links[f"bbfcj-{JID}"].pop("up0", None)
+    with pytest.raises(h.HelperError) as exc:
+        net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
+    assert exc.value.code == "uplink_replaced"
+    assert exc.value.extra["current_gen"] == 555
+
+
+def test_the_gateway_generation_is_the_kernel_namespace_id(net):
+    """T1: NS_GET_ID (unique, never reused) when the kernel has it, the inode otherwise."""
+    path = str(net.fake.netns_dir / UPNS)
+    net.ns.info[path] = h.NsInfo(ino=555, nstype=CLONE_NEWNET, userns_ino=7, nsid=9001)
+    net.gen()
+    _, reply = net.spawn_restore()
+    assert reply["net"]["uplink_gen"] == 9001
+    hello, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert hello["uplinks"][UPLINK]["netns_id"] == 9001
+
+
+def test_the_real_namespace_id_is_read_from_the_kernel():
+    me = h._inspect_netns("/proc/self/ns/net")
+    assert me.gen > 0                             # NS_GET_ID, or the inode on an older kernel
+
+
+def test_a_replaced_gateway_refusal_names_the_current_generation(net):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=556, nstype=CLONE_NEWNET,
+                                                           userns_ino=7)
+    with pytest.raises(h.HelperError) as exc:
+        net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
+    assert exc.value.code == "uplink_replaced" and exc.value.extra == {"current_gen": 556}
+
+
+def test_the_client_parses_uplink_gen_and_rejects_junk():
+    """T5: the client half of S4 (a reverted from_reply used to stay green)."""
+    from blastbox.host.runtime.fc_jail import JailNet
+
+    base = {"uplink": UPLINK, "mac": "m", "guest_cidr": "10.250.0.2/30",
+            "gateway_ipv4": "10.250.0.1", "uplink_addr": "10.251.0.0"}
+    assert JailNet.from_reply({**base, "uplink_gen": 555}).uplink_gen == 555
+    for junk in (True, "555", None, 1.5):
+        assert JailNet.from_reply({**base, "uplink_gen": junk}).uplink_gen is None
+    assert JailNet.from_reply(base).uplink_gen is None
+
+
+def test_a_spawn_reply_round_trips_through_the_client(net):
+    from blastbox.host.runtime.fc_jail import JailNet
+
+    net.gen()
+    _, reply = net.spawn_restore()
+    assert JailNet.from_reply(reply["net"]).uplink_gen == 555
+
+
+def test_a_structured_refusal_reaches_the_client():
+    """The refusal's current_gen crosses the wire as data, not only in the message text."""
+    from blastbox.host.runtime.fc_jail import JailError, error_from_reply
+
+    exc = error_from_reply({"ok": False, "error": "uplink_replaced", "detail": "x",
+                            "current_gen": 556})
+    assert isinstance(exc, JailError)
+    assert exc.code == "uplink_replaced" and exc.info == {"current_gen": 556}
