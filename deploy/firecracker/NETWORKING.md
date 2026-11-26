@@ -71,7 +71,12 @@ gateway, operator config) does. Personalities the guest would refuse (policy nam
 resolvers -- one shared validator, whitespace-separated `dns=` as on the cold path) never route
 warm. Egress jobs claim only IDLE slots whose guest helper answered, and never wait on a busy one;
 a slot whose probe was unknown or failed is re-probed on later maintenance passes and recycled
-after 3 definite failures. A per-uplink cap or an unavailable gateway at restore is
+after 3 definite failures (a timeout is unknown, never a failure). After 3 such recycles of one
+base generation with no successful probe, that base is marked net-incapable: its slots stay and
+serve offline jobs, egress goes cold, and one ERROR says so until the base is rebuilt. The pre-GO
+count is stored on the job, so every dispatcher (and a restarted one) shares it. A `net_up`
+refused because the gateway was replaced (`uplink_replaced`) recycles every slot of that gateway
+generation and does not spend the job's budget. An egress claim is one atomic scan, never a wait. A per-uplink cap or an unavailable gateway at restore is
 capacity, never counted against the base. A cascade forwards all of this to its FC tier. A warm
 receipt signs a VPN exit (openvpn/wireguard) only when verified -- today it is omitted.
 

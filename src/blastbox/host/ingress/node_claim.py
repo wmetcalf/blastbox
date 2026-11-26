@@ -109,6 +109,8 @@ SESSION_HEADER = "x-blastbox-node-session"
 NODE_WRITABLE_FIELDS = frozenset({
     "status", "error", "started_at", "finished_at", "worker_runtime", "worker_tier",
     "result_summary", "input_sha256", "materialise_attempts", "claimable_after",
+    # net/1 pre-GO requeue cap (DQ1): bounded counters, validated below.
+    "net_setup_attempts", "net_refused",
     # Terminal writes carry these. Neither is an authorisation surface: expires_at is the
     # retention clock for the node's own result, security_warnings is what the run observed.
     "expires_at", "security_warnings",
@@ -1467,10 +1469,13 @@ def register_node_claim_routes(
                 if name != "expires_at" and value > horizon:
                     bad(name, "must not be in the future")
                 out[name] = value
-        if "materialise_attempts" in out:
-            v = out["materialise_attempts"]
-            if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 1_000_000:
-                bad("materialise_attempts", "must be a non-negative integer")
+        for counter in ("materialise_attempts", "net_setup_attempts"):
+            if counter in out:
+                v = out[counter]
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 1_000_000:
+                    bad(counter, "must be a non-negative integer")
+        if "net_refused" in out and not isinstance(out["net_refused"], bool):
+            bad("net_refused", "must be a boolean")
         for name, cap in (("error", 8192), ("worker_runtime", 64), ("worker_tier", 64),
                           ("input_sha256", 64)):
             if name in out and out[name] is not None:
@@ -1653,6 +1658,14 @@ def register_node_claim_routes(
         node_id = _node_from_token(x_blastbox_node_session)
         current = _owned_job(job_id, node_id, req.claim_id, req.receipt)
         fields = _vetted_fields(req.fields)
+        # The pre-GO network budget never DECREASES through a node write: a node could
+        # otherwise write 0 to dodge the cap, or clear net_refused to escape a base conviction.
+        # Store-agnostic (every JobStore takes these values as given), so clamped here.
+        if "net_setup_attempts" in fields:
+            fields["net_setup_attempts"] = max(int(current.net_setup_attempts or 0),
+                                               fields["net_setup_attempts"])
+        if "net_refused" in fields:
+            fields["net_refused"] = bool(current.net_refused) or fields["net_refused"]
         if terminal_mode == TERMINAL_WRITES_FINALIZER_ONLY:
             # DONE comes only from the node-finalizer, which trust-gates and signs the
             # uploaded result; a node may only release (queued) or fail its RUNNING claim.

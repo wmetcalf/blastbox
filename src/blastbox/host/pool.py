@@ -1849,11 +1849,14 @@ class WarmPool:
         """claim() restricted to slots whose guest network helper answered (C2): an egress job
         must not be handed a slot it could only requeue. ``accept`` reads a cached flag only."""
         capable = getattr(self._runtime, "slot_net_capable", None)
-        if not callable(capable) or not self.supports_net_policy(personality):
-            # No IDLE capable slot now: a busy one never comes back (one job per slot), so
-            # waiting would only hold the caller's warm reservation for the whole timeout (R5).
+        check = getattr(self._runtime, "supports_net_policy", None)
+        if not (callable(capable) and callable(check) and check(personality)):
             return None
-        return self.claim(timeout_s=timeout_s, accept=lambda s: bool(capable(s)))
+        # ONE scan, check-and-take atomically under the pool's lock, never a wait: a busy capable
+        # slot never comes back (one job per slot), and one taken between a routing hint and the
+        # claim must not hold the caller's warm reservation for the whole timeout (R5, S5).
+        # ``timeout_s`` is accepted for the interface and deliberately not waited on.
+        return self.claim(timeout_s=0.0, accept=lambda s: bool(capable(s)))
 
     def configure_network(self, slot: Slot, personality: Any) -> "dict[str, Any]":
         """Open ``slot``'s network for ``personality`` before its input is sent (net/1)."""

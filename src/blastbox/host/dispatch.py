@@ -1901,25 +1901,11 @@ class Dispatcher:
         return verdict
 
     #: DQ1: pre-GO network requeues per job and their backoff; one more failure is terminal.
+    #: The count lives on the Job (net_setup_attempts), not in this dispatcher (S1).
     _NET_REQUEUE_BACKOFF_S: "tuple[float, ...]" = (5.0, 15.0, 45.0)
-    _NET_FAILURES_MAX = 4096
-
-    def _note_net_failure(self, job_id: str, refused: bool) -> "tuple[int, bool]":
-        """Count one pre-GO network failure of ``job_id``; returns (this attempt's number,
-        whether a guest already refused this job before). Bounded, oldest evicted."""
-        failures: dict[str, list[int]] = self.__dict__.setdefault("_net_failures", {})
-        count, refusals = failures.pop(job_id, [0, 0])
-        failures[job_id] = [count + 1, refusals + (1 if refused else 0)]
-        while len(failures) > self._NET_FAILURES_MAX:
-            failures.pop(next(iter(failures)))
-        return count + 1, refusals > 0
-
-    @property
-    def _net_failures(self) -> "dict[str, list[int]]":
-        return self.__dict__.setdefault("_net_failures", {})  # type: ignore[no-any-return]
 
     def _requeue_claimed(self, job: Job, *, reason: str, defer: bool = False,
-                         defer_s: float | None = None) -> None:
+                         defer_s: float | None = None, **extra: object) -> None:
         """Release OUR claim back to QUEUED so another worker/dispatcher takes the job. CAS-fenced
         on our claim_id and clears it, so a job reclaimed since we claimed is left untouched;
         started_at/worker_runtime/worker_tier are reset so it looks fresh. The staged input is
@@ -1942,6 +1928,7 @@ class Dispatcher:
             claim_id=None,
             error=None,
         )
+        fields.update(extra)      # e.g. the persisted pre-GO network counters, in the same CAS
         if defer:
             # ineligible for a short window; retried once warm may have freed cold headroom.
             fields["claimable_after"] = time.time() + max(
@@ -2166,27 +2153,40 @@ class Dispatcher:
                         slot, warm_net_personality)
                 except Exception as exc:  # noqa: BLE001 - any failure: no input, no GO
                     from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
+                    from blastbox.host.runtime.fc_jail import JailError
 
-                    attempt, refused_before = self._note_net_failure(
-                        job.job_id, isinstance(exc, GuestNetworkRefused))
-                    # A guest refusing a VALID configuration convicts the base ONCE per job: the
-                    # job (or its personality) is the constant across slots, not the base. The
-                    # host's, the gateway's, the operator's and a timeout are never the slot's.
-                    warm_fault = ("worker" if isinstance(exc, GuestNetworkRefused)
-                                  and not refused_before else "unknown")
+                    refused = isinstance(exc, GuestNetworkRefused)
+                    # The SLOT was stale (its gateway was replaced; the runtime recycles that
+                    # whole generation): not the job's fault, so not its budget (S4).
+                    stale = isinstance(exc, JailError) and exc.code == "uplink_replaced"
+                    # PERSISTED on the job (S1): any dispatcher, or a restarted one, continues
+                    # the same count.
+                    attempt = job.net_setup_attempts + (0 if stale else 1)
+                    refused_before = job.net_refused
                     if attempt > len(self._NET_REQUEUE_BACKOFF_S):
+                        # Terminal: the job is the constant across slots, never the base (S9).
+                        warm_fault = "unknown"
                         _log.warning("warm_net_setup_failed job_id=%s attempt=%d (giving up): %s",
                                      job.job_id, attempt, exc)
-                        self._net_failures.pop(job.job_id, None)
-                        self._fail_job(job, "network setup failed before GO")
+                        self._fail_job(job, "network setup failed before GO",
+                                       net_setup_attempts=attempt,
+                                       net_refused=refused_before or refused)
                         return
-                    backoff = self._NET_REQUEUE_BACKOFF_S[attempt - 1]
+                    # A guest refusing a VALID configuration convicts the base ONCE per job. The
+                    # host's, the gateway's, the operator's and a timeout are never the slot's.
+                    warm_fault = "worker" if refused and not refused_before else "unknown"
+                    backoff = self._NET_REQUEUE_BACKOFF_S[max(attempt, 1) - 1]
                     _log.warning("warm_net_setup_failed job_id=%s attempt=%d (requeued in %.0fs): "
                                  "%s", job.job_id, attempt, backoff, exc)
                     self._requeue_claimed(job, reason=f"warm network setup failed: {exc}",
-                                          defer=backoff > 0, defer_s=backoff)
+                                          defer=backoff > 0, defer_s=backoff,
+                                          net_setup_attempts=attempt,
+                                          net_refused=refused_before or refused)
                     return
-                self._net_failures.pop(job.job_id, None)
+                # The budget counts the job's LIFETIME pre-GO failures and is never reset by a
+                # good configuration: the node route clamps it (never decreasing), so a reset
+                # would hold only on a direct store. One rule on every store; a job that clears
+                # pre-GO goes on to run, so it rarely comes back.
                 _log.info("warm_net_up job_id=%s evidence=%s", job.job_id, net_evidence)
 
             # ------------------------------------------------------------------
@@ -3799,7 +3799,7 @@ class Dispatcher:
         if not self._fail_job(job, reason):
             clear_pending_upload(self._job_root, job.job_id, job.claim_id)
 
-    def _fail_job(self, job: Job, reason: str) -> bool:
+    def _fail_job(self, job: Job, reason: str, **extra: object) -> bool:
         """Mark a job FAILED, scrubbing the error string before storage. Returns whether OUR
         attempt won the CAS.
 
@@ -3825,6 +3825,7 @@ class Dispatcher:
             finished_at=finished_at,
             expires_at=expires_at,
             error=error,
+            **extra,
         ))
 
     def _delete_input(self, input_path: Path) -> None:

@@ -248,6 +248,9 @@ class SnapshotSlotRuntime:
         with self._lock:
             self._handles[slot_id] = handle
             self._restored_at[slot_id] = self._clock()
+        # The base generation this slot restored from: probe-failure evidence is per BASE (S3).
+        with contextlib.suppress(Exception):
+            handle.net_base_gen = _ack_gen  # type: ignore[attr-defined]
 
         _log.info("snapshot.spawn slot_id=%s workdir=%s", slot_id, slot_workdir)
         return Slot(
@@ -309,7 +312,8 @@ class SnapshotSlotRuntime:
         never does I/O). The probe itself runs on the readiness tick."""
         handle = self._get(slot.slot_id)
         return bool(self._net_uplink() and getattr(handle, "network_capable", None)
-                    and getattr(handle, "net_evidence", None) is None)
+                    and getattr(handle, "net_evidence", None) is None
+                    and self._handle_net_usable(handle))
 
     # ------------------------------------------------------------------
     # net/1: networked warm restores (docs/design/fc-network-through-jail.md)
@@ -332,7 +336,8 @@ class SnapshotSlotRuntime:
             handles = list(self._handles.values())
         for h in handles:
             # Capable AND not already activated: a slot running an egress job is no capacity.
-            if getattr(h, "network_capable", None) and getattr(h, "net_evidence", None) is None:
+            if (getattr(h, "network_capable", None) and getattr(h, "net_evidence", None) is None
+                    and self._handle_net_usable(h)):
                 try:
                     if self._proc_alive(h):
                         return True
@@ -368,7 +373,17 @@ class SnapshotSlotRuntime:
             raise RuntimeError("slot was not restored on this pool's uplink")
         # Marked BEFORE the attempt: a failure part-way must not be retried on this slot.
         handle.net_evidence = {}
-        up = handle.proc.net_up()
+        try:
+            up = handle.proc.net_up()
+        except Exception as exc:
+            if getattr(exc, "code", None) == "uplink_replaced":
+                # Every slot spawned against that gateway generation is stale: stop advertising
+                # them, and let maintain_idle recycle them without blame (S4).
+                gen = getattr(jnet, "uplink_gen", None)
+                if gen is not None:
+                    self._gen_state()[2].add(gen)
+                    _log.warning("snapshot.uplink_replaced gen=%s: recycling its slots", gen)
+            raise
         config = configure_guest_network(handle.connect_vsock, jnet, personality)
         evidence = {**up, "policy": personality.name, "exit_driver": personality.exit_driver,
                     "guest_cidr": config["guest_cidr"], "dns": config["dns"]}
@@ -422,22 +437,63 @@ class SnapshotSlotRuntime:
     NET_PROBE_FAILURES = 3
     _net_probe_backoff_s = 5.0
 
+    #: S3: after this many probe-failure recycles of ONE base generation with no successful probe,
+    #: the base cannot be networked: its slots stay, serving offline jobs.
+    NET_BASE_RECYCLES = 3
+
+    def net_incapable_generations(self) -> "set[object]":
+        """Base generations marked net-incapable (for health/preflight)."""
+        return set(self.__dict__.setdefault("_net_incapable", set()))
+
+    def _gen_state(self) -> "tuple[dict[object, int], set[object], set[object]]":
+        d = self.__dict__
+        return (d.setdefault("_net_base_recycles", {}), d.setdefault("_net_incapable", set()),
+                d.setdefault("_stale_uplink_gens", set()))
+
+    def _handle_net_usable(self, handle: Any) -> bool:
+        """Not of a net-incapable base, and not of a replaced gateway generation."""
+        _, incapable, stale = self._gen_state()
+        if getattr(handle, "net_base_gen", None) in incapable and incapable:
+            return False
+        jnet = getattr(handle, "jail_net", None)
+        gen = getattr(jnet, "uplink_gen", None)
+        return gen is None or gen not in stale
+
     def _maintain_net(self, slot: Slot) -> bool:
-        """Re-probe one idle networked slot. False = recycle it (it failed too many probes)."""
+        """Re-probe one idle networked slot. False = recycle it (it failed too many probes, or
+        its gateway generation was replaced)."""
         handle: Any = self._get(slot.slot_id)
-        if (handle is None or not self._net_uplink() or getattr(handle, "network_capable", None)
+        if handle is None or not self._net_uplink():
+            return True
+        jnet = getattr(handle, "jail_net", None)
+        if getattr(jnet, "uplink_gen", None) in self._gen_state()[2]:
+            return False          # its veth went with the old gateway: recycle, no blame (S4)
+        if (getattr(handle, "network_capable", None)
                 or getattr(handle, "net_evidence", None) is not None):
             return True
+        recycles, incapable, _ = self._gen_state()
+        base = getattr(handle, "net_base_gen", None)
+        if base in incapable:
+            return True           # this base cannot be networked: keep serving offline (S3)
         now = self._clock()
         if now < getattr(handle, "net_probe_after", 0.0):
             return True
         capable = self._probe_net(handle)
         if capable:
+            recycles.pop(base, None)               # this base CAN be networked
             return True
         if handle.network_capable is False:        # a definite answer; None = unknown, retried
             handle.net_probe_failures = getattr(handle, "net_probe_failures", 0) + 1
         failures = getattr(handle, "net_probe_failures", 0)
         if failures >= self.NET_PROBE_FAILURES:
+            recycles[base] = recycles.get(base, 0) + 1
+            if recycles[base] > self.NET_BASE_RECYCLES:
+                incapable.add(base)
+                _log.error("snapshot.net_base_incapable base_gen=%s: %d slots of this base never "
+                           "answered the guest network probe; it serves OFFLINE jobs only "
+                           "(egress takes the cold/requeue path) until the base is rebuilt",
+                           base, recycles[base] - 1)
+                return True
             _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling", slot.slot_id,
                          failures)
             return False

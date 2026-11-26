@@ -60,6 +60,8 @@ _COLUMNS = (
     "net_policy",
     "claimable_after",
     "materialise_attempts",
+    "net_setup_attempts",
+    "net_refused",
     "error",
     "security_warnings",
     "params",
@@ -217,6 +219,8 @@ class SqlJobStore:
             net_policy        TEXT,
             claimable_after   DOUBLE PRECISION,
             materialise_attempts INTEGER NOT NULL DEFAULT 0,
+            net_setup_attempts INTEGER NOT NULL DEFAULT 0,
+            net_refused       BOOLEAN NOT NULL DEFAULT FALSE,
             error             TEXT,
             security_warnings TEXT,
             params            TEXT,
@@ -428,6 +432,17 @@ class SqlJobStore:
         # materialise_attempts (Task 4/5 bounded-retry counter): same idempotent-across-processes
         # migration shape as claimable_after above. INTEGER with a 0 default so an existing row
         # (predating this column) reads as "no failed attempt yet", not NULL.
+        # net_setup_attempts / net_refused (net/1 pre-GO requeue cap): same idempotent shape.
+        for col, ddl_type in (("net_setup_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                              ("net_refused", "BOOLEAN NOT NULL DEFAULT FALSE")):
+            if col in existing:
+                continue
+            ddl = (f"ALTER TABLE jobs ADD COLUMN IF NOT EXISTS {col} {ddl_type}"
+                   if self._driver == "postgres" else f"ALTER TABLE jobs ADD COLUMN {col} {ddl_type}")
+            try:
+                conn.execute(ddl)
+            except Exception:
+                pass
         if "materialise_attempts" not in existing:
             if self._driver == "postgres":
                 ddl = "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS materialise_attempts INTEGER NOT NULL DEFAULT 0"

@@ -85,6 +85,10 @@ def guest_config(net: Any, personality: Personality, *, realtime: float) -> "dic
     }
 
 
+class _NoListener(ConnectionError):
+    """The VM is up and Firecracker answered, but the guest has no fc-network listener."""
+
+
 def _exchange(connect: Connect, payload: bytes, timeout_s: float) -> "bytes | None":
     """CONNECT to the guest's port 10002 through ``connect`` (the jail helper's vsock UDS) and
     send one line; return the guest's one-line reply (None when it closed without one)."""
@@ -96,7 +100,8 @@ def _exchange(connect: Connect, payload: bytes, timeout_s: float) -> "bytes | No
         sock.sendall(f"CONNECT {NETWORK_PORT}\n".encode())
         with sock.makefile("rb") as f:
             if not f.readline(64).startswith(b"OK "):
-                raise ConnectionError("guest network helper unavailable")
+                # Firecracker answered for a LIVE VM but nobody listens on 10002: a definite no.
+                raise _NoListener("guest network helper unavailable")
             sock.sendall(payload + b"\n")
             line = f.readline(MAX_FRAME + 1)
     return line or None
@@ -112,8 +117,10 @@ def probe_guest_network(connect: Connect, timeout_s: float = 0.5) -> "bool | Non
         return line is not None and json.loads(line) == {"version": "fc-network/1"}
     except JailError:
         return None
-    except (OSError, ValueError):
-        return False
+    except (_NoListener, ConnectionRefusedError, ValueError):
+        return False               # a DEFINITE answer: no helper, or a reply that is not one
+    except OSError:
+        return None                # a timeout, a reset: slow or busy, not evidence (S3)
 
 
 def configure_guest_network(connect: Connect, net: Any, personality: Personality, *,
