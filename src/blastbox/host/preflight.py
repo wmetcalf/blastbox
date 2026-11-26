@@ -111,6 +111,11 @@ class HostView:
         """rootfs_stamp.guest_problem: why the runtime would refuse this rootfs, or ""."""
         raise NotImplementedError
 
+    def rootfs_clock_problem(self, path: str) -> str:
+        """rootfs_stamp.guest_clock_problem: why a WARM Firecracker restore of this image
+        refuses every job ("" = it does not, or its stamp predates the check)."""
+        return ""
+
     def listdir(self, path: str) -> list[str] | None:
         """Entry names of a directory; None if it cannot be listed."""
         raise NotImplementedError
@@ -192,6 +197,11 @@ class RealHost(HostView):
         if os.path.isabs(name):
             return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
         return shutil.which(name)
+
+    def rootfs_clock_problem(self, path: str) -> str:
+        from blastbox.host.rootfs_stamp import guest_clock_problem  # noqa: PLC0415
+
+        return guest_clock_problem(path)
 
     def guest_problem(self, rootfs: str, runtime: str) -> str:
         from blastbox.host.rootfs_stamp import guest_problem  # noqa: PLC0415
@@ -968,6 +978,12 @@ def _check_fc_guest(host: HostView) -> Check:
     problem = host.guest_problem(rootfs, "firecracker")
     if problem:
         return Check("fc-guest", Status.FAIL, f"rootfs {rootfs}: {problem}", doc)
+    if warm:
+        # Warm restores only (a cold boot starts with the host's clock): without the guest
+        # clock service every warm job on a skewed restore is refused, fail-closed.
+        clock = host.rootfs_clock_problem(rootfs)
+        if clock:
+            return Check("fc-guest", Status.FAIL, f"rootfs {rootfs}: {clock}", doc)
     return Check("fc-guest", Status.PASS, f"kernel {kernel}, rootfs {rootfs}")
 
 

@@ -115,6 +115,9 @@ class RootfsStamp:
     #: before platform capture existed; see platform_id.compare for why that is
     #: a warning and not a refusal.
     platform: dict = field(default_factory=dict)
+    #: Guest capabilities found in the TREE at stamp time, comma-separated ("clock-sync"), or
+    #: "-" for none. "" = a stamp older than this field: unknown, never judged.
+    guest_features: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2, sort_keys=True) + "\n"
@@ -208,6 +211,10 @@ def write_into_tree(
     """
     tree = Path(tree)
     target = tree / STAMP_PATH
+    if not stamp.guest_features:
+        from dataclasses import replace as _replace
+
+        stamp = _replace(stamp, guest_features=detect_guest_features(tree))
     body = stamp.to_json()
     # The TREE is the image's, and this write runs as root: a symlink anywhere on the stamp
     # path would let the image create or truncate a file on the HOST (a final link to
@@ -263,6 +270,61 @@ def write_into_tree(
     finally:
         Path(staged).unlink(missing_ok=True)
     return target
+
+
+#: The guest clock service a warm restore needs before input (deploy/firecracker/sync_clock.py,
+#: started by PID 1): without it a non-root agent refuses a skewed restore, fail-closed.
+CLOCK_SERVICE_PATH = "opt/blastbox/sync_clock.py"
+_INIT_PATHS = ("init", "sbin/init")
+_INIT_READ_CAP = 256 * 1024
+
+
+def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
+    """A regular file inside an UNTRUSTED tree, never following a link at any component."""
+    try:
+        _refuse_links(tree, rel)
+        fd = os.open(tree / rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, RootfsStampError):
+        return None
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, cap)
+    finally:
+        os.close(fd)
+
+
+def detect_guest_features(tree: Path | str) -> str:
+    """What the image in ``tree`` can do, as the stamp records it: ``clock-sync`` when it ships
+    the guest clock service AND its init starts it; ``-`` for nothing."""
+    tree = Path(tree)
+    features = []
+    service = _read_tree_file(tree, CLOCK_SERVICE_PATH, 1) is not None
+    init = next((b for b in (_read_tree_file(tree, p, _INIT_READ_CAP) for p in _INIT_PATHS)
+                 if b is not None), b"")
+    if service and b"sync_clock.py" in init:
+        features.append("clock-sync")
+    return ",".join(features) or "-"
+
+
+def clock_problem_of(stamp: "RootfsStamp") -> str:
+    """Why a WARM Firecracker restore of this image would refuse every job, or ""."""
+    features = stamp.guest_features
+    if not features or "clock-sync" in features.split(","):
+        return ""
+    return ("image lacks the guest clock service: its init does not start "
+            f"/{CLOCK_SERVICE_PATH} (deploy/firecracker/init and sync_clock.py). A restored "
+            "snapshot's clock lags the host, and a non-root agent without that service refuses "
+            "every warm job (fail-closed). Rebuild the rootfs with the current init")
+
+
+def guest_clock_problem(rootfs: str) -> str:
+    """clock_problem_of for an artifact on disk; "" when its stamp cannot be read (judged by
+    guest_problem instead)."""
+    try:
+        return clock_problem_of(read(rootfs))
+    except Exception:  # noqa: BLE001 - a diagnostic never fails the caller
+        return ""
 
 
 def _refuse_links(tree: Path, rel: str) -> None:
