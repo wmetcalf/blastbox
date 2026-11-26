@@ -189,6 +189,9 @@ class _NoHelperMgr:
     def build(self):
         return object()
 
+    def pinned_epoch(self, slot_id):
+        return 7          # one real base generation (T4: the mark never keys on None)
+
     def restore(self, slot_id):
         self.restored.append(slot_id)
         hd = _handle(self.jail, _GuestHelper(capable=False), f"j{len(self.restored)}")
@@ -208,7 +211,7 @@ def test_a_base_whose_guests_never_answer_stops_churning_and_serves_offline(tmp_
     assert len(rt._manager.restored) <= 2 + 3
     assert pool.idle_count == 2
     assert not rt.supports_net_policy(TOR)
-    assert rt.net_incapable_generations()
+    assert rt.net_incapable_generations() == {7}
 
 
 def test_a_probe_timeout_is_unknown_not_a_failure():

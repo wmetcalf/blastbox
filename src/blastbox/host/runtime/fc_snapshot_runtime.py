@@ -251,6 +251,10 @@ class SnapshotSlotRuntime:
         # The base generation this slot restored from: probe-failure evidence is per BASE (S3).
         with contextlib.suppress(Exception):
             handle.net_base_gen = _ack_gen  # type: ignore[attr-defined]
+        # The gateway generation the helper verified for THIS spawn is the current one (T2).
+        spawned: Any = getattr(handle, "jail_net", None)
+        if getattr(spawned, "uplink_gen", None) is not None:
+            self._current_gen[spawned.uplink] = spawned.uplink_gen
 
         _log.info("snapshot.spawn slot_id=%s workdir=%s", slot_id, slot_workdir)
         return Slot(
@@ -297,14 +301,23 @@ class SnapshotSlotRuntime:
             self._probe_net(handle)
         return ready
 
-    @staticmethod
-    def _probe_net(handle: Any) -> bool:
+    def _probe_net(self, handle: Any) -> bool:
         from blastbox.host.runtime.fc_guest_net import probe_guest_network
 
         connect = getattr(handle, "connect_vsock", None)
         # None = the jail helper could not be asked: unknown. Re-probed by maintain_idle on a
         # later maintenance pass (R2); readiness never waits for it.
         handle.network_capable = probe_guest_network(connect) if callable(connect) else False
+        if handle.network_capable:
+            # ANY success on a base (readiness, configure, maintenance) proves it CAN be
+            # networked: its recycle count resets and its mark lifts (T3).
+            base = getattr(handle, "net_base_gen", None)
+            if base is not None:
+                recycles, incapable = self._gen_state()
+                recycles.pop(base, None)
+                if base in incapable:
+                    incapable.discard(base)
+                    _log.info("snapshot.net_base_capable_again base_gen=%s", base)
         return bool(handle.network_capable)
 
     def slot_net_capable(self, slot: Slot) -> bool:
@@ -377,12 +390,14 @@ class SnapshotSlotRuntime:
             up = handle.proc.net_up()
         except Exception as exc:
             if getattr(exc, "code", None) == "uplink_replaced":
-                # Every slot spawned against that gateway generation is stale: stop advertising
-                # them, and let maintain_idle recycle them without blame (S4).
-                gen = getattr(jnet, "uplink_gen", None)
-                if gen is not None:
-                    self._gen_state()[2].add(gen)
-                    _log.warning("snapshot.uplink_replaced gen=%s: recycling its slots", gen)
+                # The helper says which generation is current: every slot of another one is
+                # stale -- not advertised, recycled by maintain_idle without blame (S4, T2).
+                # An older helper names none: then nothing current is known until the next
+                # spawn reports it, and this slot's generation is surely not it.
+                current = (getattr(exc, "info", None) or {}).get("current_gen")
+                self._current_gen[jnet.uplink] = current if current is not None else object()
+                _log.warning("snapshot.uplink_replaced uplink=%s gen=%s current=%s: recycling "
+                             "its slots", jnet.uplink, getattr(jnet, "uplink_gen", None), current)
             raise
         config = configure_guest_network(handle.connect_vsock, jnet, personality)
         evidence = {**up, "policy": personality.name, "exit_driver": personality.exit_driver,
@@ -445,19 +460,30 @@ class SnapshotSlotRuntime:
         """Base generations marked net-incapable (for health/preflight)."""
         return set(self.__dict__.setdefault("_net_incapable", set()))
 
-    def _gen_state(self) -> "tuple[dict[object, int], set[object], set[object]]":
+    def _gen_state(self) -> "tuple[dict[object, int], set[object]]":
         d = self.__dict__
-        return (d.setdefault("_net_base_recycles", {}), d.setdefault("_net_incapable", set()),
-                d.setdefault("_stale_uplink_gens", set()))
+        return d.setdefault("_net_base_recycles", {}), d.setdefault("_net_incapable", set())
 
-    def _handle_net_usable(self, handle: Any) -> bool:
-        """Not of a net-incapable base, and not of a replaced gateway generation."""
-        _, incapable, stale = self._gen_state()
-        if getattr(handle, "net_base_gen", None) in incapable and incapable:
-            return False
+    @property
+    def _current_gen(self) -> "dict[str, object]":
+        """uplink -> the gateway generation the helper reported LAST (spawn replies, and the
+        current_gen of an uplink_replaced refusal). Not a denylist: a generation that becomes
+        current again is current again (T2)."""
+        return self.__dict__.setdefault("_current_gen_map", {})  # type: ignore[no-any-return]
+
+    def _gateway_stale(self, handle: Any) -> bool:
         jnet = getattr(handle, "jail_net", None)
         gen = getattr(jnet, "uplink_gen", None)
-        return gen is None or gen not in stale
+        current = self._current_gen.get(getattr(jnet, "uplink", ""))
+        return gen is not None and current is not None and current != gen
+
+    def _handle_net_usable(self, handle: Any) -> bool:
+        """Not of a net-incapable base, and its gateway generation is the current one."""
+        _, incapable = self._gen_state()
+        base = getattr(handle, "net_base_gen", None)
+        if base is not None and base in incapable:
+            return False
+        return not self._gateway_stale(handle)
 
     def _maintain_net(self, slot: Slot) -> bool:
         """Re-probe one idle networked slot. False = recycle it (it failed too many probes, or
@@ -465,27 +491,31 @@ class SnapshotSlotRuntime:
         handle: Any = self._get(slot.slot_id)
         if handle is None or not self._net_uplink():
             return True
-        jnet = getattr(handle, "jail_net", None)
-        if getattr(jnet, "uplink_gen", None) in self._gen_state()[2]:
+        if self._gateway_stale(handle):
             return False          # its veth went with the old gateway: recycle, no blame (S4)
         if (getattr(handle, "network_capable", None)
                 or getattr(handle, "net_evidence", None) is not None):
             return True
-        recycles, incapable, _ = self._gen_state()
+        recycles, incapable = self._gen_state()
         base = getattr(handle, "net_base_gen", None)
-        if base in incapable:
+        if base is not None and base in incapable:
             return True           # this base cannot be networked: keep serving offline (S3)
         now = self._clock()
         if now < getattr(handle, "net_probe_after", 0.0):
             return True
         capable = self._probe_net(handle)
         if capable:
-            recycles.pop(base, None)               # this base CAN be networked
-            return True
+            return True                            # _probe_net already cleared the base
         if handle.network_capable is False:        # a definite answer; None = unknown, retried
             handle.net_probe_failures = getattr(handle, "net_probe_failures", 0) + 1
         failures = getattr(handle, "net_probe_failures", 0)
         if failures >= self.NET_PROBE_FAILURES:
+            if base is None:
+                # A manager without pinned_epoch: no base identity to judge -- per-slot R2
+                # recycling only, never a base mark (T4).
+                _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling",
+                             slot.slot_id, failures)
+                return False
             recycles[base] = recycles.get(base, 0) + 1
             if recycles[base] > self.NET_BASE_RECYCLES:
                 incapable.add(base)

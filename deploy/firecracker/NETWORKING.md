@@ -75,8 +75,11 @@ after 3 definite failures (a timeout is unknown, never a failure). After 3 such 
 base generation with no successful probe, that base is marked net-incapable: its slots stay and
 serve offline jobs, egress goes cold, and one ERROR says so until the base is rebuilt. The pre-GO
 count is stored on the job, so every dispatcher (and a restarted one) shares it. A `net_up`
-refused because the gateway was replaced (`uplink_replaced`) recycles every slot of that gateway
-generation and does not spend the job's budget. An egress claim is one atomic scan, never a wait. A per-uplink cap or an unavailable gateway at restore is
+refused because the gateway was replaced (`uplink_replaced`, which names the current generation:
+the kernel namespace ID, never a recycled inode; a vanished veth counts too) recycles every slot
+of another generation and does not spend the job's budget. Staleness is "differs from the current
+gateway", so a gateway that comes back (A->B->A) is usable again. Any successful probe of a base
+lifts its net-incapable mark (`WarmPool.net_health()`). An egress claim is one atomic scan, never a wait. A per-uplink cap or an unavailable gateway at restore is
 capacity, never counted against the base. A cascade forwards all of this to its FC tier. A warm
 receipt signs a VPN exit (openvpn/wireguard) only when verified -- today it is omitted.
 
