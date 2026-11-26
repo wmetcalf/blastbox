@@ -375,6 +375,27 @@ The fc-netd ledger code stays on its branch and is not landed.
   Its recovery semantics survive as jail lifecycle rules.
 - Offline FC and every non-upgraded dispatcher behave exactly as they do now.
 
+## Decisions after the multi-model review (marla round 1)
+
+```text
+D1 host addresses   blackholed too: every IPv4 address on the host's interfaces (read once at
+                    helper startup, /32 each), plus 198.18.0.0/15 and 240.0.0.0/4, next to the
+                    pools, link-local, loopback, 0/8, CGNAT, multicast and RFC1918
+D2 NIC rate limit   NOT in this series -- follow-up: a per-guest Firecracker rx/tx token bucket
+                    (FC API, no host netfilter), default per uplink, so one hostile clone cannot
+                    starve its siblings on a shared gateway
+D3 clock skew       warm jobs stay FAIL-CLOSED when the restore's clock is skewed and the image
+                    has no root clock service (silent skew is the RedTusk outage class); the
+                    rootfs stamp records "clock-sync" and preflight fc-guest FAILs a warm image
+                    without it. Remaining choice for Will: the service cannot be made reachable
+                    without the image's own init (it must run as root before the drop), so a
+                    vendored init must be updated -- or the policy relaxed to log-and-run
+D4 pre-GO failures  an egress slot whose network cannot be brought up before any input is sent
+                    (incapable slot, gateway replaced, net_up refused, bad resolver config) is
+                    released unhealthy and the job REQUEUED -- not FAILED, not a worker fault;
+                    claim() hands egress jobs a network-capable slot
+```
+
 ## Known pre-existing violation (outside this series)
 
 Will's rule (blastbox never writes the host firewall) is not yet true repo-wide. `main` still
