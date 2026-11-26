@@ -51,6 +51,8 @@ class FakeNet:
     #: veth peers whose deletion the kernel finishes "later" (cleanup_net is asynchronous)
     lagging_peers: "set[str]" = field(default_factory=set)
     host_routes: "list[dict]" = field(default_factory=list)
+    #: ``ip -j -4 addr show`` in the host netns (what the helper blackholes per jail)
+    host_addrs: "list[dict]" = field(default_factory=list)
     #: routes INSIDE a named netns (``ip -n <ns> -j -4 route show table all``)
     ns_routes: "dict[str, list[dict]]" = field(default_factory=dict)
 
@@ -96,6 +98,8 @@ class FakeNet:
                 self.sysctls[(ns, k)] = v
             return 0, b""
         if a[1:3] == ["-j", "-4"]:
+            if "addr" in a:
+                return 0, json.dumps(self.host_addrs).encode()
             return 0, json.dumps(self.host_routes).encode()
         assert a[1] == "-n", a
         ns, rest = a[2], a[3:]
@@ -540,10 +544,10 @@ def test_guest_pool_exhaustion_releases_nothing_half_built(tmp_path):
         e.gen()
         for jid in ids[:4]:
             e.spawn_restore(jail_id=jid)
-        uid_given_before = getattr(e.helper._uids, "given", None)
+        taken_before = e.helper._uids.taken
         assert _code(lambda: e.spawn_restore(jail_id=ids[4])) == "exhausted"
         assert ids[4] not in e.helper._jails
-        assert getattr(e.helper._uids, "given", None) == uid_given_before   # no uid was taken
+        assert e.helper._uids.taken == taken_before              # no uid was taken
         assert e.helper._gens[GEN].refs == set(ids[:4])
     finally:
         for j in list(e.helper._jails.values()):

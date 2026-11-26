@@ -492,3 +492,102 @@ def test_a_pool_blackhole_survives_a_bypassed_allow_equal_to_it(net):
     holes = [a[-1] for a in h.net_plumb_argvs(cfg, "bbfcj-x", 1, lease) if "blackhole" in a]
     assert holes.count("192.168.0.0/16") == 1
     net.helper._release_lease(lease)
+
+
+# --------------------------------------------------------------------------- marla round 1
+@pytest.mark.parametrize("exc", [subprocess.TimeoutExpired(["ip"], 10), OSError(5, "EIO"),
+                                 "badjson"])
+def test_a_wedged_or_garbled_gateway_never_stops_the_helper(net, exc):
+    """C8: TimeoutExpired / OSError / bad JSON from a gateway's ip used to escape the sweep and
+    abort helper startup -- every FC dispatcher on the host lost its tier."""
+    real = net.fake.run
+
+    def run(argv, **kw):
+        if UPNS in argv:
+            if exc == "badjson":
+                return subprocess.CompletedProcess(argv, 0, b"{not json", b"")
+            raise exc
+        return real(argv, **kw)
+    net.helper._run = run
+    net.helper.sweep_uplinks()
+    assert UPLINK in net.helper._uplink_bad
+
+
+@pytest.mark.parametrize("exc", [subprocess.CalledProcessError(1, ["ip"]),
+                                 subprocess.TimeoutExpired(["ip"], 10), "badjson"])
+def test_an_unreadable_host_route_table_disables_net_not_the_helper(net, exc):
+    real = net.fake.run
+
+    def run(argv, **kw):
+        if argv[1:3] == ["-j", "-4"] and "route" in argv:
+            if exc == "badjson":
+                return subprocess.CompletedProcess(argv, 0, b"[{", b"")
+            raise exc
+        return real(argv, **kw)
+    net.helper._run = run
+    net.helper.check_net_pools()
+    assert net.helper._net_bad
+
+
+@pytest.mark.parametrize("pool", ["169.254.0.0/16", "127.0.0.0/16", "240.0.0.0/16",
+                                  "198.18.0.0/16", "0.0.0.0/16", "100.64.0.0/16"])
+def test_a_pool_outside_rfc1918_is_refused(tmp_path, pool):
+    """C14: is_private admitted link-local (a guest could be 169.254.169.254), loopback,
+    reserved and benchmark ranges."""
+    from .test_fc_jail_helper import _cfg
+    with pytest.raises(ValueError, match="RFC1918"):
+        _cfg(tmp_path, net_pool=pool)
+
+
+def test_the_uplink_map_is_named_after_the_socket_and_only_ours_is_removed(tmp_path):
+    """C15: a fixed uplinks.json in a shared socket directory was deleted (or overwritten) by
+    another helper instance."""
+    assert h.uplink_map_path(tmp_path / "a.sock") == tmp_path / "a.sock.uplinks.json"
+    assert h.uplink_map_path(tmp_path / "b.sock") != h.uplink_map_path(tmp_path / "a.sock")
+
+
+def test_the_cross_dispatcher_total_cap_is_enforced(tmp_path):
+    """C17: max=2 per dispatcher, total=2: a second dispatcher's spawn is refused."""
+    e = NetEnv(tmp_path, max=2)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        up = h.Uplink(name=UPLINK, netns=UPNS, max_jails=2, total_max=2)
+        e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
+        e.helper._uplinks = {UPLINK: up}
+        e.gen()
+        e.spawn_restore(jail_id=JID)
+        e.spawn_restore(jail_id=JID2)
+        other = e.helper.owner_for(child.pid, os.pidfd_open(child.pid))
+        e.helper._gens[GEN].owner = other
+        other.gens.add(GEN)
+        e.owner = other
+        with pytest.raises(h.HelperError) as exc:
+            e.spawn_restore(jail_id=JID3)
+        assert exc.value.code == "exhausted" and "total=2" in exc.value.detail
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+        child.kill()
+
+
+def test_the_hosts_own_addresses_and_reserved_ranges_are_blackholed(net):
+    """D1: a gateway that NATs out could otherwise hand the guest the host's own (public)
+    addresses; 198.18/15 and 240/4 are blackholed too."""
+    net.fake.host_addrs = [
+        {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"}]},
+        {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "203.0.113.10"},
+                                         {"family": "inet6", "local": "2001:db8::1"}]},
+        {"ifname": "docker0", "addr_info": [{"family": "inet", "local": "198.51.100.1"}]},
+    ]
+    net.helper.read_host_addresses()
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
+    ns = f"bbfcj-{JID}"
+    for ip in ("203.0.113.10", "198.51.100.1", "198.18.0.1", "240.0.0.1"):
+        assert _route(net.fake, ns, ip) == "blackhole", ip
+    assert _route(net.fake, ns, "93.184.216.34") == "default"
+    holes = [a[-1] for a in net.fake.ran if "blackhole" in a and ns in a]
+    assert "203.0.113.10/32" in holes and len(holes) == len(set(holes))

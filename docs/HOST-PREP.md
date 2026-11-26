@@ -372,7 +372,7 @@ declared** on the helper's command line. Design: `docs/design/fc-network-through
 
 ```sh
 --uplink mailtor=/run/netns/bbgw-mailtor[,kind=routed|proxy-only][,max=16][,total=64][,allow=P+P]
---net-pool 10.250.0.0/16    # guest /30 leases (private, /16../28, no overlap with a host route)
+--net-pool 10.250.0.0/16    # guest /30 leases (inside RFC1918, /16../28, no overlap with a host route)
 --link-pool 10.251.0.0/16   # jail<->gateway veth /31s (same rules, disjoint from --net-pool)
 --sysctl /usr/sbin/sysctl
 ```
@@ -388,14 +388,17 @@ forwarding off until the dispatcher's `net_up` (accepted only after `seal`). In 
 adds only the peer's /31 address, brings it up, and adds the route to that jail's /30.
 
 - Before forwarding is turned on, every networked jail netns gets **blackhole routes** for both
-  lease pools (the other jails), 169.254/16, 127/8, 0/8, 100.64/10, 224/4 and RFC1918: sibling,
+  lease pools (the other jails), every IPv4 address on the host's own interfaces (/32, read at
+  helper start), 169.254/16, 127/8, 0/8, 100.64/10, 224/4, 198.18/15, 240/4 and RFC1918: sibling,
   host and metadata isolation is the helper's guarantee, not the gateway image's. An uplink whose
   upstream is legitimately RFC1918 names EXACT prefixes with `allow=10.20.0.0/16+192.168.5.0/24`
   (root config only; canonicalised; refused if it overlaps a lease pool in any way, or is not inside
   RFC1918); those are routed to its gateway. The pool and non-RFC1918 blackholes are never lifted.
 - `max` is per dispatcher (one stack cannot starve another), `total` (default 4 x `max`) across all
   of them; hitting either fails the spawn with `exhausted` and logs an error naming the knob.
-- The helper writes `uplinks.json` (root:<socket group> 0640) next to its socket: the uplink names,
+- The helper writes `<socket>.uplinks.json` (e.g. `helper.sock.uplinks.json`, root:<socket
+  group> 0640) next to its socket -- named per socket, so helpers sharing a directory never touch
+  each other's: the uplink names,
   netns names, kinds and caps, for a root `blastbox preflight` (the helper never answers root).
 - The uplink netns name must start with a letter (iproute2 reads an all-digit `netns` as a PID).
 - The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial

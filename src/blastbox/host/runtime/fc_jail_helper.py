@@ -496,7 +496,8 @@ SYSCTL_SETTING_RE = re.compile(r"net\.ipv[46]\.(conf\.(all|default|tap0|up0)\.)?
 #: connected /30 and /31 are more specific, so the jail's own lease still works; an uplink may
 #: route EXACT RFC1918 prefixes to its gateway (--uplink ...,allow=), root config only.
 JAIL_BLACKHOLES = ("169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "100.64.0.0/10",
-                   "224.0.0.0/4", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+                   "224.0.0.0/4", "198.18.0.0/15", "240.0.0.0/4",
+                   "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 _RFC1918_BLACKHOLES = frozenset({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"})
 _RFC1918 = tuple(ipaddress.IPv4Network(n) for n in sorted(_RFC1918_BLACKHOLES))
 #: Every literal token a network argv may contain (pinned by a property test).
@@ -592,8 +593,10 @@ def _parse_pool(label: str, value: str) -> ipaddress.IPv4Network:
     except ValueError as exc:
         raise ValueError(f"{label} {value!r}: {exc}") from exc
     lo, hi = _POOL_PREFIX_RANGE
-    if not net.is_private or not lo <= net.prefixlen <= hi:
-        raise ValueError(f"{label} {value}: must be a private IPv4 /{lo}../{hi}")
+    # RFC1918 only: is_private also admits link-local (a guest could be 169.254.169.254),
+    # loopback, "this network", benchmark and reserved space.
+    if not any(net.subnet_of(block) for block in _RFC1918) or not lo <= net.prefixlen <= hi:
+        raise ValueError(f"{label} {value}: must be inside RFC1918 and a /{lo}../{hi}")
     return net
 
 
@@ -688,7 +691,8 @@ def _ns_sysctl(cfg: "HelperConfig", ns: str, settings: "tuple[str, ...]") -> "li
     return [cfg.ip, "netns", "exec", ns, cfg.sysctl, "-q", "-w", *settings]
 
 
-def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]") -> "list[str]":
+def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]",
+                     host: "tuple[str, ...]" = ()) -> "list[str]":
     """The prefixes a networked jail blackholes, each ONCE (a repeat is EEXIST). The two pools
     come first and ALWAYS (they are the other jails; no allow can lift them). A reserved block
     equal to a pool is the pool's blackhole already; an RFC1918 block equal to an allowed prefix
@@ -699,11 +703,14 @@ def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]") -> "list[str
         if prefix in out or (prefix in _RFC1918_BLACKHOLES and prefix in allow):
             continue
         out.append(prefix)
+    # The host's own addresses (/32 each, read at startup): more specific than any allow, so a
+    # gateway that NATs out can never hand the guest a host-bound service.
+    out += [p for p in dict.fromkeys(host) if p not in out]
     return out
 
 
-def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int,
-                    lease: "NetLease | None") -> "list[list[str]]":
+def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int, lease: "NetLease | None",
+                    host_blackholes: "tuple[str, ...]" = ()) -> "list[list[str]]":
     """What ``spawn`` runs to give jail netns ``ns`` its network, in order. A boot jail
     (``lease`` None) gets only its tap: the base needs the NIC, never a path out. Links stay
     DOWN and forwarding OFF here; only ``net_up`` opens the jail."""
@@ -728,7 +735,7 @@ def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int,
         # allowed prefix EQUAL to an RFC1918 block replaces that block's blackhole (net_up
         # routes it to the gateway); adding the route over the blackhole would be EEXIST.
         *([ip, "-n", ns, "route", "add", "blackhole", prefix]
-          for prefix in _jail_blackholes(cfg, lease.uplink.allow)),
+          for prefix in _jail_blackholes(cfg, lease.uplink.allow, host_blackholes)),
         [ip, "-n", upns, "addr", "add", f"{lease.uplink_addr}/31", "dev", lease.peer],
         [ip, "-n", upns, "link", "set", lease.peer, "up"],
         [ip, "-n", upns, "route", "add", str(lease.guest_net), "via", lease.jail_addr,
@@ -1235,6 +1242,8 @@ class Helper:
         self._uplink_bad: dict[str, str] = {}
         #: Set when a HOST route conflicts with a pool: every uplink is unavailable.
         self._net_bad = ""
+        #: Every IPv4 address on the host's interfaces as /32 (read at startup).
+        self._host_blackholes: "tuple[str, ...]" = ()
         self._prepare_locks: dict[str, threading.Lock] = {
             u.name: threading.Lock() for u in cfg.uplinks}
         self._fchown = fchown
@@ -1292,6 +1301,7 @@ class Helper:
             # gateway netns for the host's (re-verified per spawn, but never invite it).
             _check_root_dir(self._netns_dir)
             self.check_net_pools()
+            self.read_host_addresses()
         self._prepare_state_tree()
         self._setup_cgroups()
 
@@ -1366,18 +1376,39 @@ class Helper:
 
     # ------------------------------------------------------------------ net/1 host checks
     def check_net_pools(self) -> None:
-        """Refuse a pool that overlaps any HOST route: a lease would shadow (or be shadowed by)
-        a real network. Read-only."""
-        proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all"],
-                         capture_output=True, check=True, timeout=10)
-        routes = json.loads((proc.stdout or b"[]").decode() or "[]")
+        """Refuse a pool that overlaps a HOST route (a lease would shadow, or be shadowed by, a
+        real network). Read-only. Never fatal to the helper: a conflict -- or a route table that
+        cannot be read at all -- disables networked jails only; offline ones keep running."""
         try:
+            proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all"],
+                             capture_output=True, check=True, timeout=10)
+            routes = json.loads((proc.stdout or b"[]").decode() or "[]")
             self._check_routes_against_pools(routes, "host")
-        except RuntimeError as exc:
-            # Fatal to networked jails only: the helper still serves offline ones.
-            self._net_bad = str(exc)
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            self._net_bad = str(exc) or type(exc).__name__
             _log.error("fc_jail.net_disabled %s: networked jails refused until the helper is "
-                       "restarted with non-conflicting pools", exc)
+                       "restarted with non-conflicting pools", self._net_bad)
+
+    def read_host_addresses(self) -> None:
+        """The host's own IPv4 addresses, blackholed (/32) in every networked jail. Unreadable
+        = networked jails disabled (that guarantee cannot be made without them)."""
+        try:
+            proc = self._run([self.cfg.ip, "-j", "-4", "addr", "show"], capture_output=True,
+                             check=True, timeout=10)
+            links = json.loads((proc.stdout or b"[]").decode() or "[]")
+            found: list[str] = []
+            for link in links if isinstance(links, list) else []:
+                for info in (link.get("addr_info") or []) if isinstance(link, dict) else []:
+                    local = info.get("local") if isinstance(info, dict) else None
+                    if info.get("family") != "inet" or not isinstance(local, str):
+                        continue
+                    addr = ipaddress.IPv4Address(local)
+                    if not addr.is_loopback:
+                        found.append(f"{addr}/32")
+            self._host_blackholes = tuple(dict.fromkeys(found))
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+            self._net_bad = f"cannot read the host's addresses: {exc}"
+            _log.error("fc_jail.net_disabled %s", self._net_bad)
 
     def _uplink_peers(self, up: Uplink) -> "list[str]":
         proc = self._run([self.cfg.ip, "-n", up.netns, "-o", "link", "show"],
@@ -1407,7 +1438,7 @@ class Helper:
                 continue
             try:
                 self._prepare_uplink(up, ino)
-            except RuntimeError as exc:
+            except RuntimeError as exc:     # _prepare_uplink wraps every failure in it
                 _log.error("fc_jail.uplink_unavailable %s: %s (offline jails unaffected)",
                            up.name, exc)
 
@@ -1418,9 +1449,13 @@ class Helper:
             return
         try:
             self._prepare_uplink_once(up, ino)
-        except RuntimeError as exc:
-            self._uplink_bad[up.name] = str(exc)
-            raise
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            # A wedged gateway (ip timing out), an unreadable one or garbled JSON: that uplink
+            # is unavailable, never the helper.
+            why = (str(exc) if isinstance(exc, RuntimeError)
+                   else f"uplink {up.name}: {type(exc).__name__}: {exc}")
+            self._uplink_bad[up.name] = why
+            raise RuntimeError(why) from exc
         self._uplink_bad.pop(up.name, None)
 
     def _prepare_uplink_once(self, up: Uplink, ino: int) -> None:
@@ -2120,7 +2155,8 @@ class Helper:
             if jail.net is not None:
                 # Inside the jail's OWN netns, as root, before the jailer exists: the tap must be
                 # there before a snapshot load opens it. Links down, forwarding off.
-                self._net_run(net_plumb_argvs(cfg, jail.netns, jail.uid, jail.net_lease))
+                self._net_run(net_plumb_argvs(cfg, jail.netns, jail.uid, jail.net_lease,
+                                              self._host_blackholes))
             if self.apparmor:
                 jail.profile = profile_name(jail.id)
                 text = render_profile(cfg, jail.id, boot=jail.mode == "boot",
@@ -2653,7 +2689,7 @@ class Helper:
             raise
         finally:
             os.close(dir_fd)
-        uplink_map = parent / "uplinks.json"
+        uplink_map = uplink_map_path(cfg.socket_path)
         if cfg.uplinks:
             self.write_uplink_map(uplink_map)
         else:
@@ -3016,6 +3052,12 @@ def _resolution_nodes(path: str) -> "list[str]":
             continue
         cur = nxt
     return seen
+
+
+def uplink_map_path(socket_path: Path) -> Path:
+    """Where a helper publishes its uplink map: named after ITS socket, so helpers sharing a
+    socket directory never read, replace or remove each other's."""
+    return socket_path.with_name(socket_path.name + ".uplinks.json")
 
 
 def private_socket_prefix(socket_path: Path) -> str:

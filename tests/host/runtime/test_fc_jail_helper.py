@@ -201,8 +201,10 @@ while True:
 class _SameUid:
     def __init__(self) -> None:
         self._free = [os.getuid()]
+        self.taken = 0          # counted, so "no uid was taken" can actually fail
 
     def take(self) -> int:
+        self.taken += 1
         return os.getuid()
 
     def give(self, uid: int) -> None:
