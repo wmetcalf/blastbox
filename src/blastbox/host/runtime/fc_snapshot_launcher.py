@@ -1077,6 +1077,13 @@ class FcSnapshotLauncher:
                              mem_mib=int(self._cfg.fc_mem_mib),
                              vcpus=int(self._cfg.fc_vcpu_count), **net_kw)
         except JailError as exc:
+            if exc.code in ("exhausted", "uplink_unavailable") and uplink is not None:
+                # The uplink's caps or its gateway, not this base: CAPACITY, never counted
+                # against the base (a gateway outage must not rebuild a healthy base) (C4).
+                from blastbox.host.pool import RuntimeAtCapacity
+
+                raise RuntimeAtCapacity(f"networked restore refused ({exc.code}): "
+                                        f"{exc.detail}") from exc
             if exc.code == "bad_request" and "generation net" in exc.detail:
                 # The generation was published for another uplink (or none): the pool's uplink
                 # changed under it. Certain, like unknown_gen: rebuild the base.

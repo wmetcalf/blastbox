@@ -1608,8 +1608,15 @@ class Dispatcher:
                     _log.info("net_policy egress job_id=%s → bypassing warm slot (cold wires egress)",
                               job.job_id)
                 phases = _PhaseTimer(job.job_id)
-                slot = (None if egress and not warm_egress
-                        else self._pool.claim(timeout_s=self._warm_claim_timeout_s))
+                networked = getattr(self._pool, "claim_networked", None)
+                if egress and not warm_egress:
+                    slot = None
+                elif warm_egress and callable(networked):
+                    # A slot whose guest network helper answered: claim() would hand out any idle
+                    # slot, and an incapable one could only be requeued (C2).
+                    slot = networked(timeout_s=self._warm_claim_timeout_s, personality=personality)
+                else:
+                    slot = self._pool.claim(timeout_s=self._warm_claim_timeout_s)
                 # BEFORE the reservation release below, so a slow claim is billed to the claim
                 # and not to whatever runs next.
                 phases.mark("slot_claim")
@@ -2130,7 +2137,9 @@ class Dispatcher:
             # Step 2a (net/1): an EGRESS job's slot gets its network now -- the jail helper's
             # net_up (only after seal) and the guest helper's acknowledged configuration --
             # before any input reaches the guest. Offline jobs never open it, even on a
-            # networked pool. A failure fails the job; the slot is recycled dirty, never retried.
+            # networked pool. A failure here sent NO input, so the job is REQUEUED (D4) and the
+            # slot recycled dirty -- a worker fault only when the guest itself refused a valid
+            # configuration; the host's, the gateway's or the operator's failures are not.
             # ------------------------------------------------------------------
             warm_net_personality = self._resolve_personality(job)
             if warm_net_personality.exit_driver not in ("none", "drop"):
@@ -2138,14 +2147,12 @@ class Dispatcher:
                     net_evidence = self._pool.configure_network(  # type: ignore[union-attr]
                         slot, warm_net_personality)
                 except Exception as exc:  # noqa: BLE001 - any failure: no input, no GO
-                    from blastbox.host.runtime.fc_jail import JailError
+                    from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
 
-                    # Only a GUEST that would not take its configuration is evidence against this
-                    # slot; the jail helper's plumbing (or its outage) is the host's.
-                    warm_fault = ("unknown" if isinstance(exc, JailError)
-                                  or getattr(exc, "host_io", False) else "worker")
-                    _log.warning("warm_net_setup_failed job_id=%s: %s", job.job_id, exc)
-                    self._fail_job(job, "warm network policy setup failed")
+                    warm_fault = "worker" if isinstance(exc, GuestNetworkRefused) else "unknown"
+                    _log.warning("warm_net_setup_failed job_id=%s (requeued): %s", job.job_id,
+                                 exc)
+                    self._requeue_claimed(job, reason=f"warm network setup failed: {exc}")
                     return
                 _log.info("warm_net_up job_id=%s evidence=%s", job.job_id, net_evidence)
 
@@ -2301,11 +2308,14 @@ class Dispatcher:
             # (firecracker / gvisor), and "cascade" names the router, not the sandbox.
             slot_tier_fn = getattr(runtime, "slot_tier", None)
             signed_tier = slot_tier_fn(slot) if callable(slot_tier_fn) else self._tier
+            # A VPN exit is signed only when VERIFIED, as on the cold path (_verified_net_claim):
+            # net_up attests the jail's path to its uplink, not the gateway's tunnel (C6).
+            unverified = warm_personality.exit_driver in ("openvpn", "wireguard")
             observation = None if receipt_input_sha256 is None else _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime="warm", worker_tier=signed_tier,
-                net_policy_effective=warm_personality.name,
-                net_exit=warm_personality.exit_driver,
+                net_policy_effective=None if unverified else warm_personality.name,
+                net_exit=None if unverified else warm_personality.exit_driver,
                 started_at_ms=started_at_ms, finished_at_ms=finished_at_ms)
 
             # The guest is done; the sealing phase below (rdump materialize, output-cap, validate,

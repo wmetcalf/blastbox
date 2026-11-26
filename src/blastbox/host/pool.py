@@ -814,7 +814,8 @@ class WarmPool:
     # Public interface
     # ------------------------------------------------------------------
 
-    def claim(self, *, timeout_s: float) -> Slot | None:
+    def claim(self, *, timeout_s: float,
+              accept: "Callable[[Slot], bool] | None" = None) -> Slot | None:
         """Return an IDLE+alive slot (now ASSIGNED), or None on timeout.
 
         Liveness race guard: re-checks is_alive() while holding the lock.
@@ -838,7 +839,7 @@ class WarmPool:
         unprobeable: dict[str, float] = {}
 
         while True:
-            slot = self._try_claim_one(deadline, scan_deadline, unprobeable)
+            slot = self._try_claim_one(deadline, scan_deadline, unprobeable, accept=accept)
             if slot is not None:
                 return slot
 
@@ -1838,6 +1839,14 @@ class WarmPool:
         check = getattr(self._runtime, "supports_net_policy", None)
         return bool(callable(check) and check(personality))
 
+    def claim_networked(self, *, timeout_s: float, personality: Any) -> Slot | None:
+        """claim() restricted to slots whose guest network helper answered (C2): an egress job
+        must not be handed a slot it could only requeue. ``accept`` reads a cached flag only."""
+        capable = getattr(self._runtime, "slot_net_capable", None)
+        if not callable(capable):
+            return None
+        return self.claim(timeout_s=timeout_s, accept=lambda s: bool(capable(s)))
+
     def configure_network(self, slot: Slot, personality: Any) -> "dict[str, Any]":
         """Open ``slot``'s network for ``personality`` before its input is sent (net/1)."""
         configure = getattr(self._runtime, "configure_network", None)
@@ -2125,7 +2134,8 @@ class WarmPool:
 
     def _try_claim_one(self, deadline: float | None = None,
                        scan_deadline: float | None = None,
-                       unprobeable: "dict[str, float] | None" = None) -> Slot | None:
+                       unprobeable: "dict[str, float] | None" = None, *,
+                       accept: "Callable[[Slot], bool] | None" = None) -> Slot | None:
         """Scan for an IDLE slot, flip to ASSIGNED inside the lock.
 
         If the chosen slot is dead: demote to DRAINING and DEFER its disposal to the background
@@ -2161,7 +2171,7 @@ class WarmPool:
                 for s in self._slots.values():
                     if s.state == SlotState.IDLE and (
                             self._clock() - unprobeable.get(s.slot_id, -1e18)
-                            >= self._UNPROBEABLE_COOLDOWN_S):
+                            >= self._UNPROBEABLE_COOLDOWN_S) and (accept is None or accept(s)):
                         candidate = s
                         break
                 if candidate is None:

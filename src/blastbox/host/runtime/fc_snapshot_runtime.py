@@ -299,8 +299,16 @@ class SnapshotSlotRuntime:
         from blastbox.host.runtime.fc_guest_net import probe_guest_network
 
         connect = getattr(handle, "connect_vsock", None)
-        handle.network_capable = bool(callable(connect) and probe_guest_network(connect))
+        # None = the jail helper could not be asked: unknown, re-probed on a later tick (C10).
+        handle.network_capable = probe_guest_network(connect) if callable(connect) else False
         return bool(handle.network_capable)
+
+    def slot_net_capable(self, slot: Slot) -> bool:
+        """Cached: this slot's guest network helper answered (used inside claim's scan, so it
+        never does I/O). The probe itself runs on the readiness tick."""
+        handle = self._get(slot.slot_id)
+        return bool(self._net_uplink() and getattr(handle, "network_capable", None)
+                    and getattr(handle, "net_evidence", None) is None)
 
     # ------------------------------------------------------------------
     # net/1: networked warm restores (docs/design/fc-network-through-jail.md)
@@ -339,6 +347,9 @@ class SnapshotSlotRuntime:
         from blastbox.host.netpolicy import fc_uplink
         from blastbox.host.runtime.fc_guest_net import configure_guest_network, personality_ok
 
+        from blastbox.host.runtime.fc_guest_net import _resolvers
+
+        _resolvers(personality)     # an invalid resolver config fails BEFORE any net_up (C11)
         uplink = self._net_uplink()
         if not personality_ok(personality, uplink):
             raise RuntimeError(f"personality {personality.name!r} (uplink "

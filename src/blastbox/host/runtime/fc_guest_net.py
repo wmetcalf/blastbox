@@ -31,10 +31,22 @@ _MAX_RESOLVERS = 3
 Connect = Callable[[float], socket.socket]
 
 
+class GuestNetworkRefused(RuntimeError):
+    """The guest's own helper would not take a VALID configuration: evidence against the slot
+    (the only network-setup failure that is a worker fault)."""
+
+
 def personality_ok(personality: Personality, uplink: str) -> bool:
-    """Whether ``personality`` may run on a pool whose jails use ``uplink``."""
-    return (bool(uplink) and fc_uplink(personality) == uplink
-            and personality.exit_driver in SUPPORTED and not personality.inspect)
+    """Whether ``personality`` may run on a pool whose jails use ``uplink`` -- including a
+    resolver config the guest will accept, so a typo never routes a job warm (C11)."""
+    if not (bool(uplink) and fc_uplink(personality) == uplink
+            and personality.exit_driver in SUPPORTED and not personality.inspect):
+        return False
+    try:
+        _resolvers(personality)
+    except ValueError:
+        return False
+    return True
 
 
 def _resolvers(personality: Personality) -> list[str]:
@@ -80,11 +92,16 @@ def _exchange(connect: Connect, payload: bytes, timeout_s: float) -> "bytes | No
     return line or None
 
 
-def probe_guest_network(connect: Connect, timeout_s: float = 0.5) -> bool:
-    """Whether the restored guest runs the fc-network/1 helper (asked once per slot)."""
+def probe_guest_network(connect: Connect, timeout_s: float = 0.5) -> "bool | None":
+    """Whether the restored guest runs the fc-network/1 helper: True / False, or None when the
+    jail helper could not even be asked (busy, timing out) -- unknown, asked again later."""
+    from blastbox.host.runtime.fc_jail import JailError
+
     try:
         line = _exchange(connect, b'{"op":"capabilities"}', timeout_s)
         return line is not None and json.loads(line) == {"version": "fc-network/1"}
+    except JailError:
+        return None
     except (OSError, ValueError):
         return False
 
@@ -111,5 +128,5 @@ def configure_guest_network(connect: Connect, net: Any, personality: Personality
     except ValueError:
         reply = None
     if reply != {"version": "fc-network/1", "digest": config_digest(config)}:
-        raise RuntimeError("guest did not acknowledge network configuration")
+        raise GuestNetworkRefused("guest did not acknowledge network configuration")
     return config

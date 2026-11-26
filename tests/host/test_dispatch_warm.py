@@ -2416,7 +2416,8 @@ def test_network_activation_failure_sends_no_input(tmp_path, monkeypatch):
     assert dispatcher.dispatch_once()
     assert runtime.control is None and runtime.staged_input is None
     assert pool.release_dirty == [True]
-    assert store.get(job.job_id).status == JobStatus.FAILED
+    # D4: no input was sent, so the job is REQUEUED (not FAILED); the slot goes back unhealthy.
+    assert store.get(job.job_id).status == JobStatus.QUEUED
 
 
 def test_an_egress_job_the_warm_runtime_cannot_network_bypasses_the_slot(tmp_path, monkeypatch):
@@ -2489,7 +2490,9 @@ def test_network_setup_failure_is_attributed(tmp_path, monkeypatch, exc, fault):
 
         def configure_network(self, slot, p):
             if exc == "guest":
-                raise RuntimeError("guest did not acknowledge network configuration")
+                from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
+
+                raise GuestNetworkRefused("guest did not acknowledge network configuration")
             raise JailError("net_failed", "ip link set up0 up")
 
     store = InMemoryJobStore()
@@ -2501,3 +2504,78 @@ def test_network_setup_failure_is_attributed(tmp_path, monkeypatch, exc, fault):
     dispatcher = _make_dispatcher_with_pool(store, job_root=tmp_path / "jobs", pool=pool)
     assert dispatcher.dispatch_once()
     assert pool.release_dirty == [True] and pool.release_fault == [fault]
+    assert store.get(job.job_id).status == JobStatus.QUEUED        # D4: requeued, not FAILED
+
+
+
+@pytest.mark.parametrize("exc", [
+    "slot lacks a verified guest network helper",                   # incapable slot
+    "jail:uplink_unavailable",                                      # gateway netns replaced
+    "jail:net_failed",                                              # net_up refused
+    "value:invalid resolver",                                       # bad dns config
+])
+def test_a_pre_go_network_failure_requeues_and_is_no_worker_fault(tmp_path, monkeypatch, exc):
+    """D4 / C2 / C3 / C11: before any input is sent, a host or operator network failure requeues
+    the job and releases the slot unhealthy -- never FAILED, never a worker fault."""
+    from blastbox.host.runtime.fc_jail import JailError
+
+    monkeypatch.setenv("BLASTBOX_NETPOLICY_MAILTOR", "exit=tor,fc_uplink=mailtor")
+    monkeypatch.setenv("BLASTBOX_ALLOW_NETPOLICY_OVERRIDE", "1")
+
+    class Pool(FakeWarmPool):
+        def supports_net_policy(self, p):
+            return True
+
+        def configure_network(self, slot, p):
+            kind, _, detail = exc.partition(":")
+            if kind == "jail":
+                raise JailError(detail, "uplink mailtor: the gateway netns was replaced")
+            if kind == "value":
+                raise ValueError(detail)
+            raise RuntimeError(exc)
+
+    store = InMemoryJobStore()
+    job = _make_job()
+    job.net_policy = "mailtor"
+    store.create(job)
+    _setup_job_dirs(tmp_path / "jobs", job)
+    runtime = _FakeVsockRuntime()
+    pool = Pool(_make_slot(tmp_path), runtime)
+    dispatcher = _make_dispatcher_with_pool(store, job_root=tmp_path / "jobs", pool=pool)
+    assert dispatcher.dispatch_once()
+    assert runtime.control is None and runtime.staged_input is None      # no input, no GO
+    assert pool.release_dirty == [True] and pool.release_fault == ["unknown"]
+    assert store.get(job.job_id).status == JobStatus.QUEUED
+
+
+def test_an_egress_job_claims_through_the_networked_claim(tmp_path, monkeypatch):
+    """C2: an egress job asks the pool for a NETWORK-CAPABLE slot, not any idle one."""
+    monkeypatch.setenv("BLASTBOX_NETPOLICY_MAILTOR", "exit=tor,fc_uplink=mailtor")
+    monkeypatch.setenv("BLASTBOX_ALLOW_NETPOLICY_OVERRIDE", "1")
+    seen = []
+
+    class Pool(FakeWarmPool):
+        def supports_net_policy(self, p):
+            return True
+
+        def claim(self, *, timeout_s):
+            seen.append("claim")
+            return super().claim(timeout_s=timeout_s)
+
+        def claim_networked(self, *, timeout_s, personality):
+            seen.append(("networked", personality.name))
+            return super().claim(timeout_s=timeout_s)
+
+        def configure_network(self, slot, p):
+            return {"uplink": "mailtor"}
+
+    store = InMemoryJobStore()
+    job = _make_job()
+    job.input_sha256 = _INPUT_SHA
+    job.net_policy = "mailtor"
+    store.create(job)
+    _setup_job_dirs(tmp_path / "jobs", job)
+    pool = Pool(_make_slot(tmp_path), _FakeVsockRuntime())
+    dispatcher = _make_dispatcher_with_pool(store, job_root=tmp_path / "jobs", pool=pool)
+    assert dispatcher.dispatch_once()
+    assert seen == [("networked", "mailtor")]

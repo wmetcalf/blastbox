@@ -63,6 +63,13 @@ A personality reaches a warm slot only when its `fc_uplink` is the pool's uplink
 the guest helper speaks (`none, drop, tor, openvpn, wireguard`), and it does not ask for
 inspection. The tier refuses to start (decided) when the helper lacks net/1 or the uplink.
 
+A network setup failure before GO (no capable slot, the gateway netns replaced, `net_up`
+refused, an invalid resolver config) sends no input: the job is REQUEUED and the slot recycled,
+a worker fault only when the guest itself refused a valid configuration. Egress jobs claim only
+slots whose guest helper answered. A per-uplink cap or an unavailable gateway at restore is
+capacity, never counted against the base. A cascade forwards all of this to its FC tier. A warm
+receipt signs a VPN exit (openvpn/wireguard) only when verified -- today it is omitted.
+
 ## Guest
 
 The shipped `deploy/firecracker/init` starts `python3 -m blastbox.worker.fc_network` as root

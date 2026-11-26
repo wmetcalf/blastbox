@@ -119,7 +119,19 @@ def capabilities_reply(which: Callable[[str], "str | None"] = shutil.which) -> b
     return b'{"version":"fc-network/1"}\n'
 
 
+def _send(conn: Any, data: bytes) -> bool:
+    """Best effort: a host that already gave up (a probe past its 0.5 s budget) is EPIPE."""
+    try:
+        conn.sendall(data)
+        return True
+    except OSError:
+        return False
+
+
 def serve() -> None:
+    """Answer probes until ONE configuration attempt: only that may end the loop. An aborted
+    or malformed connection (EOF, a partial or oversized frame, a host gone before the reply)
+    is skipped -- the next probe or the real configuration must still find this listener."""
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as server:
         server.bind((socket.VMADDR_CID_ANY, NETWORK_PORT))
         server.listen(4)
@@ -129,21 +141,25 @@ def serve() -> None:
                 # A process in this guest can connect too; only CID 2 is the host.
                 if peer[0] != socket.VMADDR_CID_HOST:
                     continue
-                conn.settimeout(10)
                 try:
+                    conn.settimeout(10)
                     with conn.makefile("rb") as f:
                         frame = f.readline(MAX_CONFIG_BYTES + 1)
                     if len(frame) > MAX_CONFIG_BYTES or not frame.endswith(b"\n"):
                         raise ValueError("invalid network frame")
                     request = json.loads(frame)
-                    if request == {"op": "capabilities"}:
-                        conn.sendall(capabilities_reply())
-                        continue
+                except (OSError, ValueError) as exc:
+                    _send(conn, json.dumps({"error": str(exc)[:300]}).encode() + b"\n")
+                    continue
+                if request == {"op": "capabilities"}:
+                    _send(conn, capabilities_reply())
+                    continue
+                try:
                     reply = apply_configuration(request)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - reported to the host
                     reply = {"error": str(exc)[:300]}
-                conn.sendall(json.dumps(reply).encode() + b"\n")
-                return  # failed setup is fatal for this slot; no retry/mode switch
+                _send(conn, json.dumps(reply).encode() + b"\n")
+                return  # one configuration attempt per slot: no retry, no mode switch
 
 
 def trusted_network_state() -> dict[str, Any] | None:
