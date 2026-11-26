@@ -56,14 +56,30 @@ def apply_configuration(
 ) -> dict:
     if state_path.exists():
         raise ValueError("network already configured")
+    interface, gateway, dns = check_configuration(config)
+    commands = _commands(interface, gateway)
+    return _apply(config, commands, dns, state_path=state_path, resolver=resolver, run=run,
+                  set_clock=set_clock)
+
+
+#: The exits this helper configures and the policy-name shape it accepts. The HOST routes a job
+#: warm only when its configuration passes check_configuration (fc_guest_net.personality_ok), so
+#: these are the single source of truth for both sides.
+EXIT_DRIVERS = ("none", "drop", "tor", "openvpn", "wireguard")
+POLICY_RE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
+def check_configuration(config: object) -> "tuple[Any, Any, list[str]]":
+    """Validate one fc-network/1 configuration WITHOUT touching anything; returns
+    (interface, gateway, resolvers). Raises ValueError."""
     if not isinstance(config, dict) or set(config) != FIELDS:
         raise ValueError("invalid network configuration fields")
     if (
         config["version"] != "fc-network/1"
         or config["enforced"] is not True
-        or config["exit_driver"] not in ("none", "drop", "tor", "openvpn", "wireguard")
+        or config["exit_driver"] not in EXIT_DRIVERS
         or not isinstance(config["policy"], str)
-        or not re.fullmatch("[a-zA-Z0-9_-]{1,64}", config["policy"])
+        or not POLICY_RE.fullmatch(config["policy"])
     ):
         raise ValueError("invalid network policy")
     interface = ipaddress.IPv4Interface(config["guest_cidr"])
@@ -84,20 +100,28 @@ def apply_configuration(
     realtime = config["realtime"]
     if type(realtime) not in (int, float) or not 1735689600 <= realtime <= 4102444800:
         raise ValueError("invalid guest realtime")
-    commands = [
+    return interface, gateway, dns
+
+
+def _commands(interface: Any, gateway: Any) -> "list[list[str]]":
+    return [
         ["ip", "link", "set", "eth0", "down"],
         ["ip", "addr", "flush", "dev", "eth0"],
         ["ip", "addr", "add", str(interface), "dev", "eth0"],
         ["ip", "link", "set", "eth0", "up"],
         ["ip", "route", "replace", "default", "via", str(gateway), "dev", "eth0"],
     ]
+
+
+def _apply(config: dict, commands: "list[list[str]]", dns: "list[str]", *, state_path: Path,
+           resolver: Path, run: Callable, set_clock: Callable) -> dict:
     try:
         for cmd in commands:
             result = run(cmd)
             if result.returncode:
                 raise RuntimeError(f"guest network setup failed: {result.stderr[:200]}")
         resolver.write_text("".join(f"nameserver {ip}\n" for ip in dns))
-        set_clock(realtime)
+        set_clock(config["realtime"])
         # /run is root-owned tmpfs, not writable by the engine. Publish only after all setup.
         fd = os.open(
             state_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o644

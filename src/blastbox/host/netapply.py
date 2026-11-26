@@ -193,7 +193,9 @@ def worker_resolv_conf(personality: Personality) -> str | None:
     # Validate each dns= server is an IP literal (operator config, but a typo would otherwise write a
     # broken resolv.conf). Skip non-IP tokens; if none survive, leave docker's default untouched.
     servers = []
-    for tok in (personality.config.get("dns") or "").split():
+    from blastbox.host.netpolicy import dns_servers
+
+    for tok in dns_servers(personality):
         try:
             servers.append(str(ipaddress.ip_address(tok)))
         except ValueError:

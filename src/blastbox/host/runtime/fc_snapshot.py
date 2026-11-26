@@ -50,6 +50,13 @@ class SnapshotError(RuntimeError):
     """Base class for snapshot/restore failures."""
 
 
+class SnapshotNetCapacity(SnapshotError, RuntimeAtCapacity):
+    """A networked restore refused by the jail helper for its UPLINK -- a per-uplink cap, or a
+    gateway that is unavailable -- not for anything about this base. Both a SnapshotError (the
+    manager unpins and re-raises it unchanged) and a RuntimeAtCapacity (the pool counts a
+    capacity miss, never a restore failure that could rebuild a healthy base)."""
+
+
 class SnapshotBuildInvalidated(SnapshotError, RuntimeAtCapacity):
     """The build completed but was REJECTED because invalidate() landed while it ran.
 

@@ -86,7 +86,8 @@ def test_an_aborted_or_malformed_probe_never_ends_the_guest_helper(monkeypatch, 
     found no listener."""
     probe = _Conn(b'{"op":"capabilities"}\n')
     left = _serve(monkeypatch, [(_Conn(first), (2, 1)), (probe, (2, 2))])
-    assert left == [] and b"fc-network/1" in probe.sent or b"error" in probe.sent
+    assert left == []
+    assert b"fc-network/1" in probe.sent           # the NEXT probe got a real answer (R12)
 
 
 def test_a_probe_reply_to_a_vanished_host_never_kills_the_helper(monkeypatch):
@@ -152,9 +153,15 @@ def test_the_pool_egress_claim_skips_incapable_idle_slots():
         def claim(self, *, timeout_s, accept=None):
             claimed["accept"] = accept
             return "slot"
+    import threading
+
+    from blastbox.host.pool import SlotState
+
     pool = P()
-    pool._runtime = SimpleNamespace(slot_net_capable=lambda s: s == "ok",
-                                    supports_net_policy=lambda p: True)
+    pool._lock = threading.RLock()
+    pool._slots = {"ok": SimpleNamespace(state=SlotState.IDLE)}
+    pool._runtime = SimpleNamespace(slot_net_capable=lambda s: s == "ok" or getattr(
+        s, "state", None) is SlotState.IDLE, supports_net_policy=lambda p: True)
     assert pool.claim_networked(timeout_s=1, personality=TOR) == "slot"
     assert claimed["accept"]("ok") and not claimed["accept"]("bad")
 

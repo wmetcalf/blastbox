@@ -341,12 +341,18 @@ def test_guest_resolvers_are_ipv4_literals_and_few(dns):
 def test_the_pool_delegates_to_its_runtime():
     from blastbox.host.pool import WarmPool
 
+    import threading
+
+    from blastbox.host.pool import SlotState
+
     seen = []
-    runtime = SimpleNamespace(supports_net_policy=lambda p: True,
+    runtime = SimpleNamespace(supports_net_policy=lambda p: True, slot_net_capable=lambda s: True,
                               configure_network=lambda s, p: seen.append((s, p)) or {"ok": 1})
     pool = WarmPool.__new__(WarmPool)
     pool._runtime = runtime
-    assert pool.supports_net_policy(TOR)
+    pool._lock = threading.RLock()
+    pool._slots = {"s": SimpleNamespace(state=SlotState.IDLE)}
+    assert pool.supports_net_policy(TOR)          # an IDLE capable slot exists
     assert pool.configure_network("slot", TOR) == {"ok": 1}
     pool._runtime = SimpleNamespace()
     assert not pool.supports_net_policy(TOR)

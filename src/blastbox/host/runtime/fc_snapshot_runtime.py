@@ -299,7 +299,8 @@ class SnapshotSlotRuntime:
         from blastbox.host.runtime.fc_guest_net import probe_guest_network
 
         connect = getattr(handle, "connect_vsock", None)
-        # None = the jail helper could not be asked: unknown, re-probed on a later tick (C10).
+        # None = the jail helper could not be asked: unknown. Re-probed by maintain_idle on a
+        # later maintenance pass (R2); readiness never waits for it.
         handle.network_capable = probe_guest_network(connect) if callable(connect) else False
         return bool(handle.network_capable)
 
@@ -330,7 +331,8 @@ class SnapshotSlotRuntime:
         with self._lock:
             handles = list(self._handles.values())
         for h in handles:
-            if getattr(h, "network_capable", None):
+            # Capable AND not already activated: a slot running an egress job is no capacity.
+            if getattr(h, "network_capable", None) and getattr(h, "net_evidence", None) is None:
                 try:
                     if self._proc_alive(h):
                         return True
@@ -415,6 +417,33 @@ class SnapshotSlotRuntime:
         _log.warning("snapshot.base_invalidated had_artifact=%s -- next spawn rebuilds the base",
                      bool(discarded))
 
+    #: R2: an IDLE networked slot whose guest network helper has not answered is re-probed on
+    #: a later maintenance pass, with backoff; NET_PROBE_FAILURES definite refusals recycle it.
+    NET_PROBE_FAILURES = 3
+    _net_probe_backoff_s = 5.0
+
+    def _maintain_net(self, slot: Slot) -> bool:
+        """Re-probe one idle networked slot. False = recycle it (it failed too many probes)."""
+        handle: Any = self._get(slot.slot_id)
+        if (handle is None or not self._net_uplink() or getattr(handle, "network_capable", None)
+                or getattr(handle, "net_evidence", None) is not None):
+            return True
+        now = self._clock()
+        if now < getattr(handle, "net_probe_after", 0.0):
+            return True
+        capable = self._probe_net(handle)
+        if capable:
+            return True
+        if handle.network_capable is False:        # a definite answer; None = unknown, retried
+            handle.net_probe_failures = getattr(handle, "net_probe_failures", 0) + 1
+        failures = getattr(handle, "net_probe_failures", 0)
+        if failures >= self.NET_PROBE_FAILURES:
+            _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling", slot.slot_id,
+                         failures)
+            return False
+        handle.net_probe_after = now + self._net_probe_backoff_s * (2 ** failures)
+        return True
+
     def maintain_idle(self, slot: Slot, *, budget_s: "float | None" = None) -> bool:
         """Retire an idle slot whose checkpoint is past the snapshot age ceiling.
 
@@ -424,7 +453,9 @@ class SnapshotSlotRuntime:
         from and whether a replacement has been published.
         """
         retire = getattr(self._manager, "slot_should_retire", None)
-        return not (callable(retire) and retire(slot.slot_id))
+        if callable(retire) and retire(slot.slot_id):
+            return False
+        return self._maintain_net(slot)
 
     def take_repaired_tiers(self) -> "list[str]":
         """Swap in a refreshed base and report it once, so the pool advances the generation.

@@ -1080,10 +1080,10 @@ class FcSnapshotLauncher:
             if exc.code in ("exhausted", "uplink_unavailable") and uplink is not None:
                 # The uplink's caps or its gateway, not this base: CAPACITY, never counted
                 # against the base (a gateway outage must not rebuild a healthy base) (C4).
-                from blastbox.host.pool import RuntimeAtCapacity
+                from blastbox.host.runtime.fc_snapshot import SnapshotNetCapacity
 
-                raise RuntimeAtCapacity(f"networked restore refused ({exc.code}): "
-                                        f"{exc.detail}") from exc
+                raise SnapshotNetCapacity(f"networked restore refused ({exc.code}): "
+                                          f"{exc.detail}") from exc
             if exc.code == "bad_request" and "generation net" in exc.detail:
                 # The generation was published for another uplink (or none): the pool's uplink
                 # changed under it. Certain, like unknown_gen: rebuild the base.

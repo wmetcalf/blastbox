@@ -112,6 +112,12 @@ def resolve_net_policy(
 #: docs/design/fc-network-through-jail.md). The uplink is where the policy is enforced -- a
 #: gateway container's netns -- so the personality only says WHICH gateway a job's microVM uses.
 FC_UPLINK_KEY = "fc_uplink"
+
+
+def dns_servers(personality: Personality) -> list[str]:
+    """The ``dns=`` tokens, as BOTH the cold and the warm path read them: whitespace-separated
+    (``,`` is the declaration's own separator)."""
+    return (personality.config.get("dns") or "").split()
 ENV_FC_NET_UPLINK = "BLASTBOX_FC_NET_UPLINK"
 
 

@@ -1834,16 +1834,24 @@ class WarmPool:
     # ------------------------------------------------------------------
 
     def supports_net_policy(self, personality: Any) -> bool:
-        """Whether this pool's runtime can run an egress ``personality`` in a warm slot (net/1:
-        a jailed, networked Firecracker snapshot pool). False for every other runtime."""
+        """Whether an egress ``personality`` can take a warm slot NOW (net/1): the runtime can
+        network it AND an IDLE slot's guest network helper answered. A busy capable slot is no
+        capacity -- waiting on it would hold the warm-only reservation for the whole claim (R5)."""
         check = getattr(self._runtime, "supports_net_policy", None)
-        return bool(callable(check) and check(personality))
+        capable = getattr(self._runtime, "slot_net_capable", None)
+        if not (callable(check) and check(personality) and callable(capable)):
+            return False
+        with self._lock:
+            idle = [s for s in self._slots.values() if s.state == SlotState.IDLE]
+        return any(capable(s) for s in idle)
 
     def claim_networked(self, *, timeout_s: float, personality: Any) -> Slot | None:
         """claim() restricted to slots whose guest network helper answered (C2): an egress job
         must not be handed a slot it could only requeue. ``accept`` reads a cached flag only."""
         capable = getattr(self._runtime, "slot_net_capable", None)
-        if not callable(capable):
+        if not callable(capable) or not self.supports_net_policy(personality):
+            # No IDLE capable slot now: a busy one never comes back (one job per slot), so
+            # waiting would only hold the caller's warm reservation for the whole timeout (R5).
             return None
         return self.claim(timeout_s=timeout_s, accept=lambda s: bool(capable(s)))
 

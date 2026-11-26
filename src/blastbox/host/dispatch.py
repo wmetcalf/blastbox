@@ -1900,6 +1900,24 @@ class Dispatcher:
         self._egress_health, self._egress_health_at = verdict, now
         return verdict
 
+    #: DQ1: pre-GO network requeues per job and their backoff; one more failure is terminal.
+    _NET_REQUEUE_BACKOFF_S: "tuple[float, ...]" = (5.0, 15.0, 45.0)
+    _NET_FAILURES_MAX = 4096
+
+    def _note_net_failure(self, job_id: str, refused: bool) -> "tuple[int, bool]":
+        """Count one pre-GO network failure of ``job_id``; returns (this attempt's number,
+        whether a guest already refused this job before). Bounded, oldest evicted."""
+        failures: dict[str, list[int]] = self.__dict__.setdefault("_net_failures", {})
+        count, refusals = failures.pop(job_id, [0, 0])
+        failures[job_id] = [count + 1, refusals + (1 if refused else 0)]
+        while len(failures) > self._NET_FAILURES_MAX:
+            failures.pop(next(iter(failures)))
+        return count + 1, refusals > 0
+
+    @property
+    def _net_failures(self) -> "dict[str, list[int]]":
+        return self.__dict__.setdefault("_net_failures", {})  # type: ignore[no-any-return]
+
     def _requeue_claimed(self, job: Job, *, reason: str, defer: bool = False,
                          defer_s: float | None = None) -> None:
         """Release OUR claim back to QUEUED so another worker/dispatcher takes the job. CAS-fenced
@@ -2149,11 +2167,26 @@ class Dispatcher:
                 except Exception as exc:  # noqa: BLE001 - any failure: no input, no GO
                     from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
 
-                    warm_fault = "worker" if isinstance(exc, GuestNetworkRefused) else "unknown"
-                    _log.warning("warm_net_setup_failed job_id=%s (requeued): %s", job.job_id,
-                                 exc)
-                    self._requeue_claimed(job, reason=f"warm network setup failed: {exc}")
+                    attempt, refused_before = self._note_net_failure(
+                        job.job_id, isinstance(exc, GuestNetworkRefused))
+                    # A guest refusing a VALID configuration convicts the base ONCE per job: the
+                    # job (or its personality) is the constant across slots, not the base. The
+                    # host's, the gateway's, the operator's and a timeout are never the slot's.
+                    warm_fault = ("worker" if isinstance(exc, GuestNetworkRefused)
+                                  and not refused_before else "unknown")
+                    if attempt > len(self._NET_REQUEUE_BACKOFF_S):
+                        _log.warning("warm_net_setup_failed job_id=%s attempt=%d (giving up): %s",
+                                     job.job_id, attempt, exc)
+                        self._net_failures.pop(job.job_id, None)
+                        self._fail_job(job, "network setup failed before GO")
+                        return
+                    backoff = self._NET_REQUEUE_BACKOFF_S[attempt - 1]
+                    _log.warning("warm_net_setup_failed job_id=%s attempt=%d (requeued in %.0fs): "
+                                 "%s", job.job_id, attempt, backoff, exc)
+                    self._requeue_claimed(job, reason=f"warm network setup failed: {exc}",
+                                          defer=backoff > 0, defer_s=backoff)
                     return
+                self._net_failures.pop(job.job_id, None)
                 _log.info("warm_net_up job_id=%s evidence=%s", job.job_id, net_evidence)
 
             # ------------------------------------------------------------------

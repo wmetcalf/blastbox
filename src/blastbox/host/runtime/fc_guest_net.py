@@ -17,14 +17,16 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from blastbox.host.netpolicy import Personality, fc_uplink
+from blastbox.host.netpolicy import Personality, dns_servers, fc_uplink
 
 #: The guest NIC's Firecracker id. Its host device is the jail's own ``tap0``.
 IFACE_ID = "net0"
 #: The jail's tap, by the helper's fixed name (fc_jail_helper.TAP_NAME).
 JAIL_TAP = "tap0"
 #: Exits the guest helper accepts. Every one is enforced by the uplink's gateway, never the host.
-SUPPORTED = frozenset({"none", "drop", "tor", "openvpn", "wireguard"})
+from blastbox.worker.fc_network import EXIT_DRIVERS  # noqa: E402
+
+SUPPORTED = frozenset(EXIT_DRIVERS)
 MAX_FRAME = 4096
 _MAX_RESOLVERS = 3
 
@@ -42,16 +44,24 @@ def personality_ok(personality: Personality, uplink: str) -> bool:
     if not (bool(uplink) and fc_uplink(personality) == uplink
             and personality.exit_driver in SUPPORTED and not personality.inspect):
         return False
+    from blastbox.worker.fc_network import check_configuration
+
+    # EXACTLY the guest's own check (one validator): whatever routes warm, the guest accepts --
+    # policy name, exit, resolvers -- so no operator config is ever charged to a slot (R7).
     try:
-        _resolvers(personality)
+        check_configuration(guest_config(_PROBE_NET, personality, realtime=time.time()))
     except ValueError:
         return False
     return True
 
 
+#: A syntactically valid lease, for checking a personality before any jail exists.
+_PROBE_NET = type("_ProbeNet", (), {"guest_cidr": "10.250.0.2/30", "gateway_ipv4": "10.250.0.1"})()
+
+
 def _resolvers(personality: Personality) -> list[str]:
-    raw = personality.config.get("dns", "")
-    names = [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
+    # The cold path's grammar (netpolicy.dns_servers): one list syntax on both paths (R8).
+    names = dns_servers(personality)
     if len(names) > _MAX_RESOLVERS:
         raise ValueError(f"personality {personality.name}: at most {_MAX_RESOLVERS} resolvers")
     return [str(ipaddress.IPv4Address(n)) for n in names]

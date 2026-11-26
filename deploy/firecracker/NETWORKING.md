@@ -64,9 +64,14 @@ the guest helper speaks (`none, drop, tor, openvpn, wireguard`), and it does not
 inspection. The tier refuses to start (decided) when the helper lacks net/1 or the uplink.
 
 A network setup failure before GO (no capable slot, the gateway netns replaced, `net_up`
-refused, an invalid resolver config) sends no input: the job is REQUEUED and the slot recycled,
-a worker fault only when the guest itself refused a valid configuration. Egress jobs claim only
-slots whose guest helper answered. A per-uplink cap or an unavailable gateway at restore is
+refused) sends no input: the job is REQUEUED (deferred 5 s, 15 s, 45 s) and the slot recycled; a
+4th failure FAILs the job ("network setup failed before GO"). A guest refusing a valid
+configuration convicts the base at most once per job; nothing else (a timeout, the helper, the
+gateway, operator config) does. Personalities the guest would refuse (policy name, exit,
+resolvers -- one shared validator, whitespace-separated `dns=` as on the cold path) never route
+warm. Egress jobs claim only IDLE slots whose guest helper answered, and never wait on a busy one;
+a slot whose probe was unknown or failed is re-probed on later maintenance passes and recycled
+after 3 definite failures. A per-uplink cap or an unavailable gateway at restore is
 capacity, never counted against the base. A cascade forwards all of this to its FC tier. A warm
 receipt signs a VPN exit (openvpn/wireguard) only when verified -- today it is omitted.
 
