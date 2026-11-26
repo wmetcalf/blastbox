@@ -75,7 +75,15 @@ def test_numeric_worker_clock_service_exits_after_one_request(tmp_path, monkeypa
         time.sleep(.01)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.settimeout(2)
-        client.connect(str(path))
+        # The service chowns/chmods BEFORE listen() (deliberately: nobody may connect while the
+        # socket is still open to everyone), so the mode can be final a moment before it
+        # accepts: retry the refused connect briefly rather than race it.
+        for _ in range(200):
+            try:
+                client.connect(str(path))
+                break
+            except ConnectionRefusedError:
+                time.sleep(.01)
         assert os.stat(path).st_mode & 0o777 == 0o600
         client.sendall(struct.pack('!d', 1792636200.5))
         assert client.recv(16) == b'OK'
