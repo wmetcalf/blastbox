@@ -608,7 +608,7 @@ class NsInfo:
     nstype: int
     userns_ino: int
     #: The kernel's namespace ID (NS_GET_ID: unique, never reused), or its netns cookie; None
-    #: when neither is available (then the inode stands in, with net_up's liveness check).
+    #: on a weak-identity host (then no uplink is offered: see ``probe_identity_method``).
     nsid: "int | None" = None
 
     @property
@@ -618,16 +618,20 @@ class NsInfo:
         return self.nsid if self.nsid is not None else self.ino
 
 
-def _inspect_netns(path: str) -> NsInfo:
+def _inspect_netns(path: str, method: "str | None" = None) -> NsInfo:
     """What a namespace file IS, from the kernel: its inode, its type (NS_GET_NSTYPE, which
-    only an nsfs file answers) and its owning user namespace (NS_GET_USERNS). Operator paths
-    are opened O_NOFOLLOW; /proc/<pid>/ns/* are kernel magic links."""
+    only an nsfs file answers), its owning user namespace (NS_GET_USERNS) and, for a network
+    namespace, its ID by ``method`` (default: this host's, probed once). With ``nsid`` or
+    ``cookie`` a failed ID read raises OSError -- never a silent inode. Operator paths are
+    opened O_NOFOLLOW; /proc/<pid>/ns/* are kernel magic links."""
+    if method is None:
+        method = _host_identity_method()
     flags = os.O_RDONLY | os.O_CLOEXEC | (0 if path.startswith("/proc/") else os.O_NOFOLLOW)
     fd = os.open(path, flags)
     try:
         nstype = fcntl.ioctl(fd, _NS_GET_NSTYPE)
         ino = os.fstat(fd).st_ino
-        nsid = _namespace_id(fd) if nstype == _CLONE_NEWNET else None
+        nsid = _namespace_id(fd, method) if nstype == _CLONE_NEWNET else None
         try:
             ufd = fcntl.ioctl(fd, _NS_GET_USERNS)
         except OSError:
@@ -648,17 +652,28 @@ _NS_GET_ID = 0x8008B70D
 _SO_NETNS_COOKIE = 71
 
 
-def _namespace_id(fd: int) -> "int | None":
-    """NS_GET_ID, else the netns cookie (SO_NETNS_COOKIE, Linux 5.14+) of a socket made inside
-    that netns on a short-lived thread (setns is per thread), else None."""
-    try:
-        raw = fcntl.ioctl(fd, _NS_GET_ID, bytes(8))
-        value = int.from_bytes(raw[:8], sys.byteorder)
-        if value:
-            return value
-    except OSError:
-        pass
+#: How long a cookie read's setns thread may take before the read counts as FAILED.
+_COOKIE_JOIN_S = 2.0
+IDENTITY_NSID, IDENTITY_COOKIE, IDENTITY_INODE = "nsid", "cookie", "inode"
+#: Why a weak-identity host offers no uplink (hello's ``error``).
+WEAK_IDENTITY = ("weak netns identity (kernel lacks NS_GET_ID and SO_NETNS_COOKIE, needs "
+                 ">=5.14): networked warm restores are off, egress runs cold")
+
+
+def _ns_get_id(fd: int) -> int:
+    raw = fcntl.ioctl(fd, _NS_GET_ID, bytes(8))
+    value = int.from_bytes(raw[:8], sys.byteorder)
+    if not value:
+        raise OSError(errno.EIO, "NS_GET_ID returned 0")
+    return value
+
+
+def _netns_cookie(fd: int) -> int:
+    """The netns cookie (SO_NETNS_COOKIE, Linux 5.14+) of a socket made inside that netns on a
+    short-lived thread (setns is per thread). Raises OSError on ANY failure, a thread that
+    cannot start or does not finish in ``_COOKIE_JOIN_S`` included."""
     found: "list[int]" = []
+    errs: "list[BaseException]" = []
 
     def _cookie() -> None:
         try:
@@ -666,12 +681,55 @@ def _namespace_id(fd: int) -> "int | None":
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
                 found.append(int.from_bytes(
                     sock.getsockopt(socket.SOL_SOCKET, _SO_NETNS_COOKIE, 8)[:8], sys.byteorder))
-        except (OSError, AttributeError):
-            pass
+        except (OSError, AttributeError) as exc:
+            errs.append(exc)
     t = threading.Thread(target=_cookie, daemon=True, name="fcj-netns-cookie")
-    t.start()
-    t.join(2.0)
-    return found[0] if found and found[0] else None
+    try:
+        t.start()
+    except RuntimeError as exc:
+        raise OSError(errno.EAGAIN, f"netns cookie: cannot start a thread: {exc}") from exc
+    t.join(_COOKIE_JOIN_S)
+    if t.is_alive():
+        raise OSError(errno.ETIMEDOUT, f"netns cookie: no answer in {_COOKIE_JOIN_S}s")
+    if not found or not found[0]:
+        raise OSError(errno.EIO, f"netns cookie: {errs[0] if errs else 'no cookie'}")
+    return found[0]
+
+
+def _namespace_id(fd: int, method: str) -> "int | None":
+    """The namespace's ID by the host's ``method`` (decided once, at startup): NS_GET_ID, the
+    netns cookie, or None for ``inode``. A strong method that fails raises OSError."""
+    if method == IDENTITY_NSID:
+        return _ns_get_id(fd)
+    if method == IDENTITY_COOKIE:
+        return _netns_cookie(fd)
+    return None
+
+
+def probe_identity_method(path: str = "/proc/self/ns/net") -> str:
+    """Which namespace identity this host has, probed on the helper's own netns: ``nsid``
+    (NS_GET_ID), ``cookie`` (SO_NETNS_COOKIE) or ``inode`` (weak: recyclable, so no uplink
+    is offered)."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        for method, read in ((IDENTITY_NSID, _ns_get_id), (IDENTITY_COOKIE, _netns_cookie)):
+            try:
+                read(fd)
+                return method
+            except OSError:
+                continue
+    finally:
+        os.close(fd)
+    return IDENTITY_INODE
+
+
+_HOST_IDENTITY: "list[str]" = []
+
+
+def _host_identity_method() -> str:
+    if not _HOST_IDENTITY:
+        _HOST_IDENTITY.append(probe_identity_method())
+    return _HOST_IDENTITY[0]
 
 
 class AddrPool:
@@ -1291,9 +1349,23 @@ class Helper:
                  lchown: "Callable[[str | Path, int, int], None]" = (
                      lambda p, u, g: os.chown(p, u, g, follow_symlinks=False)),
                  netns_dir: Path = Path("/run/netns"),
-                 ns_inspect: "Callable[[str], NsInfo]" = _inspect_netns) -> None:
+                 ns_inspect: "Callable[[str], NsInfo] | None" = None,
+                 identity: "str | None" = None) -> None:
         self.cfg = cfg
-        self._ns_inspect = ns_inspect
+        if ns_inspect is None:
+            # Ruling B (marla round 5): the identity method is decided ONCE, here, on the
+            # helper's own netns -- never per call by timing.
+            method = identity or probe_identity_method()
+            self.identity = method
+            self._ns_inspect: "Callable[[str], NsInfo]" = (
+                lambda path: _inspect_netns(path, method))
+        else:
+            self._ns_inspect = ns_inspect
+            self.identity = identity or (
+                IDENTITY_NSID if ns_inspect("/proc/self/ns/net").nsid is not None
+                else IDENTITY_INODE)
+        if self.identity == IDENTITY_INODE and cfg.uplinks:
+            _log.warning("fc_jail.weak_identity %s", WEAK_IDENTITY)
         self._uplinks = {u.name: u for u in cfg.uplinks}
         self._guest_pool = AddrPool(ipaddress.IPv4Network(cfg.net_pool), 30)
         self._link_pool = AddrPool(ipaddress.IPv4Network(cfg.link_pool), 31)
@@ -1598,7 +1670,7 @@ class Helper:
     def write_uplink_map(self, path: Path) -> None:
         """The operator's uplink config, for a ROOT preflight (which the helper never answers):
         root:<socket group> 0640 next to the socket. Names, netns names, kinds and caps only."""
-        data = {"features": list(FEATURES), "uplinks": {
+        data = {"features": list(FEATURES), "identity": self.identity, "uplinks": {
             u.name: {"netns": u.netns, "kind": u.kind, "max": u.max_jails,
                      "total": u.total_max, "allow": list(u.allow)} for u in self.cfg.uplinks}}
         tmp = path.with_name(f".{path.name}.tmp")
@@ -1617,10 +1689,16 @@ class Helper:
                        owner: "Owner | None" = None) -> int:
         """Re-verify, from the kernel, that the uplink's netns is a NETWORK namespace owned by
         the initial user namespace and is none of: the host's, the helper's own, a jail's.
-        Returns its inode. Called at every networked spawn and net_up."""
+        Returns its GENERATION (the namespace ID). Called at every networked spawn and net_up."""
         path = _jp(str(self._netns_dir), up.netns)
         try:
             info = self._ns_inspect(path)
+            if info.nstype == _CLONE_NEWNET and info.nsid is None:
+                # Never judged by its recyclable inode: the stale-slot machinery and the
+                # prepare fast path need a never-reused ID. Weak host: no uplink at all;
+                # strong host: a failed read, refused as transient (ruling B).
+                raise OSError(errno.EIO, WEAK_IDENTITY if self.identity == IDENTITY_INODE
+                              else "cannot read the gateway netns ID (transient)")
             host = self._ns_inspect("/proc/1/ns/net").ino
             own = self._ns_inspect("/proc/self/ns/net").ino
             init_user = self._ns_inspect("/proc/1/ns/user").ino
@@ -1713,8 +1791,10 @@ class Helper:
             jail.orphaned = True
             raise HelperError("cleanup_failed", f"{jail.id}: netns still present")
         try:
-            cur: "int | None" = self._ns_inspect(
-                _jp(str(self._netns_dir), lease.uplink.netns)).ino
+            info = self._ns_inspect(_jp(str(self._netns_dir), lease.uplink.netns))
+            # U1: compare GENERATIONS (what lease.uplink_ino holds), never the inode. An ID
+            # that cannot be read is "maybe the same gateway": look for the peer.
+            cur: "int | None" = lease.uplink_ino if info.nsid is None else info.gen
         except OSError:
             cur = None
 
@@ -1884,6 +1964,8 @@ class Helper:
         uplinks: dict[str, Any] = {}
         for up in self.cfg.uplinks:
             bad = self._net_bad or self._uplink_bad.get(up.name, "")
+            if not bad and self.identity == IDENTITY_INODE:
+                bad = WEAK_IDENTITY
             try:
                 ino: "int | None" = None if bad else self._verify_uplink(up)
             except HelperError:
@@ -1900,7 +1982,7 @@ class Helper:
                                              f"{self._host_addrs_err}")
         return {"protocol": PROTOCOL_VERSION, "firecracker": self.fc_version,
                 "apparmor": self.apparmor, "ready_port": READY_PORT,
-                "features": list(FEATURES), "uplinks": uplinks}, []
+                "features": list(FEATURES), "uplinks": uplinks, "identity": self.identity}, []
 
     def op_asset(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         st = os.fstat(fds[0])
@@ -2413,9 +2495,11 @@ class Helper:
                 show = self._run([self.cfg.ip, "-n", ns, "link", "show", "dev", dev],
                                  capture_output=True, check=False, timeout=10)
                 if show.returncode != 0:
+                    # No current_gen (ruling C): this proves only THIS jail's path is gone. The
+                    # gen just matched, so the gateway is unchanged and its siblings are fine.
                     raise HelperError("uplink_replaced",
                                       f"uplink {jail.net}: {dev} is gone (the gateway this "
-                                      "jail was spawned against died)", current_gen=ino)
+                                      "jail was spawned against died)")
             # The host's addresses NOW (DHCP, a late docker bridge): any new /32 is blackholed
             # before forwarding, and an allow that now covers one is skipped.
             host, allow = self._host_view(jail)
@@ -2434,12 +2518,12 @@ class Helper:
                 self._isolate_net(jail)
                 raise
             jail.net_state = "up"
-        evidence = {"uplink": jail.net, "kind": lease.uplink.kind, "netns_ino": ino,
+        evidence = {"uplink": jail.net, "kind": lease.uplink.kind, "netns_id": ino,
                     "uplink_addr": lease.uplink_addr, "guest_cidr": lease.guest_cidr,
                     "gateway_ipv4": lease.gateway_ipv4, "jail_addr": lease.jail_addr}
         digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
         _log.info("fc_jail.net_up jail=%s uplink=%s guest=%s", jail.id, jail.net, lease.guest_cidr)
-        return {"uplink": jail.net, "netns_ino": ino, "uplink_addr": lease.uplink_addr,
+        return {"uplink": jail.net, "netns_id": ino, "uplink_addr": lease.uplink_addr,
                 "state_digest": digest}, []
 
     def op_seal(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":

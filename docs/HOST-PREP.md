@@ -407,14 +407,15 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
 - The uplink netns name must start with a letter (iproute2 reads an all-digit `netns` as a PID).
 - The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
   user namespace; not the host's, the helper's, the calling dispatcher's or a jail's). The first
-  time a gateway netns instance is used (by inode), its orphan peers are swept and its routes are
+  time a gateway netns instance is used (by namespace ID: NS_GET_ID, else SO_NETNS_COOKIE; a
+  kernel with neither, 5.10 LTS, offers no uplink and preflight fc-net WARNs), its orphan peers are swept and its routes are
   checked against the pools: a route INSIDE a pool, or a kernel (connected, `proto kernel`) subnet
   overlapping one, is a conflict; supernets (OpenVPN `def1` 0.0.0.0/1 + 128.0.0.0/1, a pushed
   10.0.0.0/8, wg-quick's `10.0.0.0/8 dev wg0`, tun2socks' `0.0.0.0/1 dev tun0`) are not. An uplink
   marked unavailable is re-checked on the next networked spawn and recovers once its routes are
   fixed.
 - Nothing about one uplink is fatal to the helper: a gateway that is not up, a conflicting route
-  or a peer that will not go marks THAT uplink unavailable (hello reports `netns_ino: null` and
+  or a peer that will not go marks THAT uplink unavailable (hello reports `netns_id: null` and
   `error`; spawns and `net_up` on it are refused, naming it) and offline jails keep running. A
   host route conflicting with a pool disables networked jails the same way.
 - Addresses are freed only after the jail's netns is gone AND its gateway-side peer is confirmed

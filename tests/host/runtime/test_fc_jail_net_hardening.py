@@ -8,6 +8,7 @@ a root preflight can inspect gateways without a hello.
 """
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
@@ -20,7 +21,8 @@ import pytest
 
 from blastbox.host.runtime import fc_jail_helper as h
 
-from .test_fc_jail_net import CLONE_NEWNET, GEN, JID, JID2, UPLINK, UPNS, NetEnv, _code
+from .test_fc_jail_net import (CLONE_NEWNET, GEN, JID, JID2, NSID_OFFSET, UPLINK, UPNS, NetEnv,
+                               _code, _ns, _SameUid)
 
 JID3 = "2d6b8f3a-3333-4444-8555-b66677778888"
 
@@ -230,7 +232,7 @@ def test_the_uplink_cap_is_per_dispatcher_with_a_global_total(tmp_path):
 # --------------------------------------------------------------------------- M5
 def test_an_uplink_that_is_the_callers_own_netns_is_refused(net):
     net.gen()
-    net.ns.info[f"/proc/{os.getpid()}/ns/net"] = h.NsInfo(ino=555, nstype=CLONE_NEWNET,
+    net.ns.info[f"/proc/{os.getpid()}/ns/net"] = _ns(ino=555, nstype=CLONE_NEWNET,
                                                           userns_ino=7)
     assert _code(lambda: net.spawn_restore()) == "uplink_unavailable"
 
@@ -254,7 +256,7 @@ def test_an_uplink_absent_at_startup_is_swept_and_checked_before_first_use(net):
     net.spawn_restore()
     assert "bbu0123456789a" not in net.fake.links[UPNS]
     net.fake.ns_routes[UPNS] = [{"dst": "10.251.0.0/29", "dev": "eth0"}]
-    net.ns.info[str(path)] = h.NsInfo(ino=777, nstype=CLONE_NEWNET, userns_ino=7)   # replaced
+    net.ns.info[str(path)] = _ns(ino=777, nstype=CLONE_NEWNET, userns_ino=7)   # replaced
     assert _code(lambda: net.spawn_restore(jail_id=JID2)) == "uplink_unavailable"
 
 
@@ -263,7 +265,7 @@ def test_the_helper_publishes_a_root_readable_uplink_map(net, tmp_path):
     out = tmp_path / "uplinks.json"
     net.helper.write_uplink_map(out)
     data = json.loads(out.read_text())
-    assert data == {"features": ["net/1"], "uplinks": {
+    assert data == {"features": ["net/1"], "identity": "nsid", "uplinks": {
         UPLINK: {"netns": UPNS, "kind": "routed", "max": 16, "total": 64, "allow": []}}}
     assert out.stat().st_mode & 0o777 == 0o640
 
@@ -441,7 +443,7 @@ def test_a_gateway_replaced_between_prepare_and_registration_is_refused(net, mon
 
     def prepare_then_swap(owner, req):
         real(owner, req)
-        net.ns.info[path] = h.NsInfo(ino=778, nstype=CLONE_NEWNET, userns_ino=7)
+        net.ns.info[path] = _ns(ino=778, nstype=CLONE_NEWNET, userns_ino=7)
     monkeypatch.setattr(net.helper, "_prepare_for_spawn", prepare_then_swap)
     net.gen()
     with pytest.raises(h.HelperError) as exc:
@@ -713,14 +715,14 @@ def test_the_spawn_reply_names_the_gateway_generation(net):
     """S4: the gateway netns inode the helper verified, so a client can tell stale slots."""
     net.gen()
     _, reply = net.spawn_restore()
-    assert reply["net"]["uplink_gen"] == 555
+    assert reply["net"]["uplink_gen"] == 555 + NSID_OFFSET
 
 
 def test_net_up_after_the_gateway_was_replaced_says_so_distinctly(net):
     net.gen()
     jail, _ = net.spawn_restore()
     jail.sealed = True
-    net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=556, nstype=CLONE_NEWNET,
+    net.ns.info[str(net.fake.netns_dir / UPNS)] = _ns(ino=556, nstype=CLONE_NEWNET,
                                                            userns_ino=7)
     assert _code(lambda: net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])) \
         == "uplink_replaced"
@@ -738,7 +740,8 @@ def test_a_gateway_replaced_on_a_recycled_inode_is_uplink_replaced(net):
     with pytest.raises(h.HelperError) as exc:
         net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
     assert exc.value.code == "uplink_replaced"
-    assert exc.value.extra["current_gen"] == 555
+    # U3/ruling C: a vanished veth proves only THIS jail's path is gone, never a new gateway.
+    assert "current_gen" not in exc.value.extra
 
 
 def test_the_gateway_generation_is_the_kernel_namespace_id(net):
@@ -761,11 +764,12 @@ def test_a_replaced_gateway_refusal_names_the_current_generation(net):
     net.gen()
     jail, _ = net.spawn_restore()
     jail.sealed = True
-    net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=556, nstype=CLONE_NEWNET,
+    net.ns.info[str(net.fake.netns_dir / UPNS)] = _ns(ino=556, nstype=CLONE_NEWNET,
                                                            userns_ino=7)
     with pytest.raises(h.HelperError) as exc:
         net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
-    assert exc.value.code == "uplink_replaced" and exc.value.extra == {"current_gen": 556}
+    assert exc.value.code == "uplink_replaced"
+    assert exc.value.extra == {"current_gen": 556 + NSID_OFFSET}
 
 
 def test_the_client_parses_uplink_gen_and_rejects_junk():
@@ -785,7 +789,7 @@ def test_a_spawn_reply_round_trips_through_the_client(net):
 
     net.gen()
     _, reply = net.spawn_restore()
-    assert JailNet.from_reply(reply["net"]).uplink_gen == 555
+    assert JailNet.from_reply(reply["net"]).uplink_gen == 555 + NSID_OFFSET
 
 
 def test_a_structured_refusal_reaches_the_client():
@@ -796,3 +800,229 @@ def test_a_structured_refusal_reaches_the_client():
                             "current_gen": 556})
     assert isinstance(exc, JailError)
     assert exc.code == "uplink_replaced" and exc.info == {"current_gen": 556}
+
+
+# --------------------------------------------------------------------------- marla round 5
+@pytest.mark.parametrize("nsid", [555 + NSID_OFFSET, 9001])
+def test_a_lagging_peer_keeps_the_lease_whatever_the_gateway_identity(net, nsid):
+    """U1: teardown compares the gateway's GENERATION (the namespace ID), never its inode, with
+    the lease's -- else on every NS_GET_ID kernel the peer looks gone and the lease is freed
+    while the gateway-side peer and its /30 route still exist."""
+    net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=555, nstype=CLONE_NEWNET,
+                                                           userns_ino=7, nsid=nsid)
+    net.gen()
+    jail, reply = net.spawn_restore()
+    peer = jail.net_peer
+    lease = ipaddress.ip_network(reply["net"]["guest_cidr"], strict=False)
+    net.kill(jail)
+    net.fake.lagging_peers.add(peer)
+    net.helper._peer_wait_s = 0.0
+    with pytest.raises(h.HelperError) as exc:
+        net.destroy(jail)
+    assert exc.value.code == "cleanup_failed"
+    assert all(net.helper._guest_pool.net(i) != lease for i in net.helper._guest_pool._free)
+    assert peer in net.fake.links[UPNS]
+
+
+def test_a_lease_is_never_reused_while_its_old_route_lingers(net):
+    """U1: the same bug, seen from the next spawns -- the early-freed /30 came back and its
+    route was still in the gateway (EEXIST -> net_failed)."""
+    net.gen()
+    jail, _ = net.spawn_restore()
+    net.kill(jail)
+    net.fake.lagging_peers.add(jail.net_peer)
+    net.helper._peer_wait_s = 0.0
+    with pytest.raises(h.HelperError):
+        net.destroy(jail)
+    for i in range(3):
+        _, r = net.spawn_restore(jail_id=f"jail-{i:04d}-x")
+        assert r["net"]["guest_cidr"]
+
+
+def _weak_env(tmp_path) -> NetEnv:
+    """A host kernel with neither NS_GET_ID nor SO_NETNS_COOKIE (5.10 LTS): every namespace
+    reads back with no ID, and the helper decides that ONCE, at startup."""
+    env = NetEnv(tmp_path)
+    for path, info in list(env.ns.info.items()):
+        env.ns.info[path] = h.NsInfo(ino=info.ino, nstype=info.nstype,
+                                     userns_ino=info.userns_ino, nsid=None)
+    env.helper = h.Helper(env.cfg, popen=env._popen, run=env.fake.run, apparmor_enabled=False,
+                          fchown=lambda *a: None, lchown=lambda *a: None,
+                          netns_dir=env.fake.netns_dir, ns_inspect=env.ns)
+    env.helper._uids = _SameUid()
+    env.owner = env.helper.owner_for(os.getpid(), os.pidfd_open(os.getpid()))
+    return env
+
+
+def test_the_identity_method_is_decided_once_at_startup(net, tmp_path):
+    """Ruling B: strong (an ID) when the helper's own netns has one, else weak (inode)."""
+    assert net.helper.identity == "nsid"
+    (tmp_path / "w").mkdir()
+    weak = _weak_env(tmp_path / "w")
+    assert weak.helper.identity == "inode"
+
+
+def test_a_weak_identity_never_offers_the_uplink(tmp_path):
+    """Ruling B: with only the inode, hello marks the uplink unavailable (naming why), and a
+    networked restore is refused -- warm egress goes cold; offline is unaffected."""
+    env = _weak_env(tmp_path)
+    try:
+        hello, _ = env.helper.op_hello(env.owner, {"op": "hello"}, [])
+        entry = hello["uplinks"][UPLINK]
+        assert entry["netns_id"] is None and "weak netns identity" in entry["error"]
+        assert hello["identity"] == "inode"
+        env.helper.write_uplink_map(env.tmp / "map.json")
+        assert json.loads((env.tmp / "map.json").read_text())["identity"] == "inode"
+        env.gen()
+        with pytest.raises(h.HelperError) as exc:
+            env.spawn_restore()
+        assert exc.value.code == "uplink_unavailable" and "weak netns identity" in exc.value.detail
+    finally:
+        for j in list(env.helper._jails.values()):
+            if j.proc is not None and j.proc.poll() is None:
+                j.proc.kill()
+                j.proc.wait(5)
+
+
+def test_a_strong_identity_read_that_fails_is_unavailable_never_the_inode(net):
+    """U3: on a strong-identity host a gateway that reads back with no ID is a FAILED read --
+    refused as transient, never silently judged by its recyclable inode (which would skip the
+    replacement's pool-overlap check)."""
+    path = str(net.fake.netns_dir / UPNS)
+    net.gen()
+    net.spawn_restore(jail_id="jail-0001-a")
+    net.ns.info[path] = h.NsInfo(ino=555, nstype=CLONE_NEWNET, userns_ino=7, nsid=None)
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.8/30", "dev": "tun0", "protocol": "boot"}]
+    with pytest.raises(h.HelperError) as exc:
+        net.spawn_restore(jail_id="jail-0002-b")
+    assert exc.value.code == "uplink_unavailable" and "netns ID" in exc.value.detail
+
+
+def test_a_replacement_gateway_with_a_new_id_is_route_checked(net):
+    path = str(net.fake.netns_dir / UPNS)
+    net.gen()
+    net.spawn_restore(jail_id="jail-0001-a")
+    net.ns.info[path] = h.NsInfo(ino=555, nstype=CLONE_NEWNET, userns_ino=7, nsid=9002)
+    net.fake.ns_routes[UPNS] = [{"dst": "10.250.0.8/30", "dev": "tun0", "protocol": "boot"}]
+    assert _code(lambda: net.spawn_restore(jail_id="jail-0002-b")) == "uplink_unavailable"
+
+
+def _no_ns_get_id(monkeypatch):
+    import fcntl as _fcntl
+    real = _fcntl.ioctl
+
+    def ioctl(fd, req, *a):
+        if req == h._NS_GET_ID:
+            raise OSError(errno.ENOTTY, "no NS_GET_ID")
+        return real(fd, req, *a)
+    monkeypatch.setattr(h.fcntl, "ioctl", ioctl)
+
+
+def test_a_late_cookie_thread_is_a_failed_read_not_the_inode(monkeypatch):
+    """U3: the same netns used to read back as its cookie or its inode depending on whether a
+    2 s thread finished in time. With the cookie method, a late thread is an error."""
+    _no_ns_get_id(monkeypatch)
+    monkeypatch.setattr(h, "_COOKIE_JOIN_S", 0.05)
+    monkeypatch.setattr(h.os, "setns", lambda fd, nstype=0: time.sleep(0.5))
+    with pytest.raises(OSError) as exc:
+        h._inspect_netns("/proc/self/ns/net", method="cookie")
+    assert exc.value.errno == errno.ETIMEDOUT
+
+
+def test_a_thread_that_cannot_start_is_a_failed_read(monkeypatch):
+    _no_ns_get_id(monkeypatch)
+
+    def no_start(self):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(h.threading.Thread, "start", no_start)
+    with pytest.raises(OSError):
+        h._inspect_netns("/proc/self/ns/net", method="cookie")
+
+
+def test_an_nsid_host_whose_ioctl_fails_is_a_failed_read(monkeypatch):
+    _no_ns_get_id(monkeypatch)
+    with pytest.raises(OSError):
+        h._inspect_netns("/proc/self/ns/net", method="nsid")
+    assert h._inspect_netns("/proc/self/ns/net", method="inode").nsid is None
+
+
+def test_the_startup_probe_picks_the_strongest_method(monkeypatch):
+    if h._inspect_netns("/proc/self/ns/net", method="inode").nstype != CLONE_NEWNET:
+        pytest.skip("no nsfs")
+    _no_ns_get_id(monkeypatch)
+    monkeypatch.setattr(h.os, "setns", lambda fd, nstype=0: None)   # own netns: unprivileged
+    assert h.probe_identity_method() == "cookie"
+
+    def no_sock(*a, **k):
+        raise OSError("no SO_NETNS_COOKIE")
+    monkeypatch.setattr(h.socket, "socket", no_sock)
+    assert h.probe_identity_method() == "inode"
+
+
+def test_the_real_kernel_namespace_id_is_read_when_it_exists():
+    """U8 #1: on an NS_GET_ID kernel the gen IS the ID (``nsid_none`` mutation goes red)."""
+    import fcntl as _fcntl
+    fd = os.open("/proc/self/ns/net", os.O_RDONLY)
+    try:
+        _fcntl.ioctl(fd, h._NS_GET_ID, bytes(8))
+    except OSError:
+        pytest.skip("kernel lacks NS_GET_ID")
+    finally:
+        os.close(fd)
+    me = h._inspect_netns("/proc/self/ns/net")
+    assert me.nsid is not None and me.gen == me.nsid != me.ino
+
+
+def test_hello_and_net_up_name_the_same_gateway_id(net):
+    """U7: net_up's reply and evidence carry the gateway ID as ``netns_id`` (hello's key); no
+    ``netns_ino`` carries an ID."""
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    up, _ = net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])
+    hello, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert up["netns_id"] == hello["uplinks"][UPLINK]["netns_id"] == 555 + NSID_OFFSET
+    assert "netns_ino" not in up
+    assert hello["uplinks"][UPLINK]["netns_ino"] == 555
+
+
+def test_a_gen_mismatch_refusal_reaches_the_client_with_its_current_gen(net, tmp_path):
+    """U8 #2: a real serve_conn -> JailClient round trip (``no_extra_on_wire`` goes red)."""
+    import socket as _socket
+
+    from blastbox.host.runtime.fc_jail import JailClient, JailError
+
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=555, nstype=CLONE_NEWNET,
+                                                           userns_ino=7, nsid=4242)
+    path = str(tmp_path / "rt.sock")
+    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_SEQPACKET)
+    srv.bind(path)
+    srv.listen(1)
+    assert os.getuid() in net.helper.cfg.allowed_uids
+
+    def serve():
+        conn, _ = srv.accept()
+        net.helper.serve_conn(conn)
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(JailError) as exc:
+            JailClient(path).call("net_up", jail=JID)
+    finally:
+        t.join(5)
+        srv.close()
+    assert exc.value.code == "uplink_replaced"
+    assert exc.value.info.get("current_gen") == 4242
+
+
+def test_the_client_reads_the_helpers_identity():
+    from .test_fc_jail_net import _Recorder, _NEW_HELLO
+    r = _Recorder({**_NEW_HELLO, "identity": "inode"})
+    r.client.hello()
+    assert r.client.identity == "inode"
+    old = _Recorder(_NEW_HELLO)
+    old.client.hello()
+    assert old.client.identity is None

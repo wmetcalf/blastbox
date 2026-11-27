@@ -137,8 +137,9 @@ on a host share one helper. Bumping the protocol would make every not-yet-upgrad
 feature-flagged:
 
 - **hello** gains `"features": ["net/1"]` and
-  `"uplinks": {"<name>": {"kind": "routed"|"proxy-only", "netns_ino": <int>}}`. Old clients ignore
-  both keys. A new client that sees no `net/1` treats networked FC as unavailable on that host
+  `"uplinks": {"<name>": {"kind": "routed"|"proxy-only", "netns_ino": <int>, "netns_id": <int>}}`
+  (`netns_ino` is the nsfs inode, `netns_id` the gateway's generation: its NS_GET_ID or netns
+  cookie; both null, with an `error`, for an unavailable uplink). Old clients ignore both keys. A new client that sees no `net/1` treats networked FC as unavailable on that host
   and keeps offline FC as it is.
 - **spawn** gains an OPTIONAL key `net`. When the key is absent the request is byte-identical to
   today's (empty netns, tun denied). The validator learns "optional key, absent means null",
@@ -149,7 +150,8 @@ feature-flagged:
   output.
 - **net_up** `{jail}` is a new op with no other fields. It sets `ip_forward=1` and brings `tap0`
   and `up0` up, and returns
-  `{"uplink", "netns_ino", "uplink_addr", "state_digest"}` as evidence for the Safety Label.
+  `{"uplink", "netns_id", "uplink_addr", "state_digest"}` as evidence for the Safety Label
+  (`netns_id` is the same generation hello reports).
 - **status** gains `"net": null | {"uplink", "up": bool}`.
 
 Validation rules, all checked before any privileged step:
@@ -162,7 +164,10 @@ net with mode=restore  must equal the gen's recorded net-capability (gen.net set
 net_up                 jail owned by caller, alive, SEALED (seal passed), has net, not already up
 per-uplink cap         --uplink-max-jails (default 16); pool exhaustion -> "exhausted"
 uplink netns           re-verified at every spawn: nsfs inode, type CLONE_NEWNET, != host netns,
-                       != helper's own, != any jail netns, owning userns == init userns
+                       != helper's own, != any jail netns, owning userns == init userns; its
+                       generation is the namespace ID by the method chosen at startup (NS_GET_ID,
+                       else SO_NETNS_COOKIE); a failed ID read is uplink_unavailable, and a host
+                       with neither (5.10 LTS) offers no uplink: networked warm off, egress cold
 ```
 
 Helper configuration is root-owned CLI, so the operator supplies it and no client does:
@@ -302,7 +307,7 @@ The fc-netd ledger code stays on its branch and is not landed.
   - a gen's `net` capability recorded and exposed, so a BUILD gen can never be restored as a RUN
     VM with the sample (the spawn rule in section 2 enforces this);
   - a `uplink_addr` that joins proxy log lines to job ids.
-- The **Safety Label** inputs are `net_up` evidence: uplink, gateway netns inode, a digest of the
+- The **Safety Label** inputs are `net_up` evidence: uplink, gateway netns ID, a digest of the
   gateway config the operator declared, and the proxy log reference.
 
 ### 7. PR breakdown (stacked, each green on its own: ruff, mypy, pytest)

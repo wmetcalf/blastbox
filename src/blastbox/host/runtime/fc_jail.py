@@ -294,6 +294,13 @@ class JailClient:
         return isinstance(features, list) and NET_FEATURE in features
 
     @property
+    def identity(self) -> "str | None":
+        """How the helper identifies gateway netns (hello): ``nsid``, ``cookie`` or ``inode``
+        (weak: it offers no uplink, so a networked pool serves offline). None = an older helper."""
+        value = self.info.get("identity") if self.supports_net else None
+        return value if isinstance(value, str) else None
+
+    @property
     def uplinks(self) -> "dict[str, dict[str, Any]]":
         raw = self.info.get("uplinks") if self.supports_net else None
         return {str(k): v for k, v in raw.items() if isinstance(v, dict)} if isinstance(
@@ -396,7 +403,7 @@ class JailClient:
         """Open a SEALED networked jail's path to its uplink; returns the Safety Label evidence
         (uplink, gateway netns inode, uplink address, state digest)."""
         reply = self.call("net_up", jail=jail_id)[0]
-        return {k: reply.get(k) for k in ("uplink", "netns_ino", "uplink_addr", "state_digest")}
+        return {k: reply.get(k) for k in ("uplink", "netns_id", "uplink_addr", "state_digest")}
 
     def signal(self, jail_id: str, sig: str) -> None:
         self.call("signal", jail=jail_id, sig=sig)

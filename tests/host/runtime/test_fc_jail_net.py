@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from typing import Any
 from pathlib import Path
 
 import pytest
@@ -161,15 +162,27 @@ class FakeNet:
         self.lagging_peers.clear()
 
 
+#: U8 (marla round 5): a fake netns's namespace ID differs from its inode by default, as on
+#: every NS_GET_ID kernel -- so no test can pass by confusing the two.
+NSID_OFFSET = 900_000
+_AUTO: Any = object()
+
+
+def _ns(ino: int, nstype: int = 0x40000000, userns_ino: int = 7, nsid: Any = _AUTO) -> "h.NsInfo":
+    if nsid is _AUTO:
+        nsid = ino + NSID_OFFSET if nstype == 0x40000000 else None
+    return h.NsInfo(ino=ino, nstype=nstype, userns_ino=userns_ino, nsid=nsid)
+
+
 class FakeNs:
-    """ns_inspect: path -> (inode, type, owning-userns inode)."""
+    """ns_inspect: path -> (inode, type, owning-userns inode, namespace ID)."""
 
     def __init__(self, netns_dir: Path) -> None:
         self.netns_dir = netns_dir
         self.info: "dict[str, h.NsInfo]" = {
-            "/proc/1/ns/net": h.NsInfo(ino=1, nstype=CLONE_NEWNET, userns_ino=7),
-            "/proc/self/ns/net": h.NsInfo(ino=1, nstype=CLONE_NEWNET, userns_ino=7),
-            "/proc/1/ns/user": h.NsInfo(ino=7, nstype=0x10000000, userns_ino=7),
+            "/proc/1/ns/net": _ns(ino=1, nstype=CLONE_NEWNET, userns_ino=7),
+            "/proc/self/ns/net": _ns(ino=1, nstype=CLONE_NEWNET, userns_ino=7),
+            "/proc/1/ns/user": _ns(ino=7, nstype=0x10000000, userns_ino=7),
         }
 
     def __call__(self, path: str) -> "h.NsInfo":
@@ -179,7 +192,7 @@ class FakeNs:
         if not p.exists():
             raise FileNotFoundError(path)
         # A jail netns the helper made: a distinct inode per name.
-        return h.NsInfo(ino=1000 + (hash(p.name) % 100000), nstype=CLONE_NEWNET, userns_ino=7)
+        return _ns(ino=1000 + (hash(p.name) % 100000), nstype=CLONE_NEWNET, userns_ino=7)
 
 
 class NetEnv:
@@ -193,7 +206,7 @@ class NetEnv:
         self.fake = FakeNet(netns_dir, self.cfg.ip, self.cfg.sysctl)
         self.fake.add_ns(UPNS)
         self.ns = FakeNs(netns_dir)
-        self.ns.info[str(netns_dir / UPNS)] = h.NsInfo(ino=555, nstype=CLONE_NEWNET, userns_ino=7)
+        self.ns.info[str(netns_dir / UPNS)] = _ns(ino=555, nstype=CLONE_NEWNET, userns_ino=7)
         (tmp_path / "cg" / self.cfg.cgroup_parent_rel).mkdir(parents=True)
         self.argvs: list[list[str]] = []
         self.helper = h.Helper(self.cfg, popen=self._popen, run=self.fake.run,
@@ -318,7 +331,8 @@ def test_hello_advertises_net1_and_the_verified_uplinks(net):
     reply, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
     assert reply["protocol"] == h.PROTOCOL_VERSION == 1
     assert "net/1" in reply["features"]
-    assert reply["uplinks"] == {UPLINK: {"kind": "routed", "netns_ino": 555, "netns_id": 555}}
+    assert reply["uplinks"] == {UPLINK: {"kind": "routed", "netns_ino": 555,
+                                         "netns_id": 555 + NSID_OFFSET}}
 
 
 def test_hello_without_uplinks_has_net1_but_no_uplinks(tmp_path):
@@ -504,17 +518,17 @@ def test_the_uplink_netns_is_re_verified_at_every_spawn(net, bad):
         (net.fake.netns_dir / UPNS).unlink()
         del net.ns.info[path]
     elif bad == "host":
-        net.ns.info[path] = h.NsInfo(ino=1, nstype=CLONE_NEWNET, userns_ino=7)
+        net.ns.info[path] = _ns(ino=1, nstype=CLONE_NEWNET, userns_ino=7)
     elif bad == "own":
-        net.ns.info["/proc/self/ns/net"] = h.NsInfo(ino=555, nstype=CLONE_NEWNET, userns_ino=7)
+        net.ns.info["/proc/self/ns/net"] = _ns(ino=555, nstype=CLONE_NEWNET, userns_ino=7)
     elif bad == "not_net":
-        net.ns.info[path] = h.NsInfo(ino=555, nstype=CLONE_NEWUTS, userns_ino=7)
+        net.ns.info[path] = _ns(ino=555, nstype=CLONE_NEWUTS, userns_ino=7)
     elif bad == "foreign_userns":
-        net.ns.info[path] = h.NsInfo(ino=555, nstype=CLONE_NEWNET, userns_ino=8)
+        net.ns.info[path] = _ns(ino=555, nstype=CLONE_NEWNET, userns_ino=8)
     elif bad == "jail_netns":
         net.spawn_restore(jail_id=JID2)                  # a live jail ...
         jail_ino = net.ns(str(net.fake.netns_dir / f"bbfcj-{JID2}")).ino
-        net.ns.info[path] = h.NsInfo(ino=jail_ino, nstype=CLONE_NEWNET, userns_ino=7)
+        net.ns.info[path] = _ns(ino=jail_ino, nstype=CLONE_NEWNET, userns_ino=7)
         net.fake.ran.clear()
     assert _code(lambda: net.spawn_restore()) == "uplink_unavailable"
     assert JID not in net.helper._jails
@@ -566,7 +580,8 @@ def test_net_up_refusals(net):
     assert _code(lambda: net.helper.op_net_up(other, up, [])) == "unknown_jail"
     jail.sealed = True
     reply, _ = net.helper.op_net_up(net.owner, up, [])
-    assert reply["uplink"] == UPLINK and reply["netns_ino"] == 555
+    assert reply["uplink"] == UPLINK and reply["netns_id"] == 555 + NSID_OFFSET
+    assert "netns_ino" not in reply                   # U7: one key, one meaning
     assert len(reply["state_digest"]) == 64
     # single attempt: refused once tried, even after success
     assert _code(lambda: net.helper.op_net_up(net.owner, up, [])) == "net_up_done"
@@ -626,7 +641,7 @@ def test_net_up_refuses_when_the_gateway_netns_was_replaced_since_spawn(net):
     net.gen()
     jail, _ = net.spawn_restore()
     jail.sealed = True
-    net.ns.info[str(net.fake.netns_dir / UPNS)] = h.NsInfo(ino=556, nstype=CLONE_NEWNET,
+    net.ns.info[str(net.fake.netns_dir / UPNS)] = _ns(ino=556, nstype=CLONE_NEWNET,
                                                            userns_ino=7)
     assert _code(lambda: net.helper.op_net_up(net.owner, {"op": "net_up", "jail": JID}, [])) \
         == "uplink_replaced"
@@ -928,7 +943,7 @@ class _Recorder:
                                   "uplink_addr": "10.251.0.0"}
                 return out, []
             if op == "net_up":
-                return {"ok": True, "uplink": UPLINK, "netns_ino": 555,
+                return {"ok": True, "uplink": UPLINK, "netns_id": 555,
                         "uplink_addr": "10.251.0.0", "state_digest": "d" * 64}, []
             return {"ok": True}, []
         self.client._call_once = call_once  # type: ignore[method-assign]
@@ -985,7 +1000,7 @@ def test_a_networked_spawn_returns_the_jail_net_and_net_up_its_evidence():
                           gateway_ipv4="10.250.0.1", uplink_addr="10.251.0.0")
     ev = r.client.net_up(JID)
     assert r.sent[-1] == {"op": "net_up", "jail": JID}
-    assert ev == {"uplink": UPLINK, "netns_ino": 555, "uplink_addr": "10.251.0.0",
+    assert ev == {"uplink": UPLINK, "netns_id": 555, "uplink_addr": "10.251.0.0",
                   "state_digest": "d" * 64}
 
 
