@@ -405,17 +405,43 @@ def test_a_weak_identity_helper_warns_as_root_from_the_uplink_map():
     assert c.status is Status.WARN and "weak netns identity" in c.detail
 
 
-def test_a_weak_root_preflight_warns_before_inspecting_any_gateway():
-    """V5 (ruling I, marla round 6): on a weak-identity host networked warm is off by design, so
-    a stopped gateway (or a dirty host firewall) is never a FAIL here."""
-    host = _net_host(ruleset="*filter\n:BFCN_x - [0:0]\n")
+_DIRTY = "*filter\n:BFCN_3f2a9c1d0b7e4a5f6c8d - [0:0]\n"
+
+
+def _weak_root_host(identity="inode", ruleset=""):
+    host = _net_host(ruleset=ruleset)
     doc = json.loads(host.files[_MAP])
-    doc["identity"] = "inode"
+    doc["identity"] = identity
     host.files[_MAP] = json.dumps(doc)
     host.ns_inodes = {}                              # the gateway netns is not bound
+    return host
+
+
+@pytest.mark.parametrize("identity", ["inode", "pending"])
+def test_a_weak_root_preflight_warns_without_inspecting_any_gateway(identity):
+    """V5/W6 (rulings I and I'): networked warm is off on a weak (or pending) host, so a
+    stopped gateway is never a FAIL -- but the host-firewall guard still runs."""
+    host = _weak_root_host(identity)
     c = _fc_net(host)
     assert c.status is Status.WARN and "weak netns identity" in c.detail
     assert "gateways not inspected" in c.detail
+    assert any("iptables-save" in a[0] for a in host.ran)
+
+
+@pytest.mark.parametrize("identity", ["inode", "pending"])
+def test_a_weak_root_preflight_still_fails_a_dirty_host_firewall(identity):
+    c = _fc_net(_weak_root_host(identity, ruleset=_DIRTY))
+    assert c.status is Status.FAIL and "BFCN_" in c.detail
+
+
+def test_a_pending_helper_warns_as_the_dispatcher():
+    pending = {**_NEW, "identity": "pending",
+               "uplinks": {"mailtor": {"kind": "routed", "netns_ino": None, "netns_id": None,
+                                       "error": "netns identity pending"}}}
+    host = _net_host(root=False, hello=pending)
+    by = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert by["fc-net"].status is Status.WARN
+    assert by["fc-jailer"].status is not Status.FAIL
 
 
 def test_a_weak_root_preflight_still_fails_a_bad_config():

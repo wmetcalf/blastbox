@@ -978,10 +978,10 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
     if missing:
         return (f"uplink(s) {', '.join(missing)} not declared on the helper (--uplink); "
                 f"it offers {', '.join(sorted(offered)) or 'none'}"), text
-    if info.get("identity") == "inode":
+    if info.get("identity") in _WEAK_IDENTITIES:
         # Ruling B (marla round 5): no uplink is offered, by design -- the warm tier serves
         # offline and egress runs cold. fc-net WARNs; this is not a refusal.
-        return "", text + f"; {_WEAK_IDENTITY_NOTE}"
+        return "", text + f"; {_weak_note(info.get('identity'))}"
     down = [n for n in wanted if offered[n].get("netns_ino") is None]
     if down:
         return (f"uplink(s) {', '.join(down)}: gateway netns absent or failed verification "
@@ -1045,6 +1045,19 @@ def _pool_uplinks(env: Mapping[str, str]) -> list[str]:
     return [name] if name else []
 
 
+#: Helper identities under which no uplink is offered (rulings B and M).
+_WEAK_IDENTITIES = ("inode", "pending")
+
+
+def _weak_note(identity: object) -> str:
+    if identity == "pending":
+        return ("netns identity pending (no definite NS_GET_ID/SO_NETNS_COOKIE answer yet; "
+                "treated as a weak netns identity until it latches): " + _WEAK_TAIL)
+    return _WEAK_IDENTITY_NOTE
+
+
+_WEAK_TAIL = ("the jail helper offers no uplink, the FC warm tier serves offline jobs only "
+              "and egress runs cold")
 _WEAK_IDENTITY_NOTE = ("weak netns identity (the kernel lacks NS_GET_ID and SO_NETNS_COOKIE, "
                        "needs >=5.14): the jail helper offers no uplink, the FC warm tier "
                        "serves offline jobs only and egress runs cold")
@@ -1141,26 +1154,32 @@ def _check_fc_net(host: HostView) -> Check | None:
         problem, _ = _jail_net_offer(info, host.env)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
-        if info.get("identity") == "inode":
-            return Check("fc-net", Status.WARN, _WEAK_IDENTITY_NOTE, doc)
+        if info.get("identity") in _WEAK_IDENTITIES:
+            return Check("fc-net", Status.WARN, _weak_note(info.get("identity")), doc)
         return Check("fc-net", Status.WARN,
                      f"the jail helper offers {', '.join(wanted)}; the gateway netns, its "
                      "process, forwarding and the host firewall are checked by preflight run "
                      "as root on the host (not readable from this uid)", doc)
 
-    if (_uplink_map_doc(host, settings.socket_path) or {}).get("identity") == "inode":
-        # Ruling I (marla round 6): networked warm is off on this host by design -- nothing
-        # about the gateways (or the host firewall) can fail it. Mirrors the dispatcher branch.
-        return Check("fc-net", Status.WARN, _WEAK_IDENTITY_NOTE + "; gateways not inspected: "
-                     "networked warm is off on this host", doc)
     problems: list[str] = []
     notes: list[str] = []
     passed: list[str] = []
+    # The host-firewall guard is a host-hygiene fact, independent of netns identity: it runs
+    # on every host (ruling I', marla round 7).
     guard, note = _host_ruleset_guard(host)
     if guard:
         problems.append(guard)
     if note:
         notes.append(note)
+    identity = (_uplink_map_doc(host, settings.socket_path) or {}).get("identity")
+    if identity in _WEAK_IDENTITIES:
+        # Rulings I/I': networked warm is off on this host by design -- the gateways cannot
+        # fail it, so they are not inspected. Mirrors the dispatcher branch.
+        if problems:
+            return Check("fc-net", Status.FAIL, "; ".join(problems + notes), doc)
+        return Check("fc-net", Status.WARN, "; ".join(
+            [_weak_note(identity) + "; gateways not inspected: networked warm is off on "
+             "this host", *notes]), doc)
     declared = _read_uplink_map(host, settings.socket_path)
     entries = host.listdir("/run/netns")
     if declared is None:
