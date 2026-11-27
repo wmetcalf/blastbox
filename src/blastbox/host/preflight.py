@@ -987,7 +987,8 @@ def _jail_net_offer_branch(info: Mapping[str, object], env: Mapping[str, str]
                 f"{', '.join(wanted)} need a helper that does"), text, False
     missing = [n for n in wanted if n not in offered]
     if missing:
-        return (f"uplink(s) {', '.join(missing)} not declared on the helper (--uplink); "
+        return (f"uplink(s) {', '.join(missing)} not declared on the helper (--uplink "
+                f"NAME=/run/netns/<gateway netns>,exit=tor|openvpn|wireguard); "
                 f"it offers {', '.join(sorted(offered)) or 'none'}"), text, False
     if info.get("identity") in _WEAK_IDENTITIES:
         # Ruling B (marla round 5): no uplink is offered, by design -- the warm tier serves
@@ -1121,7 +1122,7 @@ def _root_missing_uplinks(host: HostView, socket_path: str) -> str:
     missing = [n for n in wanted if n not in declared]
     return (f"jail helper at {socket_path} does not declare uplink(s) {', '.join(missing)} "
             f"(its uplinks.json lists {', '.join(sorted(declared)) or 'none'}); add --uplink "
-            "to it") if missing else ""
+            "NAME=/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it") if missing else ""
 
 
 def _check_fc_net(host: HostView) -> Check | None:
@@ -1237,7 +1238,13 @@ def _check_fc_net(host: HostView) -> Check | None:
                              "reach only its own listeners")
             total_peers += sum(1 for n in _netdev_names(host.read(f"/proc/{pid}/net/dev"))
                                if PEER_RE.fullmatch(n))
-            passed.append(f"{name} ({kind}) at {path}, gateway pid {pid}")
+            if not ent.get("exit"):
+                # AC-S (marla round 12): the ROOT declares what the gateway is; an uplink
+                # without it (a helper older than exit=) serves no egress warm.
+                notes.append(f"{name} ({path}) declares no exit (--uplink ...,exit=tor|openvpn|"
+                             "wireguard): no egress job runs warm on it")
+            passed.append(f"{name} ({kind}, exit {ent.get('exit') or 'undeclared'}) at {path}, "
+                          f"gateway pid {pid}")
         networked = sum(1 for p in _sandbox_processes(host)
                         if p.role == "firecracker" and _helper_vmm(p)
                         and "up0" in _netdev_names(host.read(f"/proc/{p.pid}/net/dev")))

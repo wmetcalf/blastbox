@@ -159,7 +159,8 @@ _FORBIDDEN = (None, "forbidden", "uid 0 is not allowed (--allow-uid)")
 
 def _uplink_map(**uplinks: str) -> str:
     return json.dumps({"features": ["net/1"], "uplinks": {
-        name: {"netns": f"bbgw-{name}", "kind": kind, "max": 16, "total": 64, "allow": []}
+        name: {"netns": f"bbgw-{name}", "kind": kind, "exit": "tor", "max": 16, "total": 64,
+               "allow": []}
         for name, kind in uplinks.items()}})
 
 
@@ -501,3 +502,23 @@ def test_an_explicit_fc_tier_still_fails_fc_net():
 def test_the_dead_net_blocker_is_gone():
     """Z12: HostLsm.net_blocker had no production caller."""
     assert not hasattr(cf.HostLsm, "net_blocker")
+
+
+
+# --------------------------------------------------------------------------- marla round 12
+def test_a_root_run_warns_when_the_uplink_declares_no_exit():
+    """AC-S: an uplink with no root-declared exit (an older helper's uplinks.json) serves no
+    egress warm -- the root run says so instead of passing it."""
+    host = _net_host()
+    doc = json.loads(host.files[_MAP])
+    doc["uplinks"]["mailtor"].pop("exit")
+    host.files[_MAP] = json.dumps(doc)
+    c = _fc_net(host)
+    assert c.status is Status.WARN and "declares no exit" in c.detail
+
+
+def test_the_undeclared_uplink_advice_shows_the_required_exit():
+    host = _net_host()
+    host.files[_MAP] = _uplink_map(registry="proxy-only")
+    by = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert "exit=" in by["fc-jailer"].detail
