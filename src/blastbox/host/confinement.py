@@ -174,18 +174,6 @@ class HostLsm:
     fc_jail_net: bool | None = None
     fc_jail_uplinks: tuple[str, ...] | None = None
 
-    def net_blocker(self) -> str | None:
-        """Why networked Firecracker is unavailable here (None = the helper offers it)."""
-        if self.fc_jail_net:
-            return None
-        if self.fc_jail == "off":
-            return ("networked FC needs the jail helper with net/1: BLASTBOX_FC_JAILER=off "
-                    "runs offline Firecracker only")
-        if self.fc_jail in ("apparmor", "no-apparmor"):
-            return "networked FC needs the jail helper with net/1: this helper predates it"
-        return None if self.fc_jail is None else (
-            "networked FC needs the jail helper with net/1: " + (self.jail_blocker() or "unknown"))
-
     def would_use(self, kind: str, mode: str = "auto") -> str:
         """The LSM ``kind``'s host processes would be confined with: selinux | apparmor |
         landlock | none. Pure."""

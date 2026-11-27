@@ -984,8 +984,16 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
         return "", text + f"; {_weak_note(info.get('identity'))}"
     down = [n for n in wanted if offered[n].get("netns_ino") is None]
     if down:
-        return (f"uplink(s) {', '.join(down)}: gateway netns absent or failed verification "
-                "(is the gateway container up and bound under /run/netns?)"), text
+        # Z8 (marla full sweep): the helper's own reason (a pool overlap, a failed sweep, a
+        # gateway route conflict) when it gave one; the gateway hint only when it did not.
+        why = [f"{n}: {offered[n]['error']}" for n in down if offered[n].get("error")]
+        bare = [n for n in down if not offered[n].get("error")]
+        parts = [f"uplink {w}" for w in why]
+        if bare:
+            parts.append(f"uplink(s) {', '.join(bare)}: gateway netns absent or failed "
+                         "verification (is the gateway container up and bound under "
+                         "/run/netns?)")
+        return "; ".join(parts), text
     return "", text
 
 
@@ -1989,7 +1997,7 @@ _TIER_CHECKS = {
 }
 #: Per-tier checks that are not startup gates (see _is_startup_gate) but are moot once the tier
 #: is skipped for another reason.
-_SOFT_CHECKS = {"firecracker": (), "gvisor": ("gvisor-rootfs",)}
+_SOFT_CHECKS = {"firecracker": ("fc-net",), "gvisor": ("gvisor-rootfs",)}
 
 
 def _overflow_only_tiers(env: Mapping[str, str]) -> set[str]:
@@ -2013,7 +2021,9 @@ def _is_startup_gate(c: Check) -> bool:
         # GvisorSnapshotBackend.available() asks only for the binary and `runsc help` listing
         # checkpoint/restore; a failing `runsc --version` alone does not keep the tier out.
         return not (c.facts or {}).get("admitted")
-    return c.name != "gvisor-rootfs"
+    # fc-net: fc-jailer already gates the same _jail_net_offer refusal, and a root-only
+    # gateway fact does not stop the tier (Z9).
+    return c.name not in ("gvisor-rootfs", "fc-net")
 
 
 def _fc_config_refusal(env: Mapping[str, str]) -> str:
@@ -2135,8 +2145,8 @@ def _downgrade_unselected(checks: list[Check], env: Mapping[str, str]) -> list[C
     is advice, not a refusal."""
     if env.get("BLASTBOX_POOL_RUNTIME", "").strip().lower() not in ("", "none"):
         return checks
-    names = {n for tier_checks in _TIER_CHECKS.values() for n in tier_checks} | {
-        "gvisor-rootfs"}
+    names = {n for checks_ in (*_TIER_CHECKS.values(), *_SOFT_CHECKS.values())
+             for n in checks_}
     return [Check(c.name, Status.WARN,
                   f"{c.detail} -- not selected: BLASTBOX_POOL_RUNTIME is unset, so the dispatcher "
                   "runs cold docker only (check with --tier to gate on it)", c.doc)

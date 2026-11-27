@@ -60,7 +60,6 @@ def test_confinement_reads_net1_and_the_uplinks_from_hello():
     st = _probe((_NEW, "", ""))
     assert st.fc_jail == "apparmor"
     assert st.fc_jail_net is True and st.fc_jail_uplinks == ("mailtor", "registry")
-    assert st.net_blocker() is None
     d = st.as_dict()
     assert d["fc_jail_net"] is True and d["fc_jail_uplinks"] == ["mailtor", "registry"]
 
@@ -68,13 +67,11 @@ def test_confinement_reads_net1_and_the_uplinks_from_hello():
 def test_an_old_helper_offers_no_networked_fc():
     st = _probe((_OLD, "", ""))
     assert st.fc_jail_net is False and st.fc_jail_uplinks == ()
-    assert "net/1" in (st.net_blocker() or "")
 
 
 def test_unjailed_firecracker_is_told_networked_fc_needs_the_helper():
     st = _probe((_NEW, "", ""), env={"BLASTBOX_FC_JAILER": "off"})
     assert st.fc_jail == "off" and st.fc_jail_net is False
-    assert "jail helper" in (st.net_blocker() or "") and "net/1" in (st.net_blocker() or "")
 
 
 def test_the_dispatcher_summary_names_the_uplinks_only_when_offered():
@@ -450,3 +447,57 @@ def test_a_weak_root_preflight_still_fails_a_bad_config():
     doc["identity"] = "inode"
     host.files[_MAP] = json.dumps(doc)
     assert _fc_net(host).status is Status.FAIL
+
+
+# --------------------------------------------------------------------------- marla full sweep
+_FS_HELLO = {"protocol": 1, "firecracker": "1.16.0", "apparmor": True, "ready_port": 10000,
+             "features": ["net/1"], "identity": "nsid",
+             "uplinks": {"other": {"kind": "routed", "netns_ino": 556, "netns_id": 9}}}
+_FS_ENV = {"BLASTBOX_FC_NET_UPLINK": "mailtor",
+           "BLASTBOX_NETPOLICY_MAIL": "exit=tor,fc_uplink=mailtor"}
+
+
+def test_the_helpers_own_refusal_reason_reaches_the_operator():
+    """Z8: an uplink the helper refuses reports the helper's `error` (a pool overlap here),
+    not a guess about the gateway container."""
+    info = {**_FS_HELLO, "uplinks": {"mailtor": {
+        "kind": "routed", "netns_ino": None, "netns_id": None,
+        "error": "--net-pool 10.252.0.0/16 overlaps host route 10.252.0.0/30"}}}
+    problem, _ = pf._jail_net_offer(info, _FS_ENV)
+    assert "overlaps" in problem and "gateway container up" not in problem
+    bare = {**_FS_HELLO, "uplinks": {"mailtor": {"kind": "routed", "netns_ino": None,
+                                                 "netns_id": None}}}
+    assert "gateway container up" in pf._jail_net_offer(bare, _FS_ENV)[0]
+
+
+def test_an_unselected_fc_tier_downgrades_fc_net_too():
+    """Z9: with BLASTBOX_POOL_RUNTIME unset, fc-net is previewed like fc-jailer (WARN, exit 0)."""
+    host = _healthy(env={**_healthy().env, **_FS_ENV})
+    host.jail = (_FS_HELLO, "", "")
+    checks = pf.run_preflight(host, ["docker", "gvisor", "firecracker"], explicit=False)
+    c = _by_name(checks)
+    assert c["fc-jailer"].status is Status.WARN and c["fc-net"].status is Status.WARN
+    assert pf.exit_code(checks) == 0
+
+
+def test_a_skipped_overflow_fc_tier_downgrades_fc_net_too():
+    env = {**_healthy().env, **_FS_ENV, "BLASTBOX_POOL_RUNTIME": "cascade",
+           "BLASTBOX_POOL_TIERS": "gvisor:2,firecracker:2"}
+    host = _healthy(env=env)
+    host.jail = (_FS_HELLO, "", "")
+    checks = pf.run_preflight(host, ["gvisor", "firecracker"], explicit=False)
+    c = _by_name(checks)
+    assert c["fc-jailer"].status is Status.WARN and c["fc-net"].status is Status.WARN
+    assert pf.exit_code(checks) == 0
+
+
+def test_an_explicit_fc_tier_still_fails_fc_net():
+    host = _healthy(env={**_healthy().env, **_FS_ENV, "BLASTBOX_POOL_RUNTIME": "firecracker"})
+    host.jail = (_FS_HELLO, "", "")
+    c = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert c["fc-net"].status is Status.FAIL
+
+
+def test_the_dead_net_blocker_is_gone():
+    """Z12: HostLsm.net_blocker had no production caller."""
+    assert not hasattr(cf.HostLsm, "net_blocker")
