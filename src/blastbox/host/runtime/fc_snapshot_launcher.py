@@ -228,6 +228,11 @@ class _Handle:
         self.jail_net: Any = None
         self.network_capable: "bool | None" = None
         self.net_evidence: "dict[str, Any] | None" = None
+        #: AG3: a jailed BASE only -- the uplink it booted with (None = offline) and the
+        #: launcher's shared generation -> uplink map its publish records it in, so a restore
+        #: of this generation asks for the network it was BUILT with, whatever was admitted since.
+        self.boot_net: "str | None" = None
+        self.gen_net: "dict[str, str | None] | None" = None
 
     def wait_ready(self, timeout_s: float) -> None:
         if self._ready_check is not None:
@@ -270,6 +275,8 @@ class _Handle:
         except JailError as exc:
             raise SnapshotBuildError(f"jail helper could not publish the snapshot: {exc}") from exc
         gdir = Path(str(reply["dir"]))
+        if self.gen_net is not None:
+            self.gen_net[str(reply["gen"])] = self.boot_net
         return FcSnapshotArtifact(gdir / "warm.snapshot", gdir / "warm.mem",
                                   gdir / "outdisk.ext4", jail_gen=str(reply["gen"]))
 
@@ -697,9 +704,16 @@ class FcSnapshotLauncher:
         ready_check_factory: Callable[..., Callable[[float], None]] | None = None,
         ack_sampler: "Callable[[], int | None] | None" = None,
         jail: Any = None,
+        admission: Any = None,
     ) -> None:
         self._cfg = cfg
         self._base_dir = Path(base_dir)
+        #: AG3: the networked admission (fc_guest_net.NetAdmission) shared with the runtime;
+        #: None until the first re-admission when the caller supplied none (BLASTBOX_FC_NET_UPLINK
+        #: alone decides until then).
+        self._admission = admission
+        #: generation -> the uplink its base booted with (None = offline), recorded at publish.
+        self._gen_net: "dict[str, str | None]" = {}
         # A JailClient: every firecracker this launcher starts runs under the root jail helper.
         # None = unjailed (BLASTBOX_FC_JAILER=off, or a test double).
         self._jail = jail
@@ -830,7 +844,10 @@ class FcSnapshotLauncher:
         JAILED ONLY (U3): an unjailed firecracker would open its tap in the dispatcher's own
         network namespace, which nothing isolates -- so with jailing off an uplink is refused
         here and the pool stays offline (supports_net_policy() is then False)."""
-        uplink = str(getattr(self._cfg, "fc_net_uplink", "") or "")
+        target = str(getattr(self._cfg, "fc_net_uplink", "") or "")
+        adm = getattr(self, "_admission", None)
+        # AG3: the ADMITTED uplink (re-decided at each base rebuild); the env is the target.
+        uplink = adm.uplink if adm is not None and target else target
         if not uplink:
             return None
         if getattr(self, "_jail", None) is None:
@@ -848,6 +865,41 @@ class FcSnapshotLauncher:
         kernel, _ = self._jail.asset("kernel", self._cfg.fc_kernel)
         rootfs, key = self._jail.asset("rootfs", self._cfg.fc_rootfs)
         return kernel, rootfs, key
+
+    def _readmit(self) -> None:
+        """AG3 (marla full2): re-decide this pool's networked admission from a FRESH hello, at
+        every jailed base build -- a helper restart (which forces the rebuild: its generations
+        are gone) with an uplink dropped, an exit added or an identity latched takes effect
+        without a dispatcher restart. A failed hello keeps the current admission (no flapping);
+        the spawn's own error then decides, as before."""
+        target = str(getattr(self._cfg, "fc_net_uplink", "") or "")
+        if not target or self._jail is None:
+            return
+        try:
+            self._jail.hello()                  # refreshes JailClient.info (the client net check)
+        except Exception as exc:  # noqa: BLE001 - unreachable/refused: keep the admission
+            _log.warning("fc_snapshot.net_readmit_skipped BLASTBOX_FC_NET_UPLINK=%s: hello "
+                         "failed (%s); keeping the current admission", target, exc)
+            return
+        from blastbox.host.runtime.fc_guest_net import NetAdmission
+        from blastbox.host.runtime.fc_snapshot_runtime import admitted_uplink
+
+        admitted, exit_, why, refuse = admitted_uplink(target, {
+            "supports_net": getattr(self._jail, "supports_net", False),
+            "identity": getattr(self._jail, "identity", None),
+            "uplinks": getattr(self._jail, "uplinks", {})})
+        if self._admission is None:
+            self._admission = NetAdmission(target, "", "")
+        old = self._admission.set(admitted, exit_, why)
+        if old == (admitted, exit_, why):
+            return
+        if admitted:
+            _log.warning("fc_snapshot.net_readmitted BLASTBOX_FC_NET_UPLINK=%s exit=%s: this base "
+                         "is networked; egress routes warm once it is published", admitted, exit_)
+        else:
+            (_log.error if refuse else _log.warning)(
+                "fc_snapshot.net_offline BLASTBOX_FC_NET_UPLINK=%s: %s; this base is built "
+                "OFFLINE, egress runs cold", target, why)
 
     def _boot_base_jailed(self) -> "_Handle":
         """Boot the base microVM under the jail helper (see fc_jail).
@@ -869,6 +921,7 @@ class FcSnapshotLauncher:
         kwargs: dict[str, Any] = dict(
             mode="boot", outdisk_mib=_DEFAULT_OUTDISK_MIB, mem_mib=int(self._cfg.fc_mem_mib),
             vcpus=int(self._cfg.fc_vcpu_count), ready_listener=True)
+        self._readmit()
         uplink = self.net_uplink
         if uplink is not None:
             # The base gets the NIC (its tap only: a base is never net_up'd), and the helper
@@ -880,7 +933,13 @@ class FcSnapshotLauncher:
         except JailError as exc:
             if exc.code != "unknown_asset":
                 raise SnapshotBuildError(f"jailed base spawn failed: {exc}") from exc
-            # The helper restarted (it forgets assets): register again, once.
+            # The helper restarted (it forgets assets): re-admit against IT, register again,
+            # once.
+            self._readmit()
+            uplink = self.net_uplink
+            kwargs.pop("net", None)
+            if uplink is not None:
+                kwargs["net"] = uplink
             self._jail.forget_assets()
             kernel, rootfs, key = self._jail_assets()
             try:
@@ -925,6 +984,8 @@ class FcSnapshotLauncher:
                          stranded=self._stranded_partials, ack_generation=ack_gen,
                          jail=self._jail)
         handle.opened_rootfs_identity = key
+        handle.boot_net = uplink
+        handle.gen_net = self._gen_net
         return handle
 
     def sweep_orphan_generations(self) -> int:
@@ -1070,7 +1131,9 @@ class FcSnapshotLauncher:
         _retry_pending_destroys()
         Path(slot_workdir).mkdir(parents=True, exist_ok=True)
         jail_id = new_jail_id()
-        uplink = self.net_uplink
+        # AG3: the network this generation was BUILT with (admission may have moved since); a
+        # generation this launcher did not publish falls back to the current admission.
+        uplink = self._gen_net[jail_gen] if jail_gen in self._gen_net else self.net_uplink
         net_kw: dict[str, Any] = {"net": uplink} if uplink is not None else {}
         try:
             self._jail.spawn(jail_id, mode="restore", gen=jail_gen,

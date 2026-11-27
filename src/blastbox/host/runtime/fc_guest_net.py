@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import socket
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -38,11 +39,47 @@ class GuestNetworkRefused(RuntimeError):
     (the only network-setup failure that is a worker fault)."""
 
 
+class NetAdmission:
+    """AG3 (marla full2): the ONE networked-admission decision a pool's launcher and runtime
+    share -- ``(uplink, exit, why)``: the admitted uplink and its root-declared exit, or
+    ``("", "", why)`` when the pool serves offline. Decided at startup selection and RE-DECIDED
+    at every jailed base rebuild (a fresh hello); swapped as one immutable tuple, so a reader
+    never sees one decision's uplink with another's exit."""
+
+    __slots__ = ("_lock", "_state")
+
+    def __init__(self, uplink: str = "", exit: str = "", why: str = "") -> None:
+        self._lock = threading.Lock()
+        self._state: "tuple[str, str, str]" = (uplink, exit, why)
+
+    @property
+    def state(self) -> "tuple[str, str, str]":
+        return self._state
+
+    @property
+    def uplink(self) -> str:
+        return self._state[0]
+
+    @property
+    def exit(self) -> str:
+        return self._state[1]
+
+    @property
+    def why(self) -> str:
+        return self._state[2]
+
+    def set(self, uplink: str, exit: str, why: str) -> "tuple[str, str, str]":
+        """Install a new decision; returns the previous one."""
+        with self._lock:
+            old, self._state = self._state, (uplink, exit, why)
+        return old
+
+
 class WarmRoute(NamedTuple):
-    """AC-S (marla round 12): how a job WOULD run warm on this dispatcher -- the pool's uplink
-    (it survived startup selection) and the exit the ROOT declared for it, i.e. what the gateway
-    behind it IS. Static: every input is fixed at startup or per job, never slot liveness, so
-    the grants gate and the warm branch -- fed the SAME object -- cannot disagree."""
+    """AC-S (marla round 12): how a job WOULD run warm on this dispatcher -- the pool's admitted
+    uplink (NetAdmission: decided at startup, re-decided at each base rebuild) and the exit the
+    ROOT declared for it, i.e. what the gateway behind it IS. Never slot liveness, so the grants
+    gate and the warm branch -- fed the SAME object -- cannot disagree."""
 
     uplink: str
     exit: str

@@ -107,9 +107,10 @@ def admitted_uplink(uplink: str, info: "Mapping[str, Any]"
     """AD2-S: ``(uplink, exit, why, refuse_tier)`` for a networked pool on ``uplink`` against a
     hello-shaped ``info`` (supports_net, identity, uplinks) -- the decisions
     select_snapshot_runtime makes, shared with ``pki node-status``. Admitted: ``(uplink, exit,
-    "", False)``. Not served networked but the tier builds offline (weak or still-pending
-    identity, no exit= declared): ``("", "", why, False)``. Refused outright (no net/1, the
-    uplink not listed): ``("", "", why, True)``."""
+    "", False)``. Not served networked -- the tier builds OFFLINE either way (AG3) -- with
+    ``("", "", why, False)`` (weak or still-pending identity, no exit= declared) or ``("", "",
+    why, True)`` (no net/1, the uplink not listed: logged at ERROR, the operator must act).
+    Re-decided at every base rebuild."""
     if not info.get("supports_net"):
         return "", "", "the jail helper does not offer net/1 (networked jails); upgrade it", True
     uplinks = info.get("uplinks") or {}
@@ -123,8 +124,8 @@ def admitted_uplink(uplink: str, info: "Mapping[str, Any]"
         return "", "", ("the jail helper has only a weak netns identity (kernel lacks NS_GET_ID "
                         "and SO_NETNS_COOKIE, needs >=5.14)"), False
     if identity == "pending":
-        return "", "", ("the jail helper's netns identity is still pending (a dispatcher "
-                        "restart re-decides)"), False
+        return "", "", ("the jail helper's netns identity is still pending (the next base "
+                        "rebuild re-decides)"), False
     exit_ = str(entry.get("exit") or "")
     if not exit_:
         return "", "", (f"the jail helper declares no exit for uplink {uplink} ("
@@ -387,20 +388,28 @@ class SnapshotSlotRuntime:
     # ------------------------------------------------------------------
 
     def _net_uplink(self) -> str:
-        """This pool's uplink when it is networked: jailed AND BLASTBOX_FC_NET_UPLINK set."""
+        """This pool's uplink when it is networked: jailed, BLASTBOX_FC_NET_UPLINK set (the
+        target) and ADMITTED -- the shared NetAdmission, re-decided at each base rebuild (AG3)."""
         uplink = str(getattr(self._cfg, "fc_net_uplink", "") or "")
+        adm = self._admission
+        if adm is not None and uplink:
+            uplink = adm.uplink
         return uplink if uplink and self._jailed else ""
 
     #: AC-S: the exit the ROOT declared for this pool's uplink (hello, at startup selection);
-    #: "" serves no egress warm.
+    #: "" serves no egress warm. Without a NetAdmission (a hand-built runtime) only.
     _declared_net_exit: str = ""
+    #: AG3: the networked admission shared with the launcher (select_snapshot_runtime), or None.
+    _admission: Any = None
 
     def _net_exit(self) -> str:
         """AD1-S: the exit of the LATEST observation of this pool's uplink (each networked
         spawn reports it), falling back to the hello-time declaration before any spawn -- so a
         helper restarted with a re-declared exit re-decides the route, as a restart would."""
         seen = self.current_exit(self._net_uplink())
-        return str(seen if seen is not None else (self._declared_net_exit or ""))
+        adm = self._admission
+        declared = adm.exit if adm is not None else self._declared_net_exit
+        return str(seen if seen is not None else (declared or ""))
 
     def warm_route(self, personality: Any) -> "Any":
         """AC-S (marla round 12): the STATIC warm route for ``personality`` -- this pool's
@@ -638,8 +647,14 @@ class SnapshotSlotRuntime:
         return exit_now is not None and str(getattr(jnet, "uplink_exit", "") or "") != exit_now
 
     def _handle_net_usable(self, handle: Any) -> bool:
-        """Its gateway generation is the current one, and it is not of a net-incapable base --
-        unless its OWN probe succeeded: a base mark never hides a verified slot (U4)."""
+        """It has a NIC on this pool's admitted uplink (AG3: once admission can flip at a
+        rebuild, a slot of an old offline base -- no jail_net -- or of another uplink must never
+        be claimed for egress), its gateway generation is the current one, and it is not of a
+        net-incapable base -- unless its OWN probe succeeded: a base mark never hides a verified
+        slot (U4)."""
+        jnet = getattr(handle, "jail_net", None)
+        if jnet is None or getattr(jnet, "uplink", None) != self._net_uplink():
+            return False
         _, incapable = self._gen_state()
         base = getattr(handle, "net_base_gen", None)
         if (base is not None and base in incapable
@@ -987,34 +1002,32 @@ def select_snapshot_runtime(
         if getattr(jail, "identity", None) == "pending":
             _log.warning("BLASTBOX_FC_NET_UPLINK=%s: the jail helper's netns identity is still "
                          "pending; this dispatcher runs the FC warm tier OFFLINE (egress cold) "
-                         "-- a dispatcher restart re-decides", uplink)
-            import dataclasses
-            cfg = dataclasses.replace(cfg, fc_net_uplink="")  # type: ignore[type-var]
-            uplink = ""
-    declared_exit = ""
+                         "-- its next base rebuild re-decides (restart it to re-decide now)",
+                         uplink)
+    admission = None
     if uplink and jail is not None:
-        # AD2-S: the SAME admission node-status uses (admitted_uplink).
+        from blastbox.host.runtime.fc_guest_net import NetAdmission
+
+        # AD2-S: the SAME admission node-status uses (admitted_uplink). AG3: decided here from
+        # the startup hello, RE-DECIDED by the launcher at every base rebuild; BLASTBOX_FC_NET_
+        # UPLINK stays in cfg as the target.
         admitted, declared_exit, why, refuse_tier = admitted_uplink(uplink, {
             "supports_net": getattr(jail, "supports_net", False),
             "identity": getattr(jail, "identity", None),
             "uplinks": getattr(jail, "uplinks", {})})
+        admission = NetAdmission(admitted, declared_exit, why)
         if refuse_tier:
-            # A networked pool the helper cannot serve: refuse the tier (DECIDED -- a restart of
-            # this dispatcher, not a retry, fixes it), never boot it offline and route egress
-            # jobs into slots with no network.
-            msg = f"BLASTBOX_FC_NET_UPLINK={uplink}: {why}"
-            if require_available:
-                raise FCUnavailable(msg)
-            _log.error("%s. Snapshot tier unavailable.", msg)
-            return None
-        if not admitted:
+            # AG3: a networked pool the helper cannot serve (no net/1, the uplink not listed)
+            # builds OFFLINE, never refuses the tier: an offline tier has no warm route, so no
+            # egress job reaches a NIC-less slot. A helper fixed later is admitted at the base
+            # rebuild its restart forces.
+            _log.error("BLASTBOX_FC_NET_UPLINK=%s: %s; the FC warm tier starts OFFLINE (egress "
+                       "runs cold) and re-decides at each base rebuild", uplink, why)
+        elif not admitted:
             # Ruling B (weak identity), M (still pending), AD3-S (no exit= declared): the tier
             # builds and serves OFFLINE; egress jobs take the cold path.
             _log.warning("BLASTBOX_FC_NET_UPLINK=%s: %s; the FC warm tier serves offline jobs "
                          "only, egress runs cold", uplink, why)
-            import dataclasses
-            cfg = dataclasses.replace(cfg, fc_net_uplink="")  # type: ignore[type-var]
-            uplink = ""
     base_dir = Path(cfg.scratch_root)  # type: ignore[attr-defined]
     if jail is not None and resolve_mem_dir() is not None:
         msg = ("BLASTBOX_SNAPSHOT_MEM_DIR / BLASTBOX_SNAPSHOT_MEM_TMPFS cannot apply under the "
@@ -1045,6 +1058,7 @@ def select_snapshot_runtime(
                 p, ack_capable=ack_capable, ack_generation=ack_generation, listener=listener)
         ),
         jail=jail,
+        admission=admission,
         # Lets boot_base stamp the build with the generation current when it STARTED. The
         # launcher owns no capability of its own, so it cannot sample this itself.
         # ack_sampler deliberately LEFT UNSET. SnapshotManager.__init__ binds its own epoch
@@ -1060,8 +1074,8 @@ def select_snapshot_runtime(
     manager = SnapshotManager.from_env(base_dir, backend, ack_capable=ack_capable)
     rt = SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable,
                              jailed=jail is not None)
-    if uplink and jail is not None:
-        # AC-S: the exit the ROOT declared for the uplink (hello), recorded beside it; the
-        # spawn replies then keep it current (AD1-S).
-        rt._declared_net_exit = declared_exit
+    if admission is not None:
+        # AC-S: the exit the ROOT declared for the uplink (hello) rides in the shared admission;
+        # the spawn replies then keep it current (AD1-S).
+        rt._admission = admission
     return rt

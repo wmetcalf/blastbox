@@ -378,14 +378,14 @@ def _select(monkeypatch, tmp_path, jail, uplink=UPLINK):
 
 
 @pytest.mark.parametrize("net,uplinks", [(False, {}), (True, {"other": {"kind": "routed"}})])
-def test_a_networked_pool_whose_helper_cannot_serve_it_refuses_the_tier(monkeypatch, tmp_path,
-                                                                        net, uplinks):
-    from blastbox.host.runtime.firecracker import FCUnavailable
-
+def test_a_networked_pool_whose_helper_cannot_serve_it_starts_offline(monkeypatch, tmp_path,
+                                                                       net, uplinks):
+    """AG3 (marla full2, amends the refuse-tier rule): built OFFLINE with an ERROR, never
+    refused -- an offline tier has no warm route, so egress never reaches a NIC-less slot."""
     jail = _NetJail(tmp_path, net=net)
     jail.uplinks = uplinks
-    with pytest.raises(FCUnavailable, match="net/1|uplink"):
-        _select(monkeypatch, tmp_path, jail)
+    rt = _select(monkeypatch, tmp_path, jail)
+    assert rt is not None and rt._net_uplink() == "" and rt.warm_route(TOR) is None
 
 
 def test_a_networked_pool_on_a_capable_helper_is_selected_jailed(monkeypatch, tmp_path):
