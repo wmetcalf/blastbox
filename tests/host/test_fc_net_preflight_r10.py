@@ -129,15 +129,17 @@ def test_ab2_a_down_uplink_on_an_overflow_fc_tier_fails_at_the_dispatcher_uid(er
     assert "skips it at startup" not in by["fc-jailer"].detail
 
 
-def test_ab2_an_undeclared_uplink_still_skips_the_overflow_tier():
-    """F3c control: an uplink hello does not list is refused at selection (decided): skipped."""
+def test_ab2_an_undeclared_uplink_no_longer_skips_the_overflow_tier():
+    """F3c, amended by AG3: an uplink hello does not list starts the tier OFFLINE at selection
+    -- a net reason never skips an overflow FC tier (other skip reasons still do)."""
     from .test_fc_net_preflight import _NEW
     hello = {**_NEW, "identity": "nsid",
              "uplinks": {"registry": {"kind": "proxy-only", "netns_ino": 556}}}
     host = _net_host(env=CASCADE, root=False, hello=hello)
     checks = pf.run_preflight(host, ["gvisor", "firecracker"], explicit=False)
     by = _by_name(checks)
-    assert "skips it at startup" in by["fc-jailer"].detail           # still a startup gate
+    assert "skips it at startup" not in by["fc-jailer"].detail
+    assert by["fc-jailer"].status is pf.Status.WARN and "starts offline" in by["fc-jailer"].detail
     assert by["fc-net"].status is pf.Status.WARN and pf.exit_code(checks) == 0
 
 
@@ -159,7 +161,8 @@ def _root_fail(case, env):
     return host
 
 
-_F4 = ["F4a_host_ruleset", "F4b_not_in_uplink_map", "F4c_netns_not_bound",
+# F4b (the uplink not in uplinks.json) left the hard rows with AG3: the tier starts offline.
+_F4 = ["F4a_host_ruleset", "F4c_netns_not_bound",
        "F4d_no_gateway_process", "F4e_proxy_only_forwards"]
 
 

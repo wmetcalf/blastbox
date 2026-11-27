@@ -862,6 +862,21 @@ _JAIL_UNDECIDED = frozenset({"unreachable", "timeout", "refused", "internal", "b
                              "exhausted", "protocol-transient"})
 
 
+#: AG3: what a networked pool whose helper cannot serve its uplink does at startup.
+_NET_OFFLINE = "the FC tier starts offline; egress runs cold"
+
+
+def _uplink_list_valid(env: Mapping[str, str]) -> bool:
+    """BLASTBOX_FC_NET_UPLINK (and every fc_uplink=) parse: an invalid one still refuses."""
+    from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
+
+    try:
+        fc_net_uplinks(env)
+    except ValueError:
+        return False
+    return True
+
+
 def _runtime_reads_fc_net_uplink() -> bool:
     """AG6 (marla full2): whether THIS release's FC runtime reads BLASTBOX_FC_NET_UPLINK. The
     networked checks judge a pool only against a runtime that can run one; without it a
@@ -900,7 +915,11 @@ def _check_fc_jailer(host: HostView) -> Check:
             missing = (_root_missing_uplinks(host, settings.socket_path)
                        if _runtime_reads_fc_net_uplink() else "")
             if missing:
-                return Check("fc-jailer", Status.FAIL, missing, doc)
+                # AG3: an undeclared uplink starts the tier OFFLINE (the dispatcher's ERROR);
+                # only an invalid BLASTBOX_FC_NET_UPLINK still refuses it.
+                return (Check("fc-jailer", Status.WARN, f"{missing}; {_NET_OFFLINE}", doc)
+                        if _uplink_list_valid(host.env) else
+                        Check("fc-jailer", Status.FAIL, missing, doc))
             if mem_knobs and _warm_snapshot(host.env):
                 return Check("fc-jailer", Status.FAIL,
                              f"{' / '.join(mem_knobs)} cannot apply under the jailer: jailed "
@@ -946,6 +965,13 @@ def _check_fc_jailer(host: HostView) -> Check:
     net_problem, net_text, down = _jail_net_offer_branch(info, host.env)
     if not _runtime_reads_fc_net_uplink():
         net_problem = ""                    # AG6: this runtime boots every pool offline
+    if net_problem and not down and _uplink_list_valid(host.env):
+        # AG3 (marla full2): no net/1, or the uplink not offered -- the dispatcher starts the
+        # FC tier OFFLINE (ERROR) and re-decides at each base rebuild; preflight's exit code
+        # matches it (Z9/AA1). fc-net keeps its per-uplink verdicts.
+        return Check("fc-jailer", Status.WARN,
+                     f"jail helper at {settings.socket_path} cannot serve this networked "
+                     f"Firecracker pool: {net_problem}; {_NET_OFFLINE}{net_text}", doc)
     if net_problem:
         # AB2 (marla round 11): a DOWN uplink is still listed in hello, so the runtime ADMITS
         # the tier -- not a startup gate (fc-net then keeps its FAIL through _SKIP_ONLY).
@@ -1297,7 +1323,11 @@ def _check_fc_net_offer(host: HostView) -> Check | None:
             return Check("fc-net", Status.WARN,
                          f"uplink {wanted[0]}: {entry.get('error') or 'declares no exit'}: the "
                          "FC warm tier serves offline jobs only and egress runs cold", doc)
-        problem, _ = _jail_net_offer(info, host.env)
+        problem, _, down = _jail_net_offer_branch(info, host.env)
+        if problem and not down:
+            # AG3: no net/1 or the uplink not offered -- the tier starts OFFLINE, like a weak
+            # identity or a missing exit= (fc-jailer WARNs the same).
+            return Check("fc-net", Status.WARN, f"{problem}; {_NET_OFFLINE}", doc)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
         ups = info.get("uplinks")
@@ -1349,7 +1379,9 @@ def _check_fc_net_offer(host: HostView) -> Check | None:
         for name in wanted:
             ent = declared.get(name)
             if ent is None:
-                problems.append(f"{name}: not declared on the jail helper (--uplink)")
+                # AG3: the tier starts OFFLINE (fc-jailer WARNs the same), not a refusal.
+                notes.append(f"{name}: not declared on the jail helper (--uplink); "
+                             f"{_NET_OFFLINE}")
                 continue
             netns = str(ent.get("netns", ""))
             path = f"/run/netns/{netns}"

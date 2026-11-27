@@ -1850,7 +1850,7 @@ class Dispatcher:
         """This dispatcher's static warm route for ``personality`` (AC-S), or None without a
         warm pool that can network it -- or while BLASTBOX_NET_CAPTURE is on (AG4: capture runs
         only on the cold path, so a captured egress job never takes a warm slot)."""
-        if self._net_capture:
+        if getattr(self, "_net_capture", False):
             return None
         fn = getattr(self._pool, "warm_route", None) if self._pool is not None else None
         try:
