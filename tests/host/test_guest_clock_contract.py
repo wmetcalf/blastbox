@@ -18,16 +18,20 @@ from blastbox.host.preflight import Status
 
 from .test_preflight import _healthy
 
+#: The init every blastbox image ships (all three Dockerfiles COPY it to /init).
+SHIPPED_INIT = (Path(__file__).resolve().parents[2] / "deploy" / "firecracker" / "init").read_bytes()
+
 
 def _tree(tmp_path: Path, *, service: bool, init_line: bool) -> Path:
     tree = tmp_path / "tree"
     (tree / "opt" / "blastbox").mkdir(parents=True)
     if service:
         (tree / "opt" / "blastbox" / "sync_clock.py").write_text("# service\n")
-    body = "#!/bin/sh\n"
     if init_line:
-        body += 'python3 /opt/blastbox/sync_clock.py "$DROP_USER" > /dev/console 2>&1 &\n'
-    (tree / "init").write_text(body + "exec setpriv --reuid x python3 /opt/blastbox/run_guest.py\n")
+        (tree / "init").write_bytes(SHIPPED_INIT)
+    else:
+        (tree / "init").write_text("#!/bin/sh\nexec setpriv --reuid x python3 "
+                                   "/opt/blastbox/run_guest.py\n")
     return tree
 
 
@@ -95,7 +99,7 @@ import os  # noqa: E402
 import stat  # noqa: E402
 
 
-def _good_tree(tmp_path, init=b"#!/bin/sh\npython3 /opt/blastbox/sync_clock.py \"$U\" &\nexec x\n"):
+def _good_tree(tmp_path, init=SHIPPED_INIT):
     t = tmp_path / "t"
     (t / "opt" / "blastbox").mkdir(parents=True)
     (t / "opt" / "blastbox" / "sync_clock.py").write_text("print()\n")
@@ -159,8 +163,7 @@ def test_an_unknown_stamp_warns_in_preflight():
 
 
 def test_the_shipped_init_counts_as_starting_the_service():
-    init = (Path(__file__).resolve().parents[2] / "deploy" / "firecracker" / "init").read_bytes()
-    assert rs._init_starts_clock_service(init)
+    assert rs._init_clock_verdict(SHIPPED_INIT) == "clock-sync"
 
 
 # --------------------------------------------------------------------------- marla round 3
@@ -176,8 +179,9 @@ def test_the_shipped_init_counts_as_starting_the_service():
     "python3.12 /opt/blastbox/sync_clock.py x > /dev/console 2>&1 &",
 ])
 def test_every_ordinary_way_to_start_the_service_counts(line):
-    """S6: parsed (shlex), not an anchored regex."""
-    assert rs._init_starts_clock_service(f"#!/bin/sh\n{line}\n".encode())
+    """Ruling E (round 6): no init is parsed any more -- a start line in a custom init is
+    unknown (''), never a PASS."""
+    assert rs._init_clock_verdict(f"#!/bin/sh\n{line}\n".encode()) == ""
 
 
 @pytest.mark.parametrize("line", [
@@ -189,7 +193,7 @@ def test_every_ordinary_way_to_start_the_service_counts(line):
     'python3 "unterminated /opt/blastbox/sync_clock.py',
 ])
 def test_mentions_comments_and_garbage_do_not_count(line):
-    assert not rs._init_starts_clock_service(f"#!/bin/sh\n{line}\n".encode())
+    assert rs._init_clock_verdict(f"#!/bin/sh\n{line}\n".encode()) == ""
 
 
 def test_a_plainly_absent_service_is_absent_even_with_an_unjudgeable_init(tmp_path):
@@ -251,9 +255,8 @@ _P = "/opt/blastbox/sync_clock.py"
     ("exec setpriv --reuid x python3 /opt/blastbox/run_guest.py", ""),
 ])
 def test_the_clock_start_verdict_is_conservative(line, want):
-    """T6/U6: PASS only for a provable unconditional start; lexing never FAILs (that is decided
-    by file existence), everything else is '' (preflight WARNs)."""
-    assert rs._init_clock_verdict(f"#!/bin/sh\n{line}\n".encode()) == want
+    """Ruling E: every custom init is '' (WARN), whatever it says -- never PASS, never FAIL."""
+    assert rs._init_clock_verdict(f"#!/bin/sh\n{line}\n".encode()) == ""
 
 
 def _linked_init_tree(tmp_path, name, init_text, sbin_text):
@@ -275,7 +278,7 @@ def test_only_slash_init_is_judged_because_fc_boots_init_slash_init(tmp_path):
     t = tmp_path / "c"
     (t / "opt" / "blastbox").mkdir(parents=True)
     (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
-    (t / "init").write_text(start)
+    (t / "init").write_bytes(SHIPPED_INIT)
     (t / "sbin").mkdir()
     (t / "sbin" / "init").write_text("#!/bin/sh\n")
     assert rs.detect_guest_features(t) == "clock-sync"
@@ -283,83 +286,68 @@ def test_only_slash_init_is_judged_because_fc_boots_init_slash_init(tmp_path):
     assert rs.detect_guest_features(t) == "-"                # no /init: nothing starts it
 
 
-# --------------------------------------------------------------------------- marla round 5
-# Ruling A: '-' from existence facts only; 'clock-sync' needs ONE logical, top-level,
-# unconditional line; crude trackers may only lose a PASS. CASES mirrors the judge's prototype.
-_R5_PASS = [
+# --------------------------------------------------------------------------- marla round 5/6
+# Ruling E (round 6): no shell parser. PASS = the service file is present AND /init is a
+# byte-identical blastbox init (its sha256 in KNOWN_CLOCK_INITS); FAIL = either is absent;
+# everything else '' (WARN). Every former lexer case is now ''.
+_FORMER = [
     f'python3 {_P} "$U" &', f"python3 -u {_P} &", f"exec python3 {_P}",
     f"nohup python3 {_P} &", f"/usr/bin/env python3 {_P} &",
     f"PYTHONUNBUFFERED=1 python3 {_P} &", f"python3 {_P}&", f"setsid python3 {_P} &",
-    f"</dev/null python3 {_P} &", f"python3 -W ignore {_P} &",
-    f"2>/dev/null python3 {_P} &",                      # fd-digit guard
+    f"</dev/null python3 {_P} &", f"python3 -W ignore {_P} &", f"2>/dev/null python3 {_P} &",
     f"python3 {_P} > /dev/console 2>&1 &",
+    f"cat <<EOF\npython3 {_P}\nEOF", f"cat > /etc/motd <<-'EOF'\n\tpython3 {_P} &\n\tEOF",
+    f"while false; do\npython3 {_P} &\ndone", f"if [ -e /run/never ]; then\n  python3 {_P} &\nfi",
+    f"clock() {{\n  python3 {_P} &\n}}", f'case "$X" in\n  y)\n    python3 {_P} &\n    ;;\nesac',
+    f"exit 0\npython3 {_P} &", f"if [ -e /run/x ]; then :; python3 {_P} & fi",
+    f"test -f /run/enable-clock && python3 {_P} &", f"python3 {_P} & echo started",
+    f'python3 {_P} "$DROP_USER" \\\n    > /dev/console 2>&1 &',
+    # round 6's clock_probe.py false PASSes
+    f"false &&\n    python3 {_P} &", f"true ||\n    python3 {_P} &",
+    f"if [ -e /run/never ]; then\n    echo done\n    python3 {_P} &\nfi",
+    f'if [ -e /run/never ]; then\n    echo "fi"\n    python3 {_P} &\nfi',
+    f"false &&(\npython3 {_P} &\n)",
+    f"cat > /run/clock.sh <<- 'EOF'\n\t#!/bin/sh\n\n\tpython3 {_P} &\n\tEOF",
+    f'echo a#b "\npython3 {_P} &\n"',
+    f"cat > /run/clock.sh <<- EOF\n\t#!/bin/sh\n\n\tpython3 {_P} &\n\tEOF",
+    f"cat << -EOF\nEOF\npython3 {_P} &\n-EOF",
+    f"[ $# -ge 0 ] && cat > /run/x <<EOF\npython3 {_P} &\nEOF",
 ]
-_R5_NOT = [
-    f"cat <<EOF\npython3 {_P}\nEOF",                    # heredoc body
-    f"cat > /etc/motd <<-'EOF'\n\tpython3 {_P} &\n\tEOF",
-    f"while false; do\npython3 {_P} &\ndone",            # multi-line loop body
-    f"if [ -e /run/never ]; then\n  python3 {_P} &\nfi",  # multi-line if
-    f"clock() {{\n  python3 {_P} &\n}}",                 # function body
-    f'case "$X" in\n  y)\n    python3 {_P} &\n    ;;\nesac',  # case arm
-    f"exit 0\npython3 {_P} &",                           # exit first
-    f"if [ -e /run/x ]; then :; python3 {_P} & fi",       # second command in a one-line body
-    f"while :; do sleep 1; python3 {_P} & done",
-    f"test -f /run/enable-clock && python3 {_P} &",
-    f"command -v {_P} >/dev/null || echo missing", f": > {_P}", "> sync_clock.py",
-    f"python3 -c'print(1)' {_P}", f"echo {_P}", f"# python3 {_P} &",
-    f"true; python3.12 {_P} &", f"python3 {_P} & echo started",
-    f'python3 {_P} "$DROP_USER" \\\n    > /dev/console 2>&1 &',  # continuation
-]
 
 
-def test_the_shipped_init_passes_the_round5_rule():
-    init = (Path(__file__).resolve().parents[2] / "deploy" / "firecracker" / "init").read_bytes()
-    assert rs._init_clock_verdict(init) == "clock-sync"
+def test_the_repos_init_digest_is_known():
+    """Editing deploy/firecracker/init without adding its digest to KNOWN_CLOCK_INITS turns
+    this red (every shipped image would then WARN)."""
+    import hashlib
+    assert hashlib.sha256(SHIPPED_INIT).hexdigest() in rs.KNOWN_CLOCK_INITS
 
 
-@pytest.mark.parametrize("body", _R5_PASS)
-def test_round5_provable_starts_pass(body):
-    assert rs._init_clock_verdict(f"#!/bin/sh\n{body}\n".encode()) == "clock-sync"
+@pytest.mark.parametrize("body", _FORMER)
+def test_no_custom_init_is_parsed_into_a_pass(tmp_path, body):
+    tree = _good_tree(tmp_path, f"#!/bin/sh\n{body}\n".encode())
+    assert rs.detect_guest_features(tree) == ""
 
 
-@pytest.mark.parametrize("body", _R5_NOT)
-def test_round5_everything_else_is_unknown_never_absent(body):
-    assert rs._init_clock_verdict(f"#!/bin/sh\n{body}\n".encode()) == ""
-
-
-# One case per guard that ONLY that guard catches: deleting the guard turns exactly it red.
-@pytest.mark.parametrize("body,want", [
-    (f"cat <<EOF\npython3 {_P} &\nEOF", ""),                       # heredoc skip
-    (f"cat <<EOF\nif\nEOF\npython3 {_P} &", "clock-sync"),          # heredoc body never lexed
-    (f"python3 {_P} <<EOF\nx\nEOF", ""),                           # the opener line itself
-    (f"python3 {_P} {{", ""),                                        # depth after the line
-    (f"(\npython3 {_P} )", ""),                                      # depth before the line
-    (f"cat <<-EOF\n\tx\n\tEOF\npython3 {_P} &", "clock-sync"),     # <<- tab-stripped delimiter
-    (f"cat <<\npython3 {_P} &", ""),                                 # missing delimiter poisons
-    (f"if [ -e /run/never ]; then\npython3 {_P} &\nfi", ""),         # depth before the line
-    (f'case "$X" in\ny)\npython3 {_P} &\n;;\nesac', ""),            # case poisons
-    (f")\n(\npython3 {_P} &", ""),                                   # negative depth poisons
-    (f'echo "abc\npython3 {_P} &\n"', ""),                            # lex error poisons
-    (f"exit 0\npython3 {_P} &", ""),                                 # exit: unreachable
-    (f"exec /sbin/other\npython3 {_P} &", ""),                        # exec: unreachable
-    (f'python3 {_P} "$U" \\\n  > /dev/console 2>&1 &', ""),           # continuation
-    (f"python3 {_P} && echo ok", ""),                                # &&
-    (f"python3 {_P} || true", ""),                                   # ||
-    (f"python3 {_P}; echo ok", ""),                                  # ;
-    (f"python3 {_P} | logger", ""),                                  # |
-    (f"python3 {_P} & echo started", ""),                            # mid-line &
-    (f"2>/dev/null python3 {_P} &", "clock-sync"),                   # fd digit dropped
-    (f"python3 {_P} 2>/dev/null &", "clock-sync"),                   # redirection target dropped
+@pytest.mark.parametrize("init,want", [
+    (SHIPPED_INIT, "clock-sync"),
+    (SHIPPED_INIT + b"\n", ""),                                # one byte appended
+    (SHIPPED_INIT.replace(b"\n", b"\r\n"), ""),               # CRLF
+    (SHIPPED_INIT[:-1], ""),
 ])
-def test_each_round5_guard_is_pinned(body, want):
-    assert rs._init_clock_verdict(f"#!/bin/sh\n{body}\n".encode()) == want
+def test_only_the_byte_identical_shipped_init_passes(tmp_path, init, want):
+    assert rs.detect_guest_features(_good_tree(tmp_path, init)) == want
+
+
+def test_an_init_at_the_read_cap_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(rs, "_INIT_READ_CAP", len(SHIPPED_INIT) - 1)
+    assert rs.detect_guest_features(_good_tree(tmp_path)) == ""
 
 
 @pytest.mark.parametrize("service,init,want", [
-    (False, f"python3 {_P} &\n", "-"),     # service file absent: FAIL
-    (True, None, "-"),                     # /init absent: nothing can boot, FAIL
-    (True, "#!/bin/sh\nexec x\n", ""),     # no mention: unknown, never FAIL
-    (True, f"python3 {_P} &\n", "clock-sync"),
+    (False, SHIPPED_INIT, "-"),           # service file absent: FAIL (dropping it goes red)
+    (True, None, "-"),                    # /init absent: FAIL
+    (True, b"#!/bin/sh\nexec x\n", ""),   # a custom init: unknown, never FAIL
+    (True, SHIPPED_INIT, "clock-sync"),
 ])
 def test_only_existence_facts_fail(tmp_path, service, init, want):
     t = tmp_path / "t"
@@ -367,5 +355,12 @@ def test_only_existence_facts_fail(tmp_path, service, init, want):
     if service:
         (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
     if init is not None:
-        (t / "init").write_text(init)
+        (t / "init").write_bytes(init)
     assert rs.detect_guest_features(t) == want
+
+
+def test_the_parser_is_gone():
+    for name in ("_lex_line", "_strip_redirections", "_starts_here", "_BLOCK_OPEN",
+                 "_BLOCK_CLOSE", "_NOT_ONE_COMMAND", "_WRAPPERS", "_INTERPRETER", "_ASSIGNMENT",
+                 "_FLAG_WITH_ARG", "_init_starts_clock_service"):
+        assert not hasattr(rs, name), name

@@ -27,10 +27,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import stat as _stat
 import subprocess
@@ -318,132 +318,27 @@ def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
         os.close(fd)
 
 
-#: Words that run the NEXT word as the command (with their own options), and interpreters.
-_WRAPPERS = frozenset({"exec", "nohup", "env", "setsid", "nice", "ionice", "chrt", "stdbuf"})
-_INTERPRETER = re.compile(r"python(3(\.\d+)?)?")
-_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
-#: Interpreter flags that take the NEXT word as their argument.
-_FLAG_WITH_ARG = frozenset({"-W", "-X", "-Q"})
-
-
-def _starts_here(words: "list[str]") -> bool:
-    """One unconditional segment's words (redirections removed): its first real command word
-    runs the service file -- directly, or via a python interpreter with flags."""
-    i = 0
-    while i < len(words) and (_ASSIGNMENT.fullmatch(words[i])
-                              or os.path.basename(words[i]) in _WRAPPERS):
-        i += 1
-        while i < len(words) and words[i].startswith("-"):     # the wrapper's own options
-            i += 1
-            if i < len(words) and words[i].isdigit():
-                i += 1
-    if i < len(words) and _INTERPRETER.fullmatch(os.path.basename(words[i])):
-        i += 1
-        while i < len(words) and words[i].startswith("-"):
-            if words[i][:2] in ("-c", "-m"):     # runs something else, not the service file
-                return False
-            i += 2 if words[i] in _FLAG_WITH_ARG else 1
-    return i < len(words) and os.path.basename(words[i]) == "sync_clock.py"
-
-
-_BLOCK_OPEN = frozenset({"if", "case", "while", "until", "for", "select", "{", "("})
-_BLOCK_CLOSE = frozenset({"fi", "esac", "done", "}", ")"})
-#: Any of these on a line makes it not provably one unconditional command.
-_NOT_ONE_COMMAND = frozenset({"&&", "||", ";", "|", "|&", ";;", "&;", ";&"})
-
-
-def _lex_line(line: str) -> "list[str]":
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    lexer.commenters = "#"
-    return list(lexer)
-
-
-def _strip_redirections(tokens: "list[str]") -> "list[str]":
-    """Drop each redirection operator, its target word and an fd digit before it."""
-    out: list[str] = []
-    skip = False
-    for tok in tokens:
-        if skip:
-            skip = False
-            continue
-        if set(tok) <= set("<>&|") and ("<" in tok or ">" in tok):
-            if out and out[-1].isdigit():
-                out.pop()
-            skip = True
-            continue
-        out.append(tok)
-    return out
+#: sha256 of every blastbox /init that starts the clock service (deploy/firecracker/init: all
+#: shipped Dockerfiles COPY it to /init). Ruling E (marla round 6): the init is never parsed --
+#: a byte-identical blastbox init is the only PASS, and a custom init is unknown (WARN). Editing
+#: deploy/firecracker/init means ADDING its digest here; old digests stay while images built
+#: from them may still be deployed (tests/host/test_guest_clock_contract.py pins the current one).
+KNOWN_CLOCK_INITS = frozenset({
+    "2b260d9add59bf29a6f184e999836b6286ed061dda9c68c9caf750fb450e1355",
+})
 
 
 def _init_clock_verdict(init: bytes) -> str:
-    """``clock-sync`` when ONE logical line of /init provably starts the service, else ``""``.
-
-    Never ``-``: absence is decided by file existence only (an init can source or exec other
-    scripts, so no amount of lexing proves it never starts the service). A PASS needs a line
-    that is not a continuation, not in a heredoc, at block depth 0 before and after, with no
-    ``&& || ; | |& ;; &; ;&`` and ``&`` only last, whose first real command word starts the
-    service. The crude trackers below can only ever LOSE a PASS: a heredoc is skipped to its
-    delimiter (a missing one poisons the rest), block depth is counted over the lexed tokens,
-    a ``case``, a negative depth or a lex error poisons the rest, and a top-level ``exit``/``exec``
-    that is not the start makes the remaining lines unreachable."""
-    text = init.decode("utf-8", "replace")
-    depth, heredoc, buf, poisoned = 0, None, [], False
-    for raw in text.split("\n"):
-        line = raw.rstrip("\r")
-        if heredoc is not None:
-            if (line.lstrip("\t") if heredoc[1] else line) == heredoc[0]:
-                heredoc = None
-            continue                                  # heredoc body: data, never a start
-        if line.endswith("\\"):
-            buf.append(line[:-1])
-            continue                                  # a continued line: judged joined
-        joined = bool(buf)
-        line, buf = " ".join([*buf, line]), []
-        ambiguous = joined or poisoned
-        try:
-            toks = _lex_line(line)
-        except ValueError:
-            poisoned = True                           # cannot see openers/heredocs any more
-            continue
-        if "case" in toks:
-            poisoned = True                           # case arms' ')' defeat the depth count
-        for i, tok in enumerate(toks):                # a heredoc opener on this line
-            if tok in ("<<", "<<-"):
-                if i + 1 >= len(toks):
-                    poisoned = True
-                    break
-                word = toks[i + 1]
-                strip = tok == "<<-" or word.startswith("-")
-                heredoc = (word.lstrip("-") if tok == "<<" else word, strip)
-        before = depth
-        depth += sum(t in _BLOCK_OPEN for t in toks) - sum(t in _BLOCK_CLOSE for t in toks)
-        if depth < 0:
-            poisoned = True                           # e.g. a case arm's ')': give up
-        if ambiguous or before != 0 or depth != 0 or heredoc is not None or not toks:
-            continue
-        if any(t in _NOT_ONE_COMMAND for t in toks) or "&" in toks[:-1]:
-            continue
-        words = _strip_redirections(toks[:-1] if toks[-1:] == ["&"] else toks)
-        if not words:
-            continue
-        if _starts_here(words):
-            return "clock-sync"
-        while words and _ASSIGNMENT.fullmatch(words[0]):
-            words = words[1:]
-        if words and words[0] in ("exit", "exec"):
-            return ""                                 # later lines never run
-    return ""
-
-
-def _init_starts_clock_service(init: bytes) -> bool:
-    return _init_clock_verdict(init) == "clock-sync"
+    """``clock-sync`` when /init is a known blastbox init (by digest), else ``""``. Never ``-``:
+    absence is decided by file existence only."""
+    return "clock-sync" if hashlib.sha256(init).hexdigest() in KNOWN_CLOCK_INITS else ""
 
 
 def detect_guest_features(tree: Path | str) -> str:
     """What the image in ``tree`` can do, as the stamp records it: ``clock-sync`` (it ships the
-    guest clock service AND /init provably starts it), ``-`` (EXISTENCE facts only: the service
-    file or /init is absent), ``""`` (unknown: anything else -- preflight WARNs).
+    guest clock service AND its /init is a known blastbox init, by sha256), ``-`` (EXISTENCE
+    facts only: the service file or /init is absent), ``""`` (unknown: anything else, every
+    custom or hand-edited init included -- it is not judged, preflight WARNs).
     Only ``/init`` is judged: Firecracker boots ``init=/init`` and the kernel never falls back."""
     tree = Path(tree)
     try:
@@ -453,11 +348,13 @@ def detect_guest_features(tree: Path | str) -> str:
     if not service:
         return "-"
     try:
-        init = _read_tree_file(tree, "init", _INIT_READ_CAP)
+        init = _read_tree_file(tree, "init", _INIT_READ_CAP + 1)
     except _CannotTell:
         return ""
     if init is None:
         return "-"                                    # no /init: nothing can start it
+    if len(init) > _INIT_READ_CAP:
+        return ""                                     # not read whole: cannot be judged
     return _init_clock_verdict(init)
 
 

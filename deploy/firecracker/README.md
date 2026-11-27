@@ -64,3 +64,10 @@ Package the new init, service, and `fc_warm.py` together with the host transport
 A missing/failed clock service refuses a skewed-clock job before engine execution.
 Older hosts omit the timestamp, so mixed-version deployments cannot claim clock
 correction until both host and guest have been upgraded.
+
+The rootfs stamp records `clock-sync` only for an image whose `/init` is byte-identical to a
+blastbox init (its sha256 is in `KNOWN_CLOCK_INITS`, `src/blastbox/host/rootfs_stamp.py`) and
+that ships `/opt/blastbox/sync_clock.py`; preflight FAILs a warm image missing either file. A
+custom or hand-edited init is not judged: preflight WARNs. **Editing this `init` means adding its
+digest to `KNOWN_CLOCK_INITS`** (a test fails until you do); keep old digests while images built
+from them may still be deployed.

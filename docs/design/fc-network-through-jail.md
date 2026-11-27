@@ -387,8 +387,8 @@ D2 NIC rate limit   NOT in this series -- follow-up: a per-guest Firecracker rx/
 D3 clock skew       warm jobs stay FAIL-CLOSED when the restore's clock is skewed and the image
                     has no root clock service (silent skew is the RedTusk outage class); the
                     rootfs stamp records "clock-sync" and preflight fc-guest FAILs a warm image
-                    whose service file or /init is absent, PASSes one whose /init has a provable
-                    top-level start, and WARNs otherwise. Remaining choice for Will: the service cannot be made reachable
+                    whose service file or /init is absent, PASSes one whose /init is a known
+                    blastbox init (sha256 in KNOWN_CLOCK_INITS), and WARNs otherwise. Remaining choice for Will: the service cannot be made reachable
                     without the image's own init (it must run as root before the drop), so a
                     vendored init must be updated -- or the policy relaxed to log-and-run
 D4 pre-GO failures  an egress slot whose network cannot be brought up before any input is sent
