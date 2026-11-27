@@ -406,9 +406,17 @@ class JailClient:
 
     def net_up(self, jail_id: str) -> "dict[str, Any]":
         """Open a SEALED networked jail's path to its uplink; returns the Safety Label evidence
-        (uplink, gateway netns generation, uplink address, state digest)."""
+        (uplink, gateway generation, uplink address, state digest), the exit the ROOT declared
+        for that uplink (``exit``: what the warm receipt signs, AD1-S) and, when the helper sent
+        them, the receipt's net_up evidence (the installed blackhole set's digest and the allow
+        routes actually added; without them the receipt omits net_up, attest.net_up_record)."""
         reply = self.call("net_up", jail=jail_id)[0]
-        return {k: reply.get(k) for k in ("uplink", "exit", "netns_id", "uplink_addr", "state_digest")}
+        evidence = {k: reply.get(k) for k in ("uplink", "exit", "netns_id", "uplink_addr",
+                                              "state_digest")}
+        # Receipt net_up evidence (M9): passed only when the helper sent it, so an older
+        # helper's evidence is exactly what it was and its receipt omits net_up.
+        evidence.update({k: reply[k] for k in ("blackholes_sha256", "allow") if k in reply})
+        return evidence
 
     def signal(self, jail_id: str, sig: str) -> None:
         self.call("signal", jail=jail_id, sig=sig)

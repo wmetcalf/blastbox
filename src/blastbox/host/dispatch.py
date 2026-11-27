@@ -2374,11 +2374,18 @@ class Dispatcher:
                 signed_exit = str((net_evidence or {}).get("exit") or "") or None
             # No reported exit (an older helper) is unverified too: the posture is omitted.
             unverified = signed_exit is None or signed_exit in ("openvpn", "wireguard")
+            # net_filters: the empty record, by construction -- a personality with a
+            # destination filter never routes warm (warm_refusal), so no filter was in force.
+            # net_up: from the SAME net_up evidence the signed exit comes from (AD1-S), omitted
+            # when the helper reported less (an older helper).
             observation = None if receipt_input_sha256 is None else _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime="warm", worker_tier=signed_tier,
                 net_policy_effective=None if unverified else warm_personality.name,
                 net_exit=None if unverified else signed_exit,
+                net_filters=None if unverified else _attest.net_filters_record((), False),
+                net_up=None if unverified or net_evidence is None
+                else _attest.net_up_record(net_evidence),
                 started_at_ms=started_at_ms, finished_at_ms=finished_at_ms)
 
             # The guest is done; the sealing phase below (rdump materialize, output-cap, validate,
@@ -2707,6 +2714,7 @@ class Dispatcher:
         from blastbox.host.netwire import (
             BLOCK_INTERNAL_LABEL,
             EGRESS_PORTS_LABEL,
+            egress_filter_from_inspect,
             parse_egress_ports,
         )
         personality = resolve_net_policy(
@@ -3189,11 +3197,29 @@ class Dispatcher:
         # writes its terminal status, and the in-flight bound for that phase starts now.
         self._inflight_progress(job)
         finished_at_ms = _attest.now_ms()
-        observation = None if receipt_input_sha256 is None else _attest.RunObservation(
-            job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
-            worker_runtime=runtime.runtime, worker_tier=None,
-            started_at_ms=started_at_ms, finished_at_ms=finished_at_ms,
-            **self._verified_net_claim(personality, network_args, gateway_health))
+        observation: "_attest.RunObservation | None" = None
+        if receipt_input_sha256 is not None:
+            # Receipts on only: a keyless dispatcher signs nothing, so it must not inspect
+            # bridges or warn about a claim it will never make (RC11).
+            net_claim: dict[str, Any] = self._verified_net_claim(personality, network_args,
+                                                                 gateway_health)
+            if "net_policy_effective" in net_claim:
+                # The filters ENFORCED: what this run's labels told netd, read back with
+                # netd's own parser (egress_filter_from_inspect), so the receipt can never sign
+                # a filter netd would not have applied. netd's leak guard is a precondition of
+                # any egress on these tiers, so a run that had egress had them. A run with no
+                # network (none, drop, or a downgrade to --network=none) had nothing to
+                # filter: the empty record.
+                if net_claim.get("net_exit") in ("none", "drop"):
+                    net_claim["net_filters"] = _attest.net_filters_record((), False)
+                else:
+                    ports, block = egress_filter_from_inspect(
+                        {"Config": {"Labels": worker_labels}})
+                    net_claim["net_filters"] = _attest.net_filters_record(ports, block)
+            observation = _attest.RunObservation(
+                job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
+                worker_runtime=runtime.runtime, worker_tier=None,
+                started_at_ms=started_at_ms, finished_at_ms=finished_at_ms, **net_claim)
 
         # The worker's exit code is NOT the authority (the trust gate below is), but a non-zero
         # `docker run` (e.g. a malformed flag → RC 125 "invalid argument for --memory", or an

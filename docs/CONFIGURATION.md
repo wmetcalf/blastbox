@@ -250,20 +250,23 @@ sandbox's host processes are confined with, the one applied). Dispatchers do not
 the confinement tier's enforcement change will ([HOST-PREP.md](HOST-PREP.md#confinement-tier)).
 Older verifiers refuse unknown fields, so verifiers must be upgraded before that ships.
 
-Verifiers also accept, and `VerifiedReceipt.network` exposes (`filters`, `net_up`), two optional
-network records. Dispatchers do not sign them yet; a later release will, once every verifier
-(Loadout included) runs this one. Like the flags, each appears only beside `net_policy_effective`,
-and each is an object of exactly these keys:
+Verifiers accept, and `VerifiedReceipt.network` exposes (`filters`, `net_up`), two optional
+network records, and dispatchers sign them. **Upgrade order:** verifiers that accept them
+shipped first; do not deploy signing dispatchers until every verifier — every
+`blastbox.client.verify` consumer *and Loadout* — runs a release that accepts them, because
+older verifiers refuse the unknown fields and reject the whole receipt. Like the flags, each
+appears only beside `net_policy_effective`, and each is an object of exactly these keys:
 
 - `net_filters: {egress_ports, block_internal}` — the destination filters the dispatcher
   enforced: the ports egress was limited to (a strictly ascending list of ints 1–65535; `[]` = no
   port filter) and whether netd's destination filter blocked internal destinations (a boolean;
   `false` = no internal filter applied by netd, not reachability: a networked warm FC jail still
-  blackholes internal ranges, see `net_up`). The cold path will sign what it handed netd; a warm
-  run will sign `{"egress_ports": [], "block_internal": false}`, because a personality with a
-  destination filter never runs warm. The empty record means no destination filter applied; a
-  run with exit `none`/`drop` also signs it (nothing to filter). An absent record is *not
-  attested*.
+  blackholes internal ranges, see `net_up`). The cold path signs what its labels handed netd
+  (read back with netd's own parser; netd's leak guard is a precondition of any egress on those
+  tiers); a warm run signs `{"egress_ports": [], "block_internal": false}`, because a
+  personality with a destination filter never runs warm. The empty record means no destination
+  filter applied; a run with exit `none`/`drop` (a downgrade included) also signs it (nothing to
+  filter). An absent record is *not attested*.
 - `net_up: {uplink, gen, blackholes_sha256, allow}` — the jail helper's `net_up` evidence for a
   networked warm Firecracker restore: the uplink name (`[a-z][a-z0-9-]{0,15}`, the jail helper's
   grammar; anything else is refused), its gateway's generation (the kernel netns
@@ -272,7 +275,9 @@ and each is an object of exactly these keys:
   and the prefixes actually routed to the gateway (canonical IPv4 CIDRs, strictly ascending as
   strings, after the host blackholes won). The helper accepts only RFC1918 sub-prefixes at
   config; verifiers check spelling and order, not range, so a receipt that signs any other
-  prefix still verifies and it is the consumer's to flag.
+  prefix still verifies and it is the consumer's to flag. The jail helper reports the digest and
+  allow list from what its `net_up` installed; a helper too old to report them gets a receipt
+  without `net_up` (the rest is still signed).
 
 Lists are strictly ascending (ports numerically, prefixes as strings) so each set has exactly
 one signed spelling. Receipts without either record verify exactly as before (`as_dict` and
