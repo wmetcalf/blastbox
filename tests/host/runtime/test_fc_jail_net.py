@@ -26,7 +26,7 @@ import pytest
 
 from blastbox.host.runtime import fc_jail_helper as h
 
-from .test_fc_jail_helper import FAKE_FC, JID, JID2, _cfg, _SameUid
+from .test_fc_jail_helper import JID, JID2, _cfg, _SameUid, spawn_fake_fc
 
 GEN = "g" + "a" * 32
 UPLINK = "mailtor"
@@ -228,8 +228,7 @@ class NetEnv:
         self.argvs.append(list(argv))
         jail_id = argv[argv.index("--id") + 1]
         root = self.cfg.chroot_base / h.exec_name(jail_id) / jail_id / "root"
-        return subprocess.Popen([sys.executable, "-c", FAKE_FC, str(root)],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return spawn_fake_fc(root)
 
     def asset(self, kind: str, data: bytes) -> str:
         p = self.tmp / f"src-{kind}"

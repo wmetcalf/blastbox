@@ -1429,14 +1429,13 @@ class Helper:
         self._net_bad = ""
         #: The last failed host-route read ("" after a good one): transient, never latched.
         self._host_routes_err = ""
-        #: AA2: route reads are numbered; only a read newer than the last verdict writes one.
-        self._routes_seq = 0
-        self._routes_done = 0
-        self._routes_seq_lock = threading.Lock()
-        #: AA2, same guard for the host-address reads (_host_blackholes / _host_addrs_err).
-        self._addrs_seq = 0
-        self._addrs_done = 0
-        self._addrs_seq_lock = threading.Lock()
+        #: AB-S (marla round 11): ONE leaf lock serialises every host read (routes and
+        #: addresses) with its verdict and publish -- a read is ~2 ms. Reads never overlap, so
+        #: completion order is execution order and the last read to finish is the freshest.
+        #: Nothing under it takes _lock, net_lock or a prepare lock.
+        self._host_read_lock = threading.Lock()
+        #: How long an op waits for the lock (the read's own timeout); then it is refused.
+        self.host_read_timeout = 10.0
         #: Every IPv4 address on the host's interfaces as /32 (re-read per spawn and net_up).
         self._host_blackholes: "tuple[str, ...]" = ()
         #: The last failed read's error ("" after a good one): transient, never latched.
@@ -1576,30 +1575,29 @@ class Helper:
         """The CURRENT verdict on the pools against the HOST routes (a lease would shadow, or
         be shadowed by, a real network): a conflict sets ``_net_bad`` and a clean read clears
         it -- re-checked at startup and at every networked spawn, never latched (Z3, the S2
-        pattern). Read-only and never fatal to the helper: offline jails keep running. False
-        when the route table could not be read: that refuses only the CURRENT op (transient,
-        ``_host_routes_err``)."""
-        with self._routes_seq_lock:
-            self._routes_seq += 1
-            seq = self._routes_seq
+        pattern). Read-only and never fatal to the helper. False when the route table could
+        not be read: that refuses only the CURRENT op (transient)."""
+        return self._check_net_pools()[0]
+
+    def _check_net_pools(self) -> "tuple[bool, str]":
+        """(ok, the CURRENT read's own failure reason). Read, verdict and publish happen under
+        _host_read_lock (AB-S); a holder wedged past the timeout refuses this op."""
+        if not self._host_read_lock.acquire(timeout=self.host_read_timeout):
+            return False, "another host-route read is still running"
         try:
-            proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all"],
-                             capture_output=True, check=True, timeout=10)
-            routes = json.loads((proc.stdout or b"[]").decode() or "[]")
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            with self._routes_seq_lock:
-                if seq > self._routes_done:
-                    self._host_routes_err = str(exc) or type(exc).__name__
-            return False
-        try:
-            self._check_routes_against_pools(routes, "host")
-            why = ""
-        except (RuntimeError, ValueError) as exc:
-            why = str(exc) or type(exc).__name__
-        with self._routes_seq_lock:
-            if seq < self._routes_done:
-                return True          # a newer read already wrote the verdict (AA2)
-            self._routes_done = seq
+            try:
+                proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all"],
+                                 capture_output=True, check=True, timeout=10)
+                routes = json.loads((proc.stdout or b"[]").decode() or "[]")
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                why = str(exc) or type(exc).__name__
+                self._host_routes_err = why
+                return False, why
+            try:
+                self._check_routes_against_pools(routes, "host")
+                why = ""
+            except (RuntimeError, ValueError) as exc:
+                why = str(exc) or type(exc).__name__
             self._host_routes_err = ""
             if why and why != self._net_bad:
                 _log.error("fc_jail.net_disabled %s: networked jails refused; re-checked at "
@@ -1608,15 +1606,18 @@ class Helper:
                 _log.warning("fc_jail.net_enabled: the host-route conflict (%s) is gone",
                              self._net_bad)
             self._net_bad = why
-        return True
+            return True, ""
+        finally:
+            self._host_read_lock.release()
 
     def _host_view(self, jail: Jail, *, fresh: bool = True
                    ) -> "tuple[tuple[str, ...], tuple[str, ...]]":
         """(host /32s, the jail's effective allow) as of NOW: the addresses are re-read, and an
         unreadable list refuses THIS op (fail-closed, never a stale list) without latching."""
-        if self.cfg.uplinks and fresh and not self.read_host_addresses():
-            raise HelperError("uplink_unavailable",
-                              f"cannot read the host's addresses: {self._host_addrs_err}")
+        if self.cfg.uplinks and fresh:
+            ok, why = self._read_host_addresses()
+            if not ok:
+                raise HelperError("uplink_unavailable", f"cannot read the host's addresses: {why}")
         lease = jail.net_lease
         allow = effective_allow(lease.uplink, self._host_blackholes) if lease else ()
         return self._host_blackholes, allow
@@ -1624,38 +1625,38 @@ class Helper:
     def read_host_addresses(self) -> bool:
         """The host's own IPv4 addresses, blackholed (/32) in every networked jail. False when
         they could not be read: the CURRENT op is refused, and the error (``_host_addrs_err``)
-        clears on the next good read -- a transient failure never latches (S2). Reads are
-        numbered (AA2): an older read that lands after a newer one never overwrites it."""
-        with self._addrs_seq_lock:
-            self._addrs_seq += 1
-            seq = self._addrs_seq
+        clears on the next good read -- a transient failure never latches (S2)."""
+        return self._read_host_addresses()[0]
+
+    def _read_host_addresses(self) -> "tuple[bool, str]":
+        """(ok, the CURRENT read's own failure reason), serialised like _check_net_pools."""
+        if not self._host_read_lock.acquire(timeout=self.host_read_timeout):
+            return False, "another host-address read is still running"
         try:
-            proc = self._run([self.cfg.ip, "-j", "-4", "addr", "show"], capture_output=True,
-                             check=True, timeout=10)
-            links = json.loads((proc.stdout or b"[]").decode() or "[]")
-            found: list[str] = []
-            for link in links if isinstance(links, list) else []:
-                for info in (link.get("addr_info") or []) if isinstance(link, dict) else []:
-                    local = info.get("local") if isinstance(info, dict) else None
-                    if info.get("family") != "inet" or not isinstance(local, str):
-                        continue
-                    addr = ipaddress.IPv4Address(local)
-                    if not addr.is_loopback:
-                        found.append(f"{addr}/32")
-        except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
-            why = str(exc) or type(exc).__name__
-            with self._addrs_seq_lock:
-                if seq > self._addrs_done:
-                    self._host_addrs_err = why
-            _log.error("fc_jail.host_addresses_unreadable %s (this op refused; retried on the "
-                       "next)", why)
-            return False
-        with self._addrs_seq_lock:
-            if seq >= self._addrs_done:
-                self._addrs_done = seq
-                self._host_blackholes = tuple(dict.fromkeys(found))
-                self._host_addrs_err = ""
-        return True
+            try:
+                proc = self._run([self.cfg.ip, "-j", "-4", "addr", "show"], capture_output=True,
+                                 check=True, timeout=10)
+                links = json.loads((proc.stdout or b"[]").decode() or "[]")
+                found: list[str] = []
+                for link in links if isinstance(links, list) else []:
+                    for info in (link.get("addr_info") or []) if isinstance(link, dict) else []:
+                        local = info.get("local") if isinstance(info, dict) else None
+                        if info.get("family") != "inet" or not isinstance(local, str):
+                            continue
+                        addr = ipaddress.IPv4Address(local)
+                        if not addr.is_loopback:
+                            found.append(f"{addr}/32")
+            except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+                why = str(exc) or type(exc).__name__
+                self._host_addrs_err = why
+                _log.error("fc_jail.host_addresses_unreadable %s (this op refused; retried on "
+                           "the next)", why)
+                return False, why
+            self._host_blackholes = tuple(dict.fromkeys(found))
+            self._host_addrs_err = ""
+            return True, ""
+        finally:
+            self._host_read_lock.release()
 
     def _uplink_peers(self, up: Uplink) -> "list[str]":
         proc = self._run([self.cfg.ip, "-n", up.netns, "-o", "link", "show"],
@@ -2404,13 +2405,13 @@ class Helper:
             self._verify_uplink(up)      # (re-probes a pending identity, outside _lock)
         except HelperError:
             return
-        if not self.read_host_addresses():
+        ok, why = self._read_host_addresses()
+        if not ok:
             # Refused (capacity), never plumbed with a stale list.
-            raise HelperError("uplink_unavailable",
-                              f"cannot read the host's addresses: {self._host_addrs_err}")
-        if not self.check_net_pools():
-            raise HelperError("uplink_unavailable",
-                              f"cannot read the host's routes: {self._host_routes_err}")
+            raise HelperError("uplink_unavailable", f"cannot read the host's addresses: {why}")
+        ok, why = self._check_net_pools()
+        if not ok:
+            raise HelperError("uplink_unavailable", f"cannot read the host's routes: {why}")
         if self._net_bad:
             return                    # _spawn_net refuses it, naming the conflict
         with self._prepare_locks.setdefault(up.name, threading.Lock()):

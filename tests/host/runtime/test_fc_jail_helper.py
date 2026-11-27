@@ -182,8 +182,19 @@ def test_profile_is_per_jail_and_names_the_exact_listener_path(tmp_path):
 
 
 # --------------------------------------------------------------------------- live helper
+def spawn_fake_fc(root) -> "subprocess.Popen[bytes]":
+    """A fake Firecracker child. It dies with the test process (PR_SET_PDEATHSIG), and the
+    runtime conftest reaps every live one after each test, pass or fail (AB7)."""
+    return subprocess.Popen([sys.executable, "-c", FAKE_FC, str(root)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
 FAKE_FC = r"""
-import os, signal, socket, sys, time
+import ctypes, os, signal, socket, sys, time
+try:                                    # die with the test process, never orphaned (AB7)
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)        # PR_SET_PDEATHSIG
+except Exception:
+    pass
 root = sys.argv[1]
 os.chdir(root)
 api = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -250,8 +261,7 @@ class _Env:
         self.argvs.append(list(argv))
         jail_id = argv[argv.index("--id") + 1]
         root = self.cfg.chroot_base / h.exec_name(jail_id) / jail_id / "root"
-        return subprocess.Popen([sys.executable, "-c", FAKE_FC, str(root)],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return spawn_fake_fc(root)
 
     def asset(self, kind: str, data: bytes) -> str:
         p = self.tmp / f"src-{kind}"
