@@ -24,6 +24,9 @@ def test_aa4_an_offline_personality_never_counts_as_routing_warm():
            "BLASTBOX_NETPOLICY_OFF": "exit=none,fc_uplink=mailtor"}
     note = pf._warm_routing_note(env, ["mailtor"])
     assert "no personality routes warm" in note and "egress_ports=443" in note
+    # AB3 (marla round 11): offline personalities have nothing to route -- never named, never
+    # with an empty reason.
+    assert "()" not in note and "sealed" not in note and "off (" not in note
     assert pf._warm_routing_note(
         {**env, "BLASTBOX_NETPOLICY_OK": "exit=tor,fc_uplink=mailtor"}, ["mailtor"]) == ""
 

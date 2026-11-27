@@ -1190,7 +1190,7 @@ def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]") -> str:
            if p.exit_driver not in ("none", "drop")):
         return ""
     named = [f"{p.name} ({warm_refusal(p, uplink)})" for p in personalities
-             if fc_uplink(p) == uplink]
+             if fc_uplink(p) == uplink and p.exit_driver not in ("none", "drop")]
     note = (f"no personality routes warm on uplink {uplink}: egress on this pool runs cold -- "
             f"add fc_uplink={uplink}")
     return note + (f"; not routed warm: {', '.join(named)}" if named else "")
