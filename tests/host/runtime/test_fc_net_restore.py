@@ -56,7 +56,7 @@ class _NetJail(_FakeJail):
     def net_up(self, jail_id):
         self.order.append("net_up")
         self.net_ups.append(jail_id)
-        return {"uplink": UPLINK, "netns_ino": 555, "uplink_addr": NET.uplink_addr,
+        return {"uplink": UPLINK, "exit": "tor", "netns_id": 555, "uplink_addr": NET.uplink_addr,
                 "state_digest": "d" * 64}
 
 
@@ -291,7 +291,7 @@ def test_configure_network_opens_the_jail_after_seal_then_configures_the_guest(t
     assert cfg["guest_cidr"] == NET.guest_cidr and cfg["gateway_ipv4"] == NET.gateway_ipv4
     assert cfg["dns"] == ["1.1.1.1"] and cfg["exit_driver"] == "tor"
     assert cfg["policy"] == "mailtor" and cfg["enforced"] is True
-    assert evidence["uplink"] == UPLINK and evidence["netns_ino"] == 555
+    assert evidence["uplink"] == UPLINK and evidence["netns_id"] == 555 and evidence["exit"] == "tor"
     assert evidence["guest_cidr"] == NET.guest_cidr and evidence["policy"] == "mailtor"
     with pytest.raises(RuntimeError, match="already"):
         rt.configure_network(slot, TOR)

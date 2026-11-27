@@ -408,7 +408,7 @@ class JailClient:
         """Open a SEALED networked jail's path to its uplink; returns the Safety Label evidence
         (uplink, gateway netns generation, uplink address, state digest)."""
         reply = self.call("net_up", jail=jail_id)[0]
-        return {k: reply.get(k) for k in ("uplink", "netns_id", "uplink_addr", "state_digest")}
+        return {k: reply.get(k) for k in ("uplink", "exit", "netns_id", "uplink_addr", "state_digest")}
 
     def signal(self, jail_id: str, sig: str) -> None:
         self.call("signal", jail=jail_id, sig=sig)

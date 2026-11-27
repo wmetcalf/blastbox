@@ -214,7 +214,8 @@ def test_node_status_would_run_warm_agrees_with_the_gate(monkeypatch, tmp_path, 
     vpn = _p("exit=openvpn,fc_uplink=mailvpn")
     expect = _gate().refuse(engine="email_render", personality=vpn,
                             warm_route=WarmRoute("mailvpn", "openvpn"))
-    assert expect is not None and out["would_run_warm"]["mailvpn"] == expect
+    assert expect is not None and out["would_run_warm"]["mailvpn"].startswith(expect)
+    assert "once the FC tier is admitted" in out["would_run_warm"]["mailvpn"]
     assert out["would_run_warm"]["mailtor"].startswith("cold: exit=tor does not match")
 
 

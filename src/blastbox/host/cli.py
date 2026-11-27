@@ -1911,6 +1911,8 @@ def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
                          and p.exit_driver not in ("none", "drop")]     # offline: never networked
     except ValueError:
         return None
+    from blastbox.host.runtime.cascade import CascadeMisconfigured
+
     cold_why = ""
     try:
         cfg = PoolConfig.from_env()
@@ -1921,8 +1923,9 @@ def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
             settings = JailSettings.from_env(env)
             if not settings.enabled:
                 cold_why = "BLASTBOX_FC_JAILER=off: unjailed Firecracker has no networked mode"
-    except ValueError as exc:
-        cold_why = f"the pool configuration is invalid ({exc})"
+    except (ValueError, CascadeMisconfigured) as exc:
+        # AE2: the dispatcher with this env refuses to start -- say so, never crash.
+        cold_why = f"the pool configuration is invalid ({exc}): this dispatcher refuses to start"
     out: dict[str, str] = {}
     if cold_why:
         for p in personalities:
@@ -1935,10 +1938,13 @@ def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
     for p in personalities:
         route = route_for(p, admitted, exit_) if admitted else None
         refused = gate.refuse(engine=engine, personality=p, warm_route=route)
-        if refused:
+        if route is not None:
+            # AE3: every route-derived row carries the limit, refused rows included.
+            out[p.name] = (f"{refused or 'yes (warm)'} (applies once the FC tier is admitted; "
+                           "a tier skipped at startup -- dispatcher log 'overflow tier "
+                           "firecracker unavailable' -- runs this cold)")
+        elif refused:
             out[p.name] = refused
-        elif route is not None:
-            out[p.name] = "yes (warm once the FC tier is admitted)"
         else:
             out[p.name] = f"cold: {why or warm_refusal(p, uplink, exit_)}"
     return out

@@ -965,7 +965,8 @@ class _Recorder:
                 return out, []
             if op == "net_up":
                 return {"ok": True, "uplink": UPLINK, "netns_id": 555,
-                        "uplink_addr": "10.251.0.0", "state_digest": "d" * 64}, []
+                        "uplink_addr": "10.251.0.0", "state_digest": "d" * 64,
+                        **({} if getattr(self, "net_up_exitless", False) else {"exit": "tor"})}, []
             return {"ok": True}, []
         self.client._call_once = call_once  # type: ignore[method-assign]
 
@@ -1021,8 +1022,19 @@ def test_a_networked_spawn_returns_the_jail_net_and_net_up_its_evidence():
                           gateway_ipv4="10.250.0.1", uplink_addr="10.251.0.0")
     ev = r.client.net_up(JID)
     assert r.sent[-1] == {"op": "net_up", "jail": JID}
-    assert ev == {"uplink": UPLINK, "netns_id": 555, "uplink_addr": "10.251.0.0",
+    # AE1 (marla round 14): the 5-key contract -- the client passes the helper's exit through.
+    assert ev == {"uplink": UPLINK, "exit": "tor", "netns_id": 555, "uplink_addr": "10.251.0.0",
                   "state_digest": "d" * 64}
+
+
+def test_an_exitless_net_up_reply_gives_no_exit():
+    """A pre-AD1-S helper's net_up reply has no exit: the client says None (the job is then
+    unverified and the receipt omits its network posture)."""
+    r = _Recorder(_NEW_HELLO)
+    r.net_up_exitless = True
+    r.client.hello()
+    r.client.spawn(JID, mode="restore", gen=GEN, mem_mib=64, vcpus=1, net=UPLINK)
+    assert r.client.net_up(JID)["exit"] is None
 
 
 def test_an_old_client_reading_a_new_hello_still_accepts_it():

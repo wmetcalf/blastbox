@@ -312,7 +312,8 @@ def networked_warm_pool(cfg: "PoolConfig", env: "Mapping[str, str] | None" = Non
     """AD2-S: whether this pool config builds a WARM-SNAPSHOT Firecracker tier -- the only kind
     that can be networked (net/1): ``firecracker`` with warm snapshots, or a ``cascade`` with
     warm snapshots and a ``firecracker`` member. Shared by the pool build and ``pki
-    node-status`` so the two never disagree about whether a warm route can exist here."""
+    node-status`` so the two never disagree about whether a warm route can exist here. Raises
+    CascadeMisconfigured for a cascade spec the build refuses."""
     import os as _os
 
     if not cfg.warm_snapshot:
@@ -321,13 +322,14 @@ def networked_warm_pool(cfg: "PoolConfig", env: "Mapping[str, str] | None" = Non
         return True
     if cfg.runtime != RUNTIME_CASCADE:
         return False
-    from blastbox.host.runtime.cascade import _parse_tiers
+    from blastbox.host.runtime.cascade import CascadeMisconfigured, _parse_tiers
 
     spec = (env if env is not None else _os.environ).get("BLASTBOX_POOL_TIERS", "")
-    try:
-        return any(name == "firecracker" for name, _n in _parse_tiers(spec))
-    except ValueError:
-        return False
+    # AE2: a spec the build refuses is REFUSED here too (CascadeMisconfigured propagates) --
+    # never answered False for a config the dispatcher will not start with.
+    if not spec.strip():
+        raise CascadeMisconfigured("BLASTBOX_POOL_TIERS is empty")
+    return any(name == "firecracker" for name, _n in _parse_tiers(spec))
 
 
 def build_warm_pool(

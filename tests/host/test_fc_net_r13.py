@@ -300,7 +300,7 @@ def test_node_status_as_root_reads_the_uplink_map(monkeypatch, tmp_path, capsys)
     out = _node_status(monkeypatch, tmp_path, capsys)
     expect = _gate().refuse(engine="email_render", personality=OVPN,
                             warm_route=WarmRoute(UPLINK, "openvpn"))
-    assert out["would_run_warm"]["mailvpn"] == expect
+    assert out["would_run_warm"]["mailvpn"].startswith(expect)
 
 
 # --------------------------------------------------------------------------- AD3-S: selection
