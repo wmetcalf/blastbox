@@ -1941,8 +1941,8 @@ def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
         if route is not None:
             # AE3: every route-derived row carries the limit, refused rows included.
             out[p.name] = (f"{refused or 'yes (warm)'} (applies once the FC tier is admitted; "
-                           "a tier skipped at startup -- dispatcher log 'overflow tier "
-                           "firecracker unavailable' -- runs this cold)")
+                           "a tier skipped at startup -- dispatcher log \"overflow tier "
+                           "'firecracker' unavailable at startup\" -- runs this cold)")
         elif refused:
             out[p.name] = refused
         else:

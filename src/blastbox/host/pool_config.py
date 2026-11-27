@@ -316,20 +316,18 @@ def networked_warm_pool(cfg: "PoolConfig", env: "Mapping[str, str] | None" = Non
     CascadeMisconfigured for a cascade spec the build refuses."""
     import os as _os
 
-    if not cfg.warm_snapshot:
-        return False
-    if cfg.runtime == "firecracker":
-        return True
-    if cfg.runtime != RUNTIME_CASCADE:
-        return False
-    from blastbox.host.runtime.cascade import CascadeMisconfigured, _parse_tiers
+    if cfg.runtime == RUNTIME_CASCADE:
+        from blastbox.host.runtime.cascade import CascadeMisconfigured, _parse_tiers
 
-    spec = (env if env is not None else _os.environ).get("BLASTBOX_POOL_TIERS", "")
-    # AE2: a spec the build refuses is REFUSED here too (CascadeMisconfigured propagates) --
-    # never answered False for a config the dispatcher will not start with.
-    if not spec.strip():
-        raise CascadeMisconfigured("BLASTBOX_POOL_TIERS is empty")
-    return any(name == "firecracker" for name, _n in _parse_tiers(spec))
+        spec = (env if env is not None else _os.environ).get("BLASTBOX_POOL_TIERS", "")
+        # AE2/AF2: the build's own spec check (build_cascade_runtime), whatever warm_snapshot
+        # says -- the build parses it either way. CascadeMisconfigured propagates: never False
+        # for a config the dispatcher will not start with.
+        parsed = _parse_tiers(spec)
+        if not parsed:
+            raise CascadeMisconfigured("BLASTBOX_POOL_TIERS is empty")
+        return bool(cfg.warm_snapshot) and any(name == "firecracker" for name, _n in parsed)
+    return bool(cfg.warm_snapshot) and cfg.runtime == "firecracker"
 
 
 def build_warm_pool(

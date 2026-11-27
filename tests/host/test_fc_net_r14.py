@@ -6,6 +6,7 @@ forbidden -> uplinks.json branch)."""
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import subprocess
 import threading
@@ -181,7 +182,7 @@ def test_a_refused_route_row_carries_the_admission_limit(monkeypatch, tmp_path, 
     out = _node_status(monkeypatch, tmp_path, capsys, _HELLO)
     row = out["would_run_warm"]["mailvpn"]
     assert "credentials" in row and "once the FC tier is admitted" in row
-    assert "overflow tier firecracker unavailable" in row
+    assert "overflow tier 'firecracker' unavailable at startup" in row
 
 
 @pytest.mark.parametrize("env,expect", [
@@ -280,3 +281,111 @@ def test_a_forbidden_hello_resolves_from_the_uplink_map(monkeypatch, tmp_path, c
         assert row.startswith(expect)
     else:
         assert row == "unknown (jail helper refuses this uid; run as the dispatcher uid)"
+
+
+
+# --------------------------------------------------------------------------- marla round 15
+def test_the_real_pool_and_cascade_carry_net_ups_exit_on_the_route_branch(tmp_path):
+    """AF1: the production hops (WarmPool and CascadingRuntime route= branches) return the exit
+    net_up reported -- real helper, client over a socket, JailedProcess, runtime, cascade, pool."""
+    from blastbox.host.pool import WarmPool
+    from blastbox.host.runtime.cascade import CascadingRuntime, Tier
+
+    (tmp_path / "h").mkdir()
+    env = NetEnv(tmp_path / "h")
+    try:
+        env.gen()
+        jail, reply = env.spawn_restore()
+        jail.sealed = True
+        path = str(tmp_path / "h.sock")
+        srv = _serve(env.helper, path)
+        try:
+            guest = _GuestHelper()
+            wd = tmp_path / "slot"
+            wd.mkdir()
+            handle = SimpleNamespace(proc=JailedProcess(JailClient(path), JID),
+                                     jail_net=JailNet.from_reply(reply["net"]),
+                                     vsock_uds=str(wd / "vsock.sock"), vsock_present=lambda: True,
+                                     connect_vsock=guest.connect, net_evidence=None,
+                                     network_capable=None)
+            (tmp_path / "rt").mkdir()
+            rt = _runtime(tmp_path / "rt", [handle])
+            cas = CascadingRuntime([Tier("firecracker", rt, 1)])
+            pool = WarmPool(runtime=cas, warm_size=0)
+            slot = cas.spawn()
+            assert cas.is_ready(slot)
+            ev = pool.configure_network(slot, TOR, route=WarmRoute(UPLINK, "tor"))
+        finally:
+            srv.close()
+    finally:
+        _reap(env)
+    assert ev.get("exit") == "tor"
+
+
+@pytest.mark.parametrize("env", [
+    {"BLASTBOX_POOL_WARM_SNAPSHOT": "1", "BLASTBOX_POOL_TIERS": ","},
+    {"BLASTBOX_POOL_WARM_SNAPSHOT": "1", "BLASTBOX_POOL_TIERS": " , "},
+    {"BLASTBOX_POOL_WARM_SNAPSHOT": "0", "BLASTBOX_POOL_TIERS": "firecracker"},
+    {"BLASTBOX_POOL_WARM_SNAPSHOT": "0", "BLASTBOX_POOL_TIERS": "gvisor:4,firecracker:x"},
+    {},
+])
+def test_every_cascade_spec_the_build_refuses_is_reported_invalid(monkeypatch, tmp_path, capsys,
+                                                                  env):
+    """AF2: networked_warm_pool runs the build's own spec check before any warm_snapshot
+    shortcut -- never "no networked warm pool" for a config the dispatcher refuses."""
+    from blastbox.host import pool_config
+    from blastbox.host.pool_config import PoolConfig, build_warm_pool, networked_warm_pool
+    from blastbox.host.runtime.cascade import CascadeMisconfigured
+
+    _node_env(monkeypatch, tmp_path, pool=False)
+    monkeypatch.setenv("BLASTBOX_POOL_RUNTIME", "cascade")
+    for k in ("BLASTBOX_POOL_WARM_SNAPSHOT", "BLASTBOX_POOL_TIERS"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(pool_config, "select_runtime_by_name",
+                        lambda name, **kw: SimpleNamespace(dispatch_style="file"))
+    with pytest.raises(CascadeMisconfigured):
+        build_warm_pool(PoolConfig.from_env())
+    with pytest.raises(CascadeMisconfigured):
+        networked_warm_pool(PoolConfig.from_env())
+    row = _node_status(monkeypatch, tmp_path, capsys, _HELLO)["would_run_warm"]["mailvpn"]
+    assert "the pool configuration is invalid" in row and "refuses to start" in row
+
+
+@pytest.mark.parametrize("env,expect", [
+    ({"BLASTBOX_POOL_WARM_SNAPSHOT": "0", "BLASTBOX_POOL_TIERS": "firecracker:4,gvisor:4"}, False),
+    ({"BLASTBOX_POOL_WARM_SNAPSHOT": "1", "BLASTBOX_POOL_TIERS": "firecracker:4,gvisor:4"}, True),
+    ({"BLASTBOX_POOL_WARM_SNAPSHOT": "1", "BLASTBOX_POOL_TIERS": "gvisor:4"}, False),
+])
+def test_valid_cascades_keep_their_networked_answer(monkeypatch, env, expect):
+    from blastbox.host.pool_config import PoolConfig, networked_warm_pool
+
+    monkeypatch.setenv("BLASTBOX_POOL_RUNTIME", "cascade")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert networked_warm_pool(PoolConfig.from_env()) is expect
+
+
+def test_the_caveat_quotes_the_line_the_dispatcher_logs(monkeypatch, tmp_path, capsys, caplog):
+    """AF3: the quoted grep target is exactly what build_cascade_runtime logs for a skipped tier."""
+    from blastbox.host import pool_config
+    from blastbox.host.runtime import cascade
+    from blastbox.host.runtime.firecracker import FCUnavailable
+
+    _node_env(monkeypatch, tmp_path, pool=False)
+    monkeypatch.setenv("BLASTBOX_POOL_RUNTIME", "cascade")
+    monkeypatch.setenv("BLASTBOX_POOL_WARM_SNAPSHOT", "1")
+    monkeypatch.setenv("BLASTBOX_POOL_TIERS", "gvisor:4,firecracker:4")
+
+    def select(name, *, warm_snapshot=False, require_available=True):
+        if name == "firecracker":
+            raise FCUnavailable("guest kernel < 5.18")
+        return SimpleNamespace(dispatch_style="file")
+    monkeypatch.setattr(pool_config, "select_runtime_by_name", select)
+    with caplog.at_level(logging.WARNING):
+        cascade.build_cascade_runtime(warm_snapshot=True)
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    row = _node_status(monkeypatch, tmp_path, capsys, _HELLO)["would_run_warm"]["mailvpn"]
+    quoted = "overflow tier 'firecracker' unavailable at startup"
+    assert quoted in row and quoted in logged
