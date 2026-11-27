@@ -403,3 +403,24 @@ def test_a_weak_identity_helper_warns_as_root_from_the_uplink_map():
     host.files[_MAP] = json.dumps(doc)
     c = _fc_net(host)
     assert c.status is Status.WARN and "weak netns identity" in c.detail
+
+
+def test_a_weak_root_preflight_warns_before_inspecting_any_gateway():
+    """V5 (ruling I, marla round 6): on a weak-identity host networked warm is off by design, so
+    a stopped gateway (or a dirty host firewall) is never a FAIL here."""
+    host = _net_host(ruleset="*filter\n:BFCN_x - [0:0]\n")
+    doc = json.loads(host.files[_MAP])
+    doc["identity"] = "inode"
+    host.files[_MAP] = json.dumps(doc)
+    host.ns_inodes = {}                              # the gateway netns is not bound
+    c = _fc_net(host)
+    assert c.status is Status.WARN and "weak netns identity" in c.detail
+    assert "gateways not inspected" in c.detail
+
+
+def test_a_weak_root_preflight_still_fails_a_bad_config():
+    host = _net_host(env={"BLASTBOX_FC_NET_UPLINK": "a,b"})
+    doc = json.loads(host.files[_MAP])
+    doc["identity"] = "inode"
+    host.files[_MAP] = json.dumps(doc)
+    assert _fc_net(host).status is Status.FAIL

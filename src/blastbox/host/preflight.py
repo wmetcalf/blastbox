@@ -1148,6 +1148,11 @@ def _check_fc_net(host: HostView) -> Check | None:
                      "process, forwarding and the host firewall are checked by preflight run "
                      "as root on the host (not readable from this uid)", doc)
 
+    if (_uplink_map_doc(host, settings.socket_path) or {}).get("identity") == "inode":
+        # Ruling I (marla round 6): networked warm is off on this host by design -- nothing
+        # about the gateways (or the host firewall) can fail it. Mirrors the dispatcher branch.
+        return Check("fc-net", Status.WARN, _WEAK_IDENTITY_NOTE + "; gateways not inspected: "
+                     "networked warm is off on this host", doc)
     problems: list[str] = []
     notes: list[str] = []
     passed: list[str] = []
@@ -1157,8 +1162,6 @@ def _check_fc_net(host: HostView) -> Check | None:
     if note:
         notes.append(note)
     declared = _read_uplink_map(host, settings.socket_path)
-    if (_uplink_map_doc(host, settings.socket_path) or {}).get("identity") == "inode":
-        notes.append(_WEAK_IDENTITY_NOTE)
     entries = host.listdir("/run/netns")
     if declared is None:
         notes.append(f"no readable uplinks.json beside {settings.socket_path} (a helper without "
