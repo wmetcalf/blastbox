@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
 
@@ -662,3 +663,226 @@ def test_a_receipt_without_confinement_reports_none(key, pinned):
 def test_a_malformed_confinement_record_is_refused(key, pinned, bad):
     with pytest.raises(v.ReceiptMalformed, match="confinement"):
         _verify(_body(key, _doc(key, confinement=bad)), pinned)
+
+
+# ---------------------------------------------------------------------------
+# Effective egress filters + net_up evidence (accepted ahead of the signers)
+# ---------------------------------------------------------------------------
+
+_NET = {"net_policy_effective": "mailtor", "net_exit": "tor"}
+_FILTERS = {"egress_ports": [80, 443], "block_internal": True}
+_NET_UP = {"uplink": "mailtor", "gen": 4026532481,
+           "blackholes_sha256": hashlib.sha256(b'["10.0.0.0/8"]').hexdigest(),
+           "allow": ["10.20.0.0/16", "192.168.7.0/24"]}
+
+
+def test_an_old_format_receipt_still_verifies_without_the_new_fields(key, pinned):
+    r = _verify(_body(key, _doc(key, net=_NET)), pinned)
+    assert r.network == v.AttestedNetwork("mailtor", "tor", downgraded=False, inspect=False)
+    assert r.network.filters is None and r.network.net_up is None
+    assert r.as_dict()["network"] == {"policy_effective": "mailtor", "exit": "tor",
+                                      "downgraded": False, "inspect": False}
+
+
+def test_a_receipt_with_the_new_fields_verifies_and_reports_them(key, pinned):
+    doc = _doc(key, net=_NET, net_filters=_FILTERS, net_up=_NET_UP)
+    r = _verify(_body(key, doc), pinned)
+    assert r.network is not None
+    assert r.network.filters == v.AttestedNetFilters(egress_ports=(80, 443), block_internal=True)
+    assert r.network.net_up == v.AttestedNetUp(
+        uplink="mailtor", gen=4026532481, blackholes_sha256=_NET_UP["blackholes_sha256"],
+        allow=("10.20.0.0/16", "192.168.7.0/24"))
+    d = r.as_dict()["network"]
+    assert d["filters"] == _FILTERS and d["net_up"] == _NET_UP
+    json.dumps(r.as_dict())
+    assert dict(r.signed) == doc
+
+
+def test_no_filters_is_an_explicit_signed_statement(key, pinned):
+    # A warm run signs "no filter": empty ports, block_internal false. Distinct from absent.
+    none = {"egress_ports": [], "block_internal": False}
+    r = _verify(_body(key, _doc(key, net=_NET, net_filters=none)), pinned)
+    assert r.network.filters == v.AttestedNetFilters((), False)
+    assert r.as_dict()["network"]["filters"] == none
+
+
+def test_the_signed_view_does_not_share_the_callers_lists(key, pinned):
+    body = json.loads(_body(key, _doc(key, net=_NET, net_filters=_FILTERS, net_up=_NET_UP)))
+    r = _verify(body, pinned)
+    body["attestation"]["net_up"]["allow"].append("10.99.0.0/16")
+    body["attestation"]["net_filters"]["egress_ports"].append(8080)
+    assert r.signed["net_up"]["allow"] == _NET_UP["allow"]
+    assert r.signed["net_filters"]["egress_ports"] == _FILTERS["egress_ports"]
+
+
+@pytest.mark.parametrize("path,value", [
+    (("net_filters", "egress_ports"), [80, 444]),
+    (("net_filters", "egress_ports"), [443]),
+    (("net_filters", "block_internal"), False),
+    (("net_up", "uplink"), "mailnet"),
+    (("net_up", "gen"), 4026532482),
+    (("net_up", "blackholes_sha256"), hashlib.sha256(b"[]").hexdigest()),
+    (("net_up", "allow"), ["10.20.0.0/16"]),
+    (("net_up", "allow"), ["0.0.0.0/0"]),
+])
+def test_tampering_with_any_new_field_breaks_the_signature(key, pinned, path, value):
+    doc = _doc(key, net=_NET, net_filters=_FILTERS, net_up=_NET_UP)
+    sig = key.sign(doc)
+    forged = json.loads(json.dumps(doc))
+    forged[path[0]][path[1]] = value
+    with pytest.raises(v.BadSignature):
+        _verify(canonical({"attestation": forged, "signature": sig}), pinned)
+
+
+@pytest.mark.parametrize("name", ["net_filters", "net_up"])
+def test_stripping_a_signed_new_field_breaks_the_signature(key, pinned, name):
+    doc = _doc(key, net=_NET, net_filters=_FILTERS, net_up=_NET_UP)
+    sig = key.sign(doc)
+    del doc[name]
+    with pytest.raises(v.BadSignature):
+        _verify(canonical({"attestation": doc, "signature": sig}), pinned)
+
+
+@pytest.mark.parametrize("extra", ["net_filter", "net_allow", "net_up_evidence", "filters"])
+def test_an_unknown_field_next_to_the_new_ones_is_still_refused(key, pinned, extra):
+    doc = _doc(key, net=_NET, net_filters=_FILTERS, net_up=_NET_UP, **{extra: []})
+    with pytest.raises(v.ReceiptMalformed, match="unknown field"):
+        _verify(_body(key, doc), pinned)
+
+
+@pytest.mark.parametrize("name,value", [("net_filters", _FILTERS), ("net_up", _NET_UP)])
+def test_a_new_field_without_the_network_posture_is_refused(key, pinned, name, value):
+    with pytest.raises(v.ReceiptMalformed, match="without net_policy_effective"):
+        _verify(_body(key, _doc(key, **{name: value})), pinned)
+
+
+@pytest.mark.parametrize("bad", [
+    None, [], "80,443", {"egress_ports": [80]}, {**_FILTERS, "extra": 1},
+    {**_FILTERS, "block_internal": 1}, {**_FILTERS, "block_internal": None},
+    {**_FILTERS, "egress_ports": "443"}, {**_FILTERS, "egress_ports": [443, 80]},
+    {**_FILTERS, "egress_ports": [443, 443]}, {**_FILTERS, "egress_ports": [0]},
+    {**_FILTERS, "egress_ports": [65536]}, {**_FILTERS, "egress_ports": [True]},
+    {**_FILTERS, "egress_ports": ["443"]},
+])
+def test_a_malformed_net_filters_record_is_refused(key, pinned, bad):
+    with pytest.raises(v.ReceiptMalformed, match="net_filters"):
+        _verify(_body(key, _doc(key, net=_NET, net_filters=bad)), pinned)
+
+
+@pytest.mark.parametrize("bad", [
+    None, [], "mailtor", {k: _NET_UP[k] for k in ("uplink", "gen", "allow")},
+    {**_NET_UP, "extra": 1}, {**_NET_UP, "uplink": 1}, {**_NET_UP, "uplink": ""},
+    {**_NET_UP, "gen": True}, {**_NET_UP, "gen": -1}, {**_NET_UP, "gen": 1 << 64},
+    {**_NET_UP, "gen": "4026532481"}, {**_NET_UP, "blackholes_sha256": "abc"},
+    {**_NET_UP, "blackholes_sha256": _NET_UP["blackholes_sha256"].upper()},
+    {**_NET_UP, "allow": "10.20.0.0/16"}, {**_NET_UP, "allow": [1]},
+    {**_NET_UP, "allow": ["192.168.7.0/24", "10.20.0.0/16"]},
+    {**_NET_UP, "allow": ["10.20.0.0/16", "10.20.0.0/16"]},
+    {**_NET_UP, "allow": ["10.20.0.1/16"]}, {**_NET_UP, "allow": ["10.20.0.0"]},
+    {**_NET_UP, "allow": ["fd00::/8"]}, {**_NET_UP, "allow": ["not-a-prefix"]},
+    # RA7: one signed spelling per prefix -- a valid but non-canonical spelling is refused.
+    {**_NET_UP, "allow": ["10.20.0.0/016"]},
+    {**_NET_UP, "allow": ["10.20.0.0/16", "10.20.0.0/255.255.0.0"]},
+])
+def test_a_malformed_net_up_record_is_refused(key, pinned, bad):
+    with pytest.raises(v.ReceiptMalformed, match="net_up"):
+        _verify(_body(key, _doc(key, net=_NET, net_up=bad)), pinned)
+
+
+def test_verify_cli_prints_the_net_filters_and_net_up(key, pinned, capsys):
+    from blastbox.client.cli import _print_human
+    r = _verify(_body(key, _doc(key, net=_NET, net_filters=_FILTERS, net_up=_NET_UP)), pinned)
+    _print_human(r)
+    out = capsys.readouterr().out
+    assert "egress_ports [80, 443], block_internal true" in out
+    assert '"mailtor" gen 4026532481' in out and "10.20.0.0/16" in out
+    assert _NET_UP["blackholes_sha256"] in out
+    _print_human(_verify(_body(key, _doc(key, net=_NET)), pinned))
+    out = capsys.readouterr().out
+    assert "net_filters        NOT RECORDED" in out and "net_up             NOT RECORDED" in out
+    _print_human(_verify(_body(key, _doc(key)), pinned))      # no posture: no filter lines
+    assert "net_filters" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("allow", [["0.0.0.0/0"], ["8.8.8.8/32"], ["169.254.0.0/16"]])
+def test_the_verifier_checks_allow_spelling_not_range(key, pinned, allow):
+    """RA2 ruling: the RANGE rule (RFC1918 only) is the helper's config check. A verifier that
+    refused a genuinely routed bad prefix would discard exactly the signed evidence a reader
+    needs, so it accepts it and the consumer judges it."""
+    r = _verify(_body(key, _doc(key, net=_NET, net_up={**_NET_UP, "allow": allow})), pinned)
+    assert r.network is not None and r.network.net_up is not None
+    assert r.network.net_up.allow == tuple(allow)
+
+
+def test_the_checked_doc_shares_no_nested_value_with_the_input():
+    """RA3 hardening: _check_doc returns a deep plain copy (nested records included)."""
+    doc = {**_doc_plain(), "confinement": {"mode": "auto", "available": "apparmor",
+                                            "applied": "none"}}
+    out = v._check_doc(doc)
+    assert out == doc and out["confinement"] is not doc["confinement"]
+
+
+def _doc_plain() -> dict:
+    return {"v": 1, "alg": "ES256", "key_id": "0" * 16, "host": "h", "job_id": JOB,
+            "engine": "e", "status": "done", "executor": "local", "input_sha256": INPUT_SHA,
+            "metadata_sha256": METADATA_SHA, "worker_runtime": None, "worker_tier": None,
+            "started_at_ms": 1, "finished_at_ms": 2, "issued_at_ms": 3}
+
+
+class _TwoFaced(Mapping):
+    """Shows one record through __iter__/__getitem__ and yields another through items()."""
+
+    def __init__(self, shown, copied):
+        self._s, self._c = shown, copied
+
+    def __getitem__(self, k):
+        return self._s[k]
+
+    def __iter__(self):
+        return iter(self._s)
+
+    def __len__(self):
+        return len(self._s)
+
+    def items(self):
+        return self._c.items()
+
+
+def test_the_record_checked_is_the_record_whose_signature_is_verified(key, pinned):
+    """RB9: _check_doc copies FIRST and validates the copy, so a caller Mapping that shows the
+    validator one record and the copy another cannot slip a malformed signed record through."""
+    bad = {**_NET_UP, "allow": ["10.20.0.0/016"]}
+    doc = _doc(key, net=_NET, net_up=bad)
+    sig = key.sign(doc)
+    body = {"attestation": {**doc, "net_up": _TwoFaced({**_NET_UP}, bad)}, "signature": sig}
+    with pytest.raises(v.ReceiptMalformed, match="net_up"):
+        _verify(body, pinned)
+
+
+def _nested(depth: int) -> object:
+    value: object = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("depth", [900, 995, 999])
+@pytest.mark.parametrize("as_bytes", [True, False])
+def test_excessive_nesting_is_malformed_never_recursionerror(key, pinned, depth, as_bytes):
+    """RC2: the copy-first _check_doc must turn a too-deep value into ReceiptMalformed (a typed
+    ReceiptError), whether the body came as bytes or as an already-parsed object."""
+    doc = _doc(key, zz=_nested(depth))
+    # Not signed: the shape check refuses it before the signature is looked at (and signing a
+    # value this deep would overflow the signer's own float check first).
+    body = {"attestation": doc, "signature": "AAAA"}
+    raw = json.dumps(body).encode() if as_bytes else body
+    with pytest.raises(v.ReceiptMalformed):
+        _verify(raw, pinned)
+
+
+def test_a_mapping_nested_past_the_recursion_limit_is_malformed(key, pinned):
+    import sys
+    doc = _doc(key)
+    doc["zz"] = _nested(sys.getrecursionlimit() + 100)
+    with pytest.raises(v.ReceiptMalformed):
+        _verify({"attestation": doc, "signature": "AAAA"}, pinned)

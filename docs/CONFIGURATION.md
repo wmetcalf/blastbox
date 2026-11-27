@@ -245,6 +245,35 @@ sandbox's host processes are confined with, the one applied). Dispatchers do not
 the confinement tier's enforcement change will ([HOST-PREP.md](HOST-PREP.md#confinement-tier)).
 Older verifiers refuse unknown fields, so verifiers must be upgraded before that ships.
 
+Verifiers also accept, and `VerifiedReceipt.network` exposes (`filters`, `net_up`), two optional
+network records. Dispatchers do not sign them yet; a later release will, once every verifier
+(Loadout included) runs this one. Like the flags, each appears only beside `net_policy_effective`,
+and each is an object of exactly these keys:
+
+- `net_filters: {egress_ports, block_internal}` — the destination filters the dispatcher
+  enforced: the ports egress was limited to (a strictly ascending list of ints 1–65535; `[]` = no
+  port filter) and whether netd's destination filter blocked internal destinations (a boolean;
+  `false` = no internal filter applied by netd, not reachability: a networked warm FC jail still
+  blackholes internal ranges, see `net_up`). The cold path will sign what it handed netd; a warm
+  run will sign `{"egress_ports": [], "block_internal": false}`, because a personality with a
+  destination filter never runs warm. The empty record means no destination filter applied; a
+  run with exit `none`/`drop` also signs it (nothing to filter). An absent record is *not
+  attested*.
+- `net_up: {uplink, gen, blackholes_sha256, allow}` — the jail helper's `net_up` evidence for a
+  networked warm Firecracker restore: the uplink name, its gateway's generation (the kernel netns
+  id, an unsigned 64-bit int), the sha256 (lowercase hex) of `canonical(sorted(set(prefixes)))` over
+  every IPv4 prefix blackholed in the jail's netns (canonical CIDR strings, sorted as strings),
+  and the prefixes actually routed to the gateway (canonical IPv4 CIDRs, strictly ascending as
+  strings, after the host blackholes won). The helper accepts only RFC1918 sub-prefixes at
+  config; verifiers check spelling and order, not range, so a receipt that signs any other
+  prefix still verifies and it is the consumer's to flag.
+
+Lists are strictly ascending (ports numerically, prefixes as strings) so each set has exactly
+one signed spelling. Receipts without either record verify exactly as before (`as_dict` and
+`--json` render them unchanged; the human `blastbox attest verify` output adds `NOT RECORDED`
+lines for the two records, as it does for `confinement`); any other unknown field is still refused, and the
+receipt version stays `1` (a bump would fail every deployed verifier too).
+
 **What it does not prove:** that detections are true (the envelope is still the worker's account).
 And, plainly: **any pinned key whose holder can write the shared results prefix can attach a
 receipt to a job it never ran.** Pin only keys of hosts you trust as much as the control plane.
