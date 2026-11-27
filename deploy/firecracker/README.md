@@ -60,10 +60,11 @@ The guest init starts `/opt/blastbox/sync_clock.py` as a one-shot service. Its U
 socket is owned by the worker UID with mode 0600. It accepts one bounded binary
 timestamp, sets only CLOCK_REALTIME, acknowledges, removes its socket, and exits.
 The engine remains non-root; no setuid program or process capability is added.
-Package the new init, service, and `fc_warm.py` together with the host transport.
-A missing/failed clock service refuses a skewed-clock job before engine execution.
-Older hosts omit the timestamp, so mixed-version deployments cannot claim clock
-correction until both host and guest have been upgraded.
+`run_guest.py` runs over any installed blastbox: an image whose blastbox predates this
+change (e.g. a pinned PyPI wheel) keeps the old idle self-retire and has no clock
+correction. A missing/failed clock service refuses a skewed-clock job before engine
+execution. Older hosts omit the timestamp, so mixed-version deployments cannot claim
+clock correction until both host and guest have been upgraded.
 
 The rootfs stamp records `clock-sync` only for an image whose `/init` is byte-identical to a
 blastbox init (its sha256 is in `KNOWN_CLOCK_INITS`, `src/blastbox/host/rootfs_stamp.py`) and
