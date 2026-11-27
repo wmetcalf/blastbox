@@ -931,11 +931,14 @@ def _check_fc_jailer(host: HostView) -> Check:
         return Check("fc-jailer", Status.FAIL,
                      f"the jail helper runs firecracker {raw or 'of unknown version'}; need >= "
                      f"{minimum}", doc)
-    net_problem, net_text = _jail_net_offer(info, host.env)
+    net_problem, net_text, down = _jail_net_offer_branch(info, host.env)
     if net_problem:
+        # AB2 (marla round 11): a DOWN uplink is still listed in hello, so the runtime ADMITS
+        # the tier -- not a startup gate (fc-net then keeps its FAIL through _SKIP_ONLY).
         return Check("fc-jailer", Status.FAIL,
                      f"jail helper at {settings.socket_path} cannot serve this networked "
-                     f"Firecracker pool: {net_problem}", f"{doc}")
+                     f"Firecracker pool: {net_problem}", f"{doc}",
+                     {"admitted": True} if down else None)
     if not info.get("apparmor"):
         return Check("fc-jailer", Status.WARN,
                      f"jail helper at {settings.socket_path} (firecracker v{raw}) runs WITHOUT "
@@ -949,6 +952,14 @@ def _check_fc_jailer(host: HostView) -> Check:
 def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple[str, str]:
     """``(problem, summary)`` for the helper's net/1 offer against the uplinks this dispatcher's
     personalities use. ``summary`` is appended to fc-jailer's detail; ``problem`` fails it."""
+    problem, text, _down = _jail_net_offer_branch(info, env)
+    return problem, text
+
+
+def _jail_net_offer_branch(info: Mapping[str, object], env: Mapping[str, str]
+                           ) -> tuple[str, str, bool]:
+    """_jail_net_offer, plus WHICH branch fired: True only for a LISTED but DOWN uplink (F3d)
+    -- the one refusal select_snapshot_runtime does not make (it admits any listed uplink)."""
     from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
     from blastbox.host.runtime.fc_jail_helper import NET_FEATURE  # noqa: PLC0415
 
@@ -967,21 +978,21 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
     try:
         fc_net_uplinks(env)                        # validates BLASTBOX_FC_NET_UPLINK
     except ValueError as exc:
-        return str(exc), text
+        return str(exc), text, False
     wanted = _pool_uplinks(env)
     if not wanted:
-        return "", text
+        return "", text, False
     if NET_FEATURE not in feats:
         return (f"it does not offer {NET_FEATURE} (networked jails); the pool's uplinks "
-                f"{', '.join(wanted)} need a helper that does"), text
+                f"{', '.join(wanted)} need a helper that does"), text, False
     missing = [n for n in wanted if n not in offered]
     if missing:
         return (f"uplink(s) {', '.join(missing)} not declared on the helper (--uplink); "
-                f"it offers {', '.join(sorted(offered)) or 'none'}"), text
+                f"it offers {', '.join(sorted(offered)) or 'none'}"), text, False
     if info.get("identity") in _WEAK_IDENTITIES:
         # Ruling B (marla round 5): no uplink is offered, by design -- the warm tier serves
         # offline and egress runs cold. fc-net WARNs; this is not a refusal.
-        return "", text + f"; {_weak_note(info.get('identity'))}"
+        return "", text + f"; {_weak_note(info.get('identity'))}", False
     down = [n for n in wanted if offered[n].get("netns_ino") is None]
     if down:
         # Z8 (marla full sweep): the helper's own reason (a pool overlap, a failed sweep, a
@@ -993,8 +1004,8 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
             parts.append(f"uplink(s) {', '.join(bare)}: gateway netns absent or failed "
                          "verification (is the gateway container up and bound under "
                          "/run/netns?)")
-        return "; ".join(parts), text
-    return "", text
+        return "; ".join(parts), text, True
+    return "", text, False
 
 
 #: Host-firewall objects only a blastbox FC data plane would name: the gateway-side veth peers
@@ -1998,8 +2009,9 @@ _TIER_CHECKS = {
 #: Per-tier checks that are not startup gates (see _is_startup_gate) but are moot once the tier
 #: is skipped for another reason.
 _SOFT_CHECKS = {"firecracker": ("fc-net",), "gvisor": ("gvisor-rootfs",)}
-#: Soft checks that are moot ONLY when their tier is skipped, deferred or unselected -- never
-#: on an ADMITTED (warm) overflow tier, whose root-only gateway facts still stand (AA1).
+#: Soft checks that are moot ONLY when their tier is skipped (dropped at startup) or unselected
+#: -- never on an admitted or DEFERRED (admitted later) overflow tier, whose root-only gateway
+#: facts nothing re-judges (AA1, AB1).
 _SKIP_ONLY = frozenset({"fc-net"})
 
 
@@ -2020,6 +2032,8 @@ def _is_startup_gate(c: Check) -> bool:
     admitted and every spawn fails; a missing gVisor rootfs is booted anyway."""
     if c.name == "kvm":
         return c.detail.startswith(_KVM_MISSING)
+    if c.name == "fc-jailer" and (c.facts or {}).get("admitted"):
+        return False                 # AB2: a listed-but-down uplink; the tier is admitted
     if c.name == "runsc":
         # GvisorSnapshotBackend.available() asks only for the binary and `runsc help` listing
         # checkpoint/restore; a failing `runsc --version` alone does not keep the tier out.
@@ -2089,7 +2103,7 @@ def _downgrade_overflow(checks: list[Check], env: Mapping[str, str]) -> list[Che
     out = []
     for c in checks:
         tier = names.get(c.name)
-        if tier in deferred and c.status is Status.FAIL:
+        if tier in deferred and c.status is Status.FAIL and c.name not in _SKIP_ONLY:
             if (c.facts or {}).get("undecided"):
                 c = Check(c.name, Status.WARN,
                           f"{c.detail} -- {tier} is an overflow tier of this cascade: the "
