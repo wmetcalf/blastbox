@@ -28,6 +28,11 @@ import threading
 import time
 import uuid
 from pathlib import Path
+
+from blastbox.observability.metrics import (
+    FC_NET_BASE_MARKED_TOTAL,
+    FC_NET_BASE_UNMARKED_TOTAL,
+)
 from typing import Any, Callable
 
 from blastbox.worker.warm import AckCapability
@@ -183,6 +188,9 @@ class SnapshotSlotRuntime:
         else:
             self._manager.build()   # a manager without the seam (a test double)
         slot_id = str(uuid.uuid4())
+        # Ruling C: sequenced BEFORE the helper call, so a restore verified on an older gateway
+        # that completes late can never rewind a newer observation.
+        gen_seq = self._next_gen_seq()
         handle = self._manager.restore(slot_id)
         # The epoch of the artifact restore() ACTUALLY PINNED for this slot, read after the fact
         # from the manager. Sampling build_epoch beforehand answered "what is current now", and an
@@ -254,7 +262,7 @@ class SnapshotSlotRuntime:
         # The gateway generation the helper verified for THIS spawn is the current one (T2).
         spawned: Any = getattr(handle, "jail_net", None)
         if getattr(spawned, "uplink_gen", None) is not None:
-            self._current_gen[spawned.uplink] = spawned.uplink_gen
+            self._observe_gen(spawned.uplink, gen_seq, spawned.uplink_gen)
 
         _log.info("snapshot.spawn slot_id=%s workdir=%s", slot_id, slot_workdir)
         return Slot(
@@ -317,6 +325,7 @@ class SnapshotSlotRuntime:
                 recycles.pop(base, None)
                 if base in incapable:
                     incapable.discard(base)
+                    FC_NET_BASE_UNMARKED_TOTAL.inc()
                     _log.info("snapshot.net_base_capable_again base_gen=%s", base)
         return bool(handle.network_capable)
 
@@ -386,16 +395,18 @@ class SnapshotSlotRuntime:
             raise RuntimeError("slot was not restored on this pool's uplink")
         # Marked BEFORE the attempt: a failure part-way must not be retried on this slot.
         handle.net_evidence = {}
+        gen_seq = self._next_gen_seq()
         try:
             up = handle.proc.net_up()
         except Exception as exc:
             if getattr(exc, "code", None) == "uplink_replaced":
-                # The helper says which generation is current: every slot of another one is
+                # A gen mismatch names the current generation: every slot of another one is
                 # stale -- not advertised, recycled by maintain_idle without blame (S4, T2).
-                # An older helper names none: then nothing current is known until the next
-                # spawn reports it, and this slot's generation is surely not it.
+                # Without current_gen (this jail's veth vanished) only THIS slot is retired:
+                # net_evidence={} already makes it one-use, and _current_gen is untouched.
                 current = (getattr(exc, "info", None) or {}).get("current_gen")
-                self._current_gen[jnet.uplink] = current if current is not None else object()
+                if current is not None:
+                    self._observe_gen(jnet.uplink, gen_seq, current)
                 _log.warning("snapshot.uplink_replaced uplink=%s gen=%s current=%s: recycling "
                              "its slots", jnet.uplink, getattr(jnet, "uplink_gen", None), current)
             raise
@@ -457,31 +468,54 @@ class SnapshotSlotRuntime:
     NET_BASE_RECYCLES = 3
 
     def net_incapable_generations(self) -> "set[object]":
-        """Base generations marked net-incapable (for health/preflight)."""
+        """Base generations marked net-incapable (also counted: blastbox_fc_net_base_*_total)."""
         return set(self.__dict__.setdefault("_net_incapable", set()))
 
     def _gen_state(self) -> "tuple[dict[object, int], set[object]]":
         d = self.__dict__
         return d.setdefault("_net_base_recycles", {}), d.setdefault("_net_incapable", set())
 
-    @property
-    def _current_gen(self) -> "dict[str, object]":
-        """uplink -> the gateway generation the helper reported LAST (spawn replies, and the
-        current_gen of an uplink_replaced refusal). Not a denylist: a generation that becomes
-        current again is current again (T2)."""
-        return self.__dict__.setdefault("_current_gen_map", {})  # type: ignore[no-any-return]
+    def _gen_lock(self) -> threading.Lock:
+        return self.__dict__.setdefault("_gen_obs_lock", threading.Lock())  # type: ignore[no-any-return]
+
+    def _next_gen_seq(self) -> int:
+        """A monotonic sequence number, taken BEFORE each helper call that can report a gateway
+        generation (spawn, net_up): observations are ordered by when they STARTED (ruling C)."""
+        with self._gen_lock():
+            seq = int(self.__dict__.get("_gen_seq", 0)) + 1
+            self.__dict__["_gen_seq"] = seq
+        return seq
+
+    def _observe_gen(self, uplink: str, seq: int, gen: object) -> None:
+        """Record ``gen`` as ``uplink``'s current gateway generation unless a LATER-started
+        observation is already recorded. Not a denylist: a generation that becomes current
+        again is current again (T2)."""
+        with self._gen_lock():
+            seen: "dict[str, tuple[int, object]]" = self.__dict__.setdefault(
+                "_current_gen_map", {})
+            prev = seen.get(uplink)
+            if prev is None or seq > prev[0]:
+                seen[uplink] = (seq, gen)
+
+    def current_gen(self, uplink: str) -> object:
+        """The gateway generation the helper reported for ``uplink`` in the latest-STARTED
+        observation, or None."""
+        entry = self.__dict__.get("_current_gen_map", {}).get(uplink)
+        return entry[1] if entry is not None else None
 
     def _gateway_stale(self, handle: Any) -> bool:
         jnet = getattr(handle, "jail_net", None)
         gen = getattr(jnet, "uplink_gen", None)
-        current = self._current_gen.get(getattr(jnet, "uplink", ""))
+        current = self.current_gen(getattr(jnet, "uplink", ""))
         return gen is not None and current is not None and current != gen
 
     def _handle_net_usable(self, handle: Any) -> bool:
-        """Not of a net-incapable base, and its gateway generation is the current one."""
+        """Its gateway generation is the current one, and it is not of a net-incapable base --
+        unless its OWN probe succeeded: a base mark never hides a verified slot (U4)."""
         _, incapable = self._gen_state()
         base = getattr(handle, "net_base_gen", None)
-        if base is not None and base in incapable:
+        if (base is not None and base in incapable
+                and getattr(handle, "network_capable", None) is not True):
             return False
         return not self._gateway_stale(handle)
 
@@ -518,6 +552,8 @@ class SnapshotSlotRuntime:
                 return False
             recycles[base] = recycles.get(base, 0) + 1
             if recycles[base] > self.NET_BASE_RECYCLES:
+                if base not in incapable:
+                    FC_NET_BASE_MARKED_TOTAL.inc()
                 incapable.add(base)
                 _log.error("snapshot.net_base_incapable base_gen=%s: %d slots of this base never "
                            "answered the guest network probe; it serves OFFLINE jobs only "
@@ -804,6 +840,16 @@ def select_snapshot_runtime(
         return None
 
     uplink = str(getattr(cfg, "fc_net_uplink", "") or "")
+    if uplink and jail is not None and getattr(jail, "identity", None) == "inode":
+        # Ruling B (marla round 5): a host kernel with neither NS_GET_ID nor SO_NETNS_COOKIE
+        # (5.10 LTS) cannot tell a replacement gateway from the original, so the helper offers
+        # no uplink. The tier builds and serves OFFLINE; egress jobs take the cold path.
+        _log.warning("BLASTBOX_FC_NET_UPLINK=%s: the jail helper has only a weak netns "
+                     "identity (kernel lacks NS_GET_ID and SO_NETNS_COOKIE, needs >=5.14); "
+                     "the FC warm tier serves offline jobs only, egress runs cold", uplink)
+        import dataclasses
+        cfg = dataclasses.replace(cfg, fc_net_uplink="")  # type: ignore[type-var]
+        uplink = ""
     if uplink and jail is not None and not (
             getattr(jail, "supports_net", False) and uplink in getattr(jail, "uplinks", {})):
         # A networked pool the helper cannot serve: refuse the tier (DECIDED -- a restart of

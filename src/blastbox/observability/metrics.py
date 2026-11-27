@@ -69,6 +69,14 @@ POOL_SPAWN_CAPACITY_MISS_TOTAL = Counter(
 POOL_REAPS_TOTAL = Counter(
     "blastbox_pool_reaps_total", "Warm-pool slots reaped (disposed)"
 )
+FC_NET_BASE_MARKED_TOTAL = Counter(
+    "blastbox_fc_net_base_marked_total",
+    "FC snapshot bases marked net-incapable (their slots serve offline; egress goes cold)",
+)
+FC_NET_BASE_UNMARKED_TOTAL = Counter(
+    "blastbox_fc_net_base_unmarked_total",
+    "FC snapshot bases whose net-incapable mark lifted (a guest network probe succeeded)",
+)
 
 
 def record_pool_state(

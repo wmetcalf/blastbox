@@ -1845,12 +1845,6 @@ class WarmPool:
             idle = [s for s in self._slots.values() if s.state == SlotState.IDLE]
         return any(capable(s) for s in idle)
 
-    def net_health(self) -> "dict[str, Any]":
-        """Networked-pool health (net/1): base generations marked net-incapable (S3/T3)."""
-        marks = getattr(self._runtime, "net_incapable_generations", None)
-        gens = marks() if callable(marks) else set()
-        return {"net_incapable_generations": sorted(gens, key=repr)}
-
     def claim_networked(self, *, timeout_s: float, personality: Any) -> Slot | None:
         """claim() restricted to slots whose guest network helper answered (C2): an egress job
         must not be handed a slot it could only requeue. ``accept`` reads a cached flag only."""

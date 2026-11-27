@@ -99,7 +99,7 @@ def test_only_slots_of_a_non_current_gateway_are_stale(tmp_path):
         rt.configure_network(slots[0], TOR)
     assert not rt.slot_net_capable(slots[1])
     assert rt.maintain_idle(slots[1]) is False                  # recycled, no blame
-    rt._current_gen[NET.uplink] = 555                           # A is current again
+    rt._observe_gen(NET.uplink, rt._next_gen_seq(), 555)        # A is current again
     assert rt.slot_net_capable(slots[1])
 
 
@@ -185,11 +185,3 @@ def test_a_manager_without_pinned_epoch_never_marks_none(tmp_path):
         _run(pool)
     assert None not in rt.net_incapable_generations()
     assert rt.net_incapable_generations() == set()
-
-
-def test_the_pool_exposes_the_mark_for_health(tmp_path):
-    rt = _runtime(tmp_path, [])
-    _, incapable, *_ = rt._gen_state()
-    incapable.add(7)
-    pool = _pool(rt, 0)
-    assert pool.net_health() == {"net_incapable_generations": [7]}

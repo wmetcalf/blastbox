@@ -166,7 +166,9 @@ def test_a_replaced_gateway_invalidates_every_slot_of_its_generation(tmp_path):
         hd.jail_net = gen
 
     def net_up(jail_id):
-        raise JailError("uplink_replaced", "gateway gen 555 -> 556")
+        exc = JailError("uplink_replaced", "gateway gen 555 -> 556")
+        exc.info = {"current_gen": 556}       # round 5: only a gen mismatch names one
+        raise exc
     jail.net_up = net_up  # type: ignore[method-assign]
     rt = _runtime(tmp_path, handles)
     slots = [rt.spawn() for _ in handles]
