@@ -1184,7 +1184,10 @@ def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]") -> str:
         personalities = [p for name, p in parse_personalities(env).items() if name != "none"]
     except ValueError:
         return ""
-    if any(not warm_refusal(p, uplink) for p in personalities):
+    # AA4: an offline exit (none/drop) is never networked by the dispatcher, so it does not
+    # count as routing warm -- even though the guest helper accepts it.
+    if any(not warm_refusal(p, uplink) for p in personalities
+           if p.exit_driver not in ("none", "drop")):
         return ""
     named = [f"{p.name} ({warm_refusal(p, uplink)})" for p in personalities
              if fc_uplink(p) == uplink]
@@ -1262,10 +1265,12 @@ def _check_fc_net(host: HostView) -> Check | None:
         problem, _ = _jail_net_offer(info, host.env)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
+        if info.get("identity") in _WEAK_IDENTITIES:
+            # AA5: the weak identity first -- "add fc_uplink" cannot help on this host.
+            return Check("fc-net", Status.WARN, "; ".join(
+                n for n in (_weak_note(info.get("identity")), warm_note) if n), doc)
         if warm_note:
             return Check("fc-net", Status.WARN, warm_note, doc)
-        if info.get("identity") in _WEAK_IDENTITIES:
-            return Check("fc-net", Status.WARN, _weak_note(info.get("identity")), doc)
         return Check("fc-net", Status.WARN,
                      f"the jail helper offers {', '.join(wanted)}; the gateway netns, its "
                      "process, forwarding and the host firewall are checked by preflight run "
