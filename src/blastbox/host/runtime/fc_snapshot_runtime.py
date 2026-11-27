@@ -259,6 +259,7 @@ class SnapshotSlotRuntime:
         # The base generation this slot restored from: probe-failure evidence is per BASE (S3).
         with contextlib.suppress(Exception):
             handle.net_base_gen = _ack_gen  # type: ignore[attr-defined]
+        self._prune_base_state(_ack_gen)
         # The gateway generation the helper verified for THIS spawn is the current one (T2).
         spawned: Any = getattr(handle, "jail_net", None)
         if getattr(spawned, "uplink_gen", None) is not None:
@@ -475,12 +476,36 @@ class SnapshotSlotRuntime:
         d = self.__dict__
         return d.setdefault("_net_base_recycles", {}), d.setdefault("_net_incapable", set())
 
+    def _prune_base_state(self, new_base: object) -> None:
+        """Ruling H (marla round 6): forget the recycle counts and marks of bases no live slot
+        restores from any more (a rotation or invalidation rebuilt them away). A dropped mark
+        counts as unmarked, so marked_total - unmarked_total == marks held now."""
+        recycles, incapable = self._gen_state()
+        if not recycles and not incapable:
+            return
+        with self._lock:
+            live = {getattr(h, "net_base_gen", None) for h in self._handles.values()}
+        live.add(new_base)
+        for base in [b for b in recycles if b not in live]:
+            del recycles[base]
+        for base in [b for b in incapable if b not in live]:
+            incapable.discard(base)
+            FC_NET_BASE_UNMARKED_TOTAL.inc()
+            _log.info("snapshot.net_base_forgotten base_gen=%s: no live slot of it", base)
+
     def _gen_lock(self) -> threading.Lock:
         return self.__dict__.setdefault("_gen_obs_lock", threading.Lock())  # type: ignore[no-any-return]
 
     def _next_gen_seq(self) -> int:
         """A monotonic sequence number, taken BEFORE each helper call that can report a gateway
-        generation (spawn, net_up): observations are ordered by when they STARTED (ruling C)."""
+        generation (spawn, net_up): observations are ordered by when they STARTED (ruling C).
+
+        Accepted residual (ruling J): start order is not verification order. A restore that
+        started earlier but verified a replacement gateway later loses to a later-started
+        observation of the old one. The bound: it needs a gateway swap inside one restore's
+        pre-verify window, and costs one recycled valid slot plus one blame-free requeue
+        (uplink_replaced is stale: no net_setup_attempts charged); the next observation (the
+        stale slot's own refused net_up) heals it. Only a helper-side stamp could be exact."""
         with self._gen_lock():
             seq = int(self.__dict__.get("_gen_seq", 0)) + 1
             self.__dict__["_gen_seq"] = seq
