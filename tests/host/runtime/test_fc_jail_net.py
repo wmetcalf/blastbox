@@ -205,7 +205,7 @@ class NetEnv:
         netns_dir = tmp_path / "netns"
         netns_dir.mkdir()
         up = h.Uplink(name=UPLINK, netns=UPNS, kind="routed", max_jails=cfg_over.pop("max", 16),
-                      exit="tor")
+                      exit=cfg_over.pop("exit", "tor"))
         self.cfg = _cfg(tmp_path, uplinks=(up,), net_pool="10.250.0.0/28",
                         link_pool="10.251.0.0/28", **cfg_over)
         self.fake = FakeNet(netns_dir, self.cfg.ip, self.cfg.sysctl)
@@ -368,14 +368,14 @@ def test_uplink_cli_spec_is_parsed_strictly():
     {"net_pool": "not-a-net"},
 ])
 def test_pools_must_be_private_bounded_and_disjoint(tmp_path, over):
-    up = (h.Uplink(name=UPLINK, netns=UPNS, kind="routed", max_jails=16),)
+    up = (h.Uplink(name=UPLINK, netns=UPNS, kind="routed", max_jails=16, exit="tor"),)
     kw = {"uplinks": up, "net_pool": "10.250.0.0/16", "link_pool": "10.251.0.0/16", **over}
     with pytest.raises(ValueError):
         _cfg(tmp_path, **kw)
 
 
 def test_duplicate_uplinks_are_refused(tmp_path):
-    a = h.Uplink(name=UPLINK, netns=UPNS, kind="routed", max_jails=16)
+    a = h.Uplink(name=UPLINK, netns=UPNS, kind="routed", max_jails=16, exit="tor")
     b = h.Uplink(name=UPLINK, netns="other", kind="routed", max_jails=16)
     c = h.Uplink(name="other", netns=UPNS, kind="routed", max_jails=16)
     for ups in ((a, b), (a, c)):
@@ -483,7 +483,8 @@ def test_a_boot_jail_gets_only_its_tap_and_no_lease(net):
     jail, reply = net.spawn_boot()
     assert set(net.fake.links[f"bbfcj-{JID}"]) == {"tap0"}
     assert reply["net"] == {"uplink": UPLINK, "mac": h.GUEST_MAC, "guest_cidr": None,
-                            "gateway_ipv4": None, "uplink_addr": None, "uplink_gen": None}
+                            "gateway_ipv4": None, "uplink_addr": None, "uplink_gen": None,
+                            "uplink_exit": None}
     assert net.fake.links[UPNS] == {}
     jail.sealed = True
     with pytest.raises(h.HelperError) as exc:

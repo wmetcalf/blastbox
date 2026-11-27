@@ -382,6 +382,13 @@ declared here, by root, never by the dispatcher. A warm job runs on the uplink o
 personality's exit matches; a mismatch runs cold. On a node with a certificate, an `openvpn` /
 `wireguard` uplink needs the `credentials` grant for its warm jobs.
 
+**Upgrading the jail helper:** every `--uplink` now declares what its gateway IS with
+`exit=tor|openvpn|wireguard`. An `--uplink` without it is disabled (logged at ERROR, reported by
+hello, `uplinks.json` and preflight fc-net); offline jails keep running and dispatchers on that
+uplink run egress cold. Add `exit=` and restart the helper (this kills every live microVM;
+dispatchers rebuild their warm base). Choose `exit=` from the gateway container, never from the
+personalities' labels: a label that differs from it routes cold.
+
 **Migrating from fc-netd:** fc-netd (0.1.46+g8089a91) uses `10.250.0.0/16` on host taps. Keep the
 helper's `--net-pool` distinct while any fc-netd stack still runs (the default, `10.252.0.0/16`, is).
 A pool that overlaps a host route refuses networked jails only while the overlap exists: the host

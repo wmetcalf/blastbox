@@ -598,10 +598,17 @@ def parse_uplink(spec: str) -> Uplink:
             kw[field_name] = tuple(value.split("+"))
         else:
             kw[field_name] = value
-    if not kw.get("exit"):
-        raise ValueError(f"--uplink {name}: exit= is required (one of {', '.join(UPLINK_EXITS)}"
-                         "): the exit the gateway behind this uplink is")
+    # AD3-S (marla round 13): an ABSENT exit= (an --uplink from before exit= existed) disables
+    # ONLY that uplink -- see NO_EXIT. A present but empty or invalid one stays a parse refusal.
+    if "exit" in kw and kw["exit"] not in UPLINK_EXITS:
+        raise ValueError(f"--uplink {name}: exit must be one of {', '.join(UPLINK_EXITS)}")
     return Uplink(name=name, netns=path[len(prefix):], **kw)
+
+
+def no_exit_reason(name: str) -> str:
+    """Why an uplink declared without exit= serves no networked jail (AD3-S)."""
+    return (f"no exit= declared (--uplink {name}=/run/netns/<ns>,exit=tor|openvpn|wireguard); "
+            "networked jails on it refused, offline jails served")
 
 
 def _parse_pool(label: str, value: str) -> ipaddress.IPv4Network:
@@ -1420,6 +1427,9 @@ class Helper:
                 else IDENTITY_INODE)
         if self.identity == IDENTITY_INODE and cfg.uplinks:
             _log.warning("fc_jail.weak_identity %s", WEAK_IDENTITY)
+        for up in cfg.uplinks:
+            if not up.exit:
+                _log.error("fc_jail.uplink_disabled %s: %s", up.name, no_exit_reason(up.name))
         #: Ruling M: a pending identity is re-probed (one attempt, at most every
         #: _IDENTITY_REPROBE_S) on hello and on every spawn/net_up verification.
         self._probe: "Callable[[], str]" = lambda: probe_identity_method(attempts=1)
@@ -1866,6 +1876,8 @@ class Helper:
         """Re-verify, from the kernel, that the uplink's netns is a NETWORK namespace owned by
         the initial user namespace and is none of: the host's, the helper's own, a jail's.
         Returns its GENERATION (the namespace ID). Called at every networked spawn and net_up."""
+        if not up.exit:
+            raise HelperError("uplink_unavailable", f"{up.name}: {no_exit_reason(up.name)}")
         if reprobe:
             self._reprobe_identity()
         if self.identity == IDENTITY_PENDING:
@@ -2153,7 +2165,8 @@ class Helper:
         ident = self.identity          # ONE snapshot for the whole reply (ruling O)
         uplinks: dict[str, Any] = {}
         for up in self.cfg.uplinks:
-            bad = self._net_bad or self._uplink_bad.get(up.name, "")
+            bad = self._net_bad or self._uplink_bad.get(up.name, "") or (
+                "" if up.exit else no_exit_reason(up.name))
             if not bad and ident == IDENTITY_INODE:
                 bad = WEAK_IDENTITY
             elif not bad and ident == IDENTITY_PENDING:
@@ -2383,6 +2396,9 @@ class Helper:
                 # The gateway netns instance this jail's veth lives in (S4): a later
                 # `uplink_replaced` refusal invalidates every slot of this generation.
                 "uplink_gen": lease.uplink_ino if lease else None,
+                # AD1-S: what the gateway behind it IS, bound to that generation -- a helper
+                # restarted with a re-declared exit is seen at the next spawn, never stale.
+                "uplink_exit": lease.uplink.exit if lease else None,
             }
         return reply, ([listener_fd] if listener_fd is not None else [])
 
@@ -2728,13 +2744,14 @@ class Helper:
                 self._isolate_net(jail)
                 raise
             jail.net_state = "up"
-        evidence = {"uplink": jail.net, "kind": lease.uplink.kind, "netns_id": ino,
+        evidence = {"uplink": jail.net, "kind": lease.uplink.kind, "exit": lease.uplink.exit,
+                    "netns_id": ino,
                     "uplink_addr": lease.uplink_addr, "guest_cidr": lease.guest_cidr,
                     "gateway_ipv4": lease.gateway_ipv4, "jail_addr": lease.jail_addr}
         digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
         _log.info("fc_jail.net_up jail=%s uplink=%s guest=%s", jail.id, jail.net, lease.guest_cidr)
-        return {"uplink": jail.net, "netns_id": ino, "uplink_addr": lease.uplink_addr,
-                "state_digest": digest}, []
+        return {"uplink": jail.net, "exit": lease.uplink.exit, "netns_id": ino,
+                "uplink_addr": lease.uplink_addr, "state_digest": digest}, []
 
     def op_seal(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         jail = self._jail_of(owner, req["jail"])

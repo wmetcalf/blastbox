@@ -99,13 +99,13 @@ def test_an_uplink_may_allow_exact_private_prefixes_only(net):
             h.parse_uplink(bad)
     with pytest.raises(ValueError, match="overlap"):
         h.HelperConfig(**{**net.cfg.__dict__, "uplinks": (
-            h.Uplink(name=UPLINK, netns=UPNS, allow=("10.250.0.4/30",)),)})
+            h.Uplink(name=UPLINK, netns=UPNS, allow=("10.250.0.4/30",), exit="tor"),)})
 
 
 def test_an_allowed_prefix_is_routed_to_the_gateway_the_rest_stays_blackholed(tmp_path):
     e = NetEnv(tmp_path)
     try:
-        up = h.Uplink(name=UPLINK, netns=UPNS, allow=("10.20.0.0/16",))
+        up = h.Uplink(name=UPLINK, netns=UPNS, allow=("10.20.0.0/16",), exit="tor")
         e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
         e.helper._uplinks = {UPLINK: up}
         e.gen()
@@ -276,7 +276,7 @@ def test_the_helper_publishes_a_root_readable_uplink_map(net, tmp_path):
 def test_an_allow_equal_to_a_blackhole_or_listed_twice_still_opens(tmp_path, allow):
     """N1: the allowed route must REPLACE its blackhole, not be added over it (EEXIST), and a
     duplicate must not be added twice -- either would fail every net_up."""
-    up = h.Uplink(name=UPLINK, netns=UPNS, allow=allow)
+    up = h.Uplink(name=UPLINK, netns=UPNS, allow=allow, exit="tor")
     assert len(up.allow) == len(set(allow))
     e = NetEnv(tmp_path)
     try:
@@ -369,7 +369,7 @@ def test_the_first_use_gateway_check_runs_outside_the_global_lock(net):
 # --------------------------------------------------------------------------- round 3
 def _cfg_with(net, *allow):
     return h.HelperConfig(**{**net.cfg.__dict__, "uplinks": (
-        h.Uplink(name=UPLINK, netns=UPNS, allow=tuple(allow)),)})
+        h.Uplink(name=UPLINK, netns=UPNS, allow=tuple(allow), exit="tor"),)})
 
 
 @pytest.mark.parametrize("which", ["net", "link"])
@@ -391,7 +391,7 @@ def test_an_allow_overlapping_a_lease_pool_in_any_way_is_refused(net, allow):
 def test_pool_blackholes_are_never_skipped_whatever_allow_says(net):
     """Defence in depth: even an Uplink built around the config check cannot lift a pool's
     blackhole -- only RFC1918 JAIL_BLACKHOLES entries may be replaced by an allow."""
-    up = h.Uplink(name=UPLINK, netns=UPNS)
+    up = h.Uplink(name=UPLINK, netns=UPNS, exit="tor")
     object.__setattr__(up, "allow", (net.cfg.net_pool, net.cfg.link_pool, "169.254.0.0/16"))
     lease = net.helper._allocate_lease(up, 555)
     holes = {a[-1] for a in h.net_plumb_argvs(net.cfg, "bbfcj-x", 1, lease) if "blackhole" in a}
@@ -487,7 +487,7 @@ def test_a_pool_equal_to_a_reserved_block_is_blackholed_once(tmp_path, pool):
 
 
 def test_a_pool_blackhole_survives_a_bypassed_allow_equal_to_it(net):
-    up = h.Uplink(name=UPLINK, netns=UPNS)
+    up = h.Uplink(name=UPLINK, netns=UPNS, exit="tor")
     cfg = h.HelperConfig(**{**net.cfg.__dict__, "net_pool": "192.168.0.0/16"})
     object.__setattr__(up, "allow", ("192.168.0.0/16",))
     lease = net.helper._allocate_lease(up, 555)
@@ -554,7 +554,7 @@ def test_the_cross_dispatcher_total_cap_is_enforced(tmp_path):
     e = NetEnv(tmp_path, max=2)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
-        up = h.Uplink(name=UPLINK, netns=UPNS, max_jails=2, total_max=2)
+        up = h.Uplink(name=UPLINK, netns=UPNS, max_jails=2, total_max=2, exit="tor")
         e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
         e.helper._uplinks = {UPLINK: up}
         e.gen()
@@ -621,7 +621,7 @@ def test_an_address_that_appears_after_startup_is_blackholed_at_net_up(net):
 def test_an_allow_equal_to_or_containing_a_host_address_never_opens_it(tmp_path, allow, caplog):
     """R6 / DQ2: the host blackhole wins -- the allow route is skipped with an error naming it;
     never EEXIST, never a path to the host."""
-    up = h.Uplink(name=UPLINK, netns=UPNS, allow=(allow,))
+    up = h.Uplink(name=UPLINK, netns=UPNS, allow=(allow,), exit="tor")
     e = NetEnv(tmp_path)
     try:
         e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
@@ -645,7 +645,7 @@ def test_an_allow_equal_to_or_containing_a_host_address_never_opens_it(tmp_path,
 def test_an_allow_whose_host_address_appears_late_is_still_closed(tmp_path):
     """An allow=192.168.0.0/16 lifts that block's blackhole at spawn; a host address inside it
     appearing before net_up puts the block's blackhole back instead of routing it."""
-    up = h.Uplink(name=UPLINK, netns=UPNS, allow=("192.168.0.0/16",))
+    up = h.Uplink(name=UPLINK, netns=UPNS, allow=("192.168.0.0/16",), exit="tor")
     e = NetEnv(tmp_path)
     try:
         e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})

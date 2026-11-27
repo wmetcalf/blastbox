@@ -28,8 +28,7 @@ def test_an_uplink_declares_its_gateways_exit(exit_):
     assert up.exit == exit_
 
 
-@pytest.mark.parametrize("spec", ["mailvpn=/run/netns/bbgw-mailvpn",              # absent
-                                  "mailvpn=/run/netns/bbgw-mailvpn,exit=direct",
+@pytest.mark.parametrize("spec", ["mailvpn=/run/netns/bbgw-mailvpn,exit=direct",
                                   "mailvpn=/run/netns/bbgw-mailvpn,exit=",
                                   "mailvpn=/run/netns/bbgw-mailvpn,exit=tor,exit=tor"])
 def test_an_uplink_without_a_valid_exit_is_refused(spec):
@@ -158,3 +157,65 @@ def test_fake_fc_exits_when_its_lifetime_pipe_closes(tmp_path):
     time.sleep(0.3)
     p.stdin.close()                       # what the test process's exit does
     assert p.wait(5) == 0
+
+
+
+# --- AD3-S (marla round 13): an ABSENT exit= disables only that uplink ------------------------
+def test_an_absent_exit_parses_and_disables_only_that_uplink():
+    assert h.parse_uplink("legacy=/run/netns/bbgw-legacy").exit == ""
+    args = h.parse_args(["--socket", "/run/x/h.sock", "--socket-group", "0", "--allow-uid",
+                         "10001", "--firecracker", "/fc", "--jailer", "/j",
+                         "--uplink", "mailtor=/run/netns/bbgw-mailtor,exit=tor",
+                         "--uplink", "legacy=/run/netns/bbgw-legacy"])
+    assert [(u.name, u.exit) for u in args.uplinks] == [("mailtor", "tor"), ("legacy", "")]
+
+
+@pytest.mark.parametrize("bad", ["exit=direct", "exit=", "exit=tor,exit=tor"])
+def test_a_present_but_invalid_exit_stays_fatal(bad):
+    with pytest.raises(ValueError):
+        h.parse_uplink(f"legacy=/run/netns/bbgw-legacy,{bad}")
+
+
+def test_an_exitless_uplink_refuses_networked_jails_and_serves_offline_ones(tmp_path, caplog):
+    caplog.set_level(logging.ERROR)
+    env = NetEnv(tmp_path, exit="")
+    assert any("uplink_disabled" in r.getMessage() and "no exit= declared" in r.getMessage()
+               for r in caplog.records)
+    env.gen()
+    assert _code(lambda: env.spawn_restore()) == "uplink_unavailable"
+    hello, _ = env.helper.op_hello(env.owner, {"op": "hello"}, [])
+    entry = hello["uplinks"][UPLINK]
+    assert entry["exit"] == "" and "no exit= declared" in entry["error"]
+    env.helper.write_uplink_map(env.tmp / "map.json")
+    assert json.loads((env.tmp / "map.json").read_text())["uplinks"][UPLINK]["exit"] == ""
+    env.gen(net=None)
+    jail, _ = env.spawn_restore(jail_id="0ff1ce00-0000-4000-8000-000000000001", net=None)
+    assert jail.net_lease is None                          # offline jails keep running
+
+
+# --- AD1-S: the exit travels with the gateway generation -------------------------------------
+def test_the_spawn_and_net_up_replies_carry_the_leases_exit(net):
+    net.gen()
+    jail, reply = net.spawn_restore()
+    assert reply["net"]["uplink_exit"] == "tor"
+    jail.sealed = True
+    up, _ = net.helper.op_net_up(net.owner, {"op": "net_up", "jail": jail.id}, [])
+    assert up["exit"] == "tor"
+
+
+def test_the_net_up_evidence_digest_covers_the_exit(net, monkeypatch):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    jail.sealed = True
+    a, _ = net.helper.op_net_up(net.owner, {"op": "net_up", "jail": jail.id}, [])
+    seen = []
+    real = h.hashlib.sha256
+
+    def spy(data=b""):
+        seen.append(data)
+        return real(data)
+    monkeypatch.setattr(h.hashlib, "sha256", spy)
+    jail2, _ = net.spawn_restore(jail_id="0ff1ce00-0000-4000-8000-000000000002")
+    jail2.sealed = True
+    net.helper.op_net_up(net.owner, {"op": "net_up", "jail": jail2.id}, [])
+    assert any(b'"exit": "tor"' in d for d in seen)
