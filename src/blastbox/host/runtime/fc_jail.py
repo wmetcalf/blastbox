@@ -103,8 +103,8 @@ class JailNet:
     guest_cidr: "str | None"
     gateway_ipv4: "str | None"
     uplink_addr: "str | None"
-    #: The gateway netns generation (its inode) this jail was spawned against; None from a
-    #: helper that predates it.
+    #: The gateway netns generation (its namespace ID, cookie, or inode only under the helper's
+    #: ``identity=inode``) this jail was spawned against; None from a helper that predates it.
     uplink_gen: "int | None" = None
 
     @classmethod
@@ -401,7 +401,7 @@ class JailClient:
 
     def net_up(self, jail_id: str) -> "dict[str, Any]":
         """Open a SEALED networked jail's path to its uplink; returns the Safety Label evidence
-        (uplink, gateway netns inode, uplink address, state digest)."""
+        (uplink, gateway netns generation, uplink address, state digest)."""
         reply = self.call("net_up", jail=jail_id)[0]
         return {k: reply.get(k) for k in ("uplink", "netns_id", "uplink_addr", "state_digest")}
 

@@ -378,16 +378,17 @@ declared** on the helper's command line. Design: `docs/design/fc-network-through
 ```
 
 `exit=` (required: `tor`, `openvpn` or `wireguard`) is what the gateway behind the uplink IS --
-declared here, by root, never by the dispatcher. A warm job runs on the uplink only when its
-personality's exit matches; a mismatch runs cold. On a node with a certificate, an `openvpn` /
-`wireguard` uplink needs the `credentials` grant for its warm jobs.
+declared here, by root, never by the dispatcher. With the networked dispatcher (PR 5), a warm job
+runs on the uplink only when its personality's exit matches; a mismatch runs cold. On a node with a
+certificate, an `openvpn` / `wireguard` uplink needs the `credentials` grant for its warm jobs.
 
 **Upgrading the jail helper:** every `--uplink` now declares what its gateway IS with
 `exit=tor|openvpn|wireguard`. An `--uplink` without it is disabled (logged at ERROR, reported by
-hello, `uplinks.json` and preflight fc-net); offline jails keep running and dispatchers on that
-uplink run egress cold. Add `exit=` and restart the helper (this kills every live microVM;
-dispatchers rebuild their warm base). Choose `exit=` from the gateway container, never from the
-personalities' labels: a label that differs from it routes cold.
+hello, `uplinks.json` and the PR 4 preflight's fc-net check); offline jails keep running and
+dispatchers on that uplink run egress cold. Add `exit=` and restart the helper (this kills every
+live microVM); with the networked dispatcher (PR 5), each dispatcher re-admits the uplink at the base
+rebuild that restart forces, so no dispatcher restart is needed. Choose `exit=` from the gateway
+container, never from the personalities' labels: a label that differs from it routes cold.
 
 **Migrating from fc-netd:** fc-netd (0.1.46+g8089a91) uses `10.250.0.0/16` on host taps. Keep the
 helper's `--net-pool` distinct while any fc-netd stack still runs (the default, `10.252.0.0/16`, is).
@@ -406,28 +407,34 @@ forwarding off until the dispatcher's `net_up` (accepted only after `seal`). In 
 adds only the peer's /31 address, brings it up, and adds the route to that jail's /30.
 
 - Before forwarding is turned on, every networked jail netns gets **blackhole routes** for both
-  lease pools (the other jails), every IPv4 address on the host's own interfaces (/32, read at
-  helper start and RE-READ at every spawn and net_up, so a DHCP or late docker-bridge address is
+  lease pools (the other jails), every local and broadcast destination of the host's local routing
+  table (`ip -4 route show table local`: interface addresses, subnet broadcasts, lo prefixes, AnyIP
+  routes; 127/8 is blackholed whole), read with the address list at helper start and RE-READ at
+  every spawn and net_up, so a DHCP or late docker-bridge address is
   covered for jails that reach net_up after it appears; an unreadable list refuses only that
   spawn/net_up and clears on the next good read; the unit orders the helper after
-  `network-online.target`), 169.254/16, 127/8, 0/8, 100.64/10, 224/4, 198.18/15, 240/4 and RFC1918: sibling,
+  `network-online.target`), 169.254/16, Azure's WireServer 168.63.129.16, 127/8, 0/8, 100.64/10, 224/4,
+  198.18/15, 240/4 and RFC1918: sibling,
   host and metadata isolation is the helper's guarantee, not the gateway image's. An uplink whose
   upstream is legitimately RFC1918 names EXACT prefixes with `allow=10.20.0.0/16+192.168.5.0/24`
-  (an allow equal to or containing a host address is skipped, with an error naming it -- the host
-  blackhole always wins; root config only; canonicalised; refused if it overlaps a lease pool in any way, or is not inside
+  (an allow overlapping a host address or a local-table `local` entry is skipped, with an error
+  naming it -- the host blackhole always wins; an allow that merely contains a host subnet
+  broadcast stays routed, with that /32 blackholed; root config only; canonicalised; refused if it overlaps a lease pool in any way, or is not inside
   RFC1918); those are routed to its gateway. The pool and non-RFC1918 blackholes are never lifted.
 - `max` is per dispatcher (one stack cannot starve another), `total` (default 4 x `max`) across all
   of them; hitting either fails the spawn with `exhausted` and logs an error naming the knob.
 - The helper writes `<socket>.uplinks.json` (e.g. `helper.sock.uplinks.json`, root:<socket
   group> 0640) next to its socket -- named per socket, so helpers sharing a directory never touch
   each other's: the uplink names,
-  netns names, kinds and caps, for a root `blastbox preflight` (the helper never answers root).
+  netns names, kinds and caps, for a root `blastbox preflight` (PR 4; the helper never answers root).
 - The uplink netns name must start with a letter (iproute2 reads an all-digit `netns` as a PID).
 - The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
   user namespace; not the host's, the helper's, the calling dispatcher's or a jail's). The first
   time a gateway netns instance is used (by namespace ID: NS_GET_ID, else SO_NETNS_COOKIE; a
-  kernel with neither, 5.10 LTS, offers no uplink and preflight fc-net WARNs; a probe with no
-  definite answer at startup is `pending`: re-probed lazily, no uplink offered meanwhile), its orphan peers are swept and its routes are
+  kernel with neither, 5.10 LTS, offers no uplink and (PR 4) preflight fc-net WARNs; a probe with no
+  definite answer at startup is `pending`: re-probed lazily by the helper, no uplink offered
+  meanwhile; a running networked dispatcher (PR 5) re-decides at its next base rebuild -- restart it
+  to re-decide now), its orphan peers are swept and its routes are
   checked against the pools: a route INSIDE a pool, or a kernel (connected, `proto kernel`) subnet
   overlapping one, is a conflict; supernets (OpenVPN `def1` 0.0.0.0/1 + 128.0.0.0/1, a pushed
   10.0.0.0/8, wg-quick's `10.0.0.0/8 dev wg0`, tun2socks' `0.0.0.0/1 dev tun0`) are not. An uplink
