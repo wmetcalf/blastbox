@@ -1998,6 +1998,9 @@ _TIER_CHECKS = {
 #: Per-tier checks that are not startup gates (see _is_startup_gate) but are moot once the tier
 #: is skipped for another reason.
 _SOFT_CHECKS = {"firecracker": ("fc-net",), "gvisor": ("gvisor-rootfs",)}
+#: Soft checks that are moot ONLY when their tier is skipped, deferred or unselected -- never
+#: on an ADMITTED (warm) overflow tier, whose root-only gateway facts still stand (AA1).
+_SKIP_ONLY = frozenset({"fc-net"})
 
 
 def _overflow_only_tiers(env: Mapping[str, str]) -> set[str]:
@@ -2103,12 +2106,13 @@ def _downgrade_overflow(checks: list[Check], env: Mapping[str, str]) -> list[Che
             c = Check(c.name, Status.WARN,
                       f"{c.detail} -- {tier} is an overflow tier of this cascade, so the "
                       "dispatcher skips it at startup and runs without it", c.doc)
-        elif tier in overflow and c.status is Status.FAIL and (c.facts or {}).get("admitted"):
+        elif (tier in overflow and c.status is Status.FAIL and (c.facts or {}).get("admitted")
+              and c.name not in _SKIP_ONLY):
             c = Check(c.name, Status.WARN,
                       f"{c.detail} -- {tier} is an overflow tier of this cascade, and its "
                       "selector does not run this probe, so the dispatcher still admits it",
                       c.doc, c.facts)
-        elif tier in warm and c.status is Status.FAIL:
+        elif tier in warm and c.status is Status.FAIL and c.name not in _SKIP_ONLY:
             # Admitted, but its warm base never builds: the cascade never spawns there and
             # serves on the other tiers.
             c = Check(c.name, Status.WARN,
