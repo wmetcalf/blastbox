@@ -54,6 +54,8 @@ class FakeNet:
     host_routes: "list[dict]" = field(default_factory=list)
     #: ``ip -j -4 addr show`` in the host netns (what the helper blackholes per jail)
     host_addrs: "list[dict]" = field(default_factory=list)
+    #: ``ip -j -4 route show table local`` in the host netns (AG2: blackholed too)
+    host_local: "list[dict]" = field(default_factory=list)
     #: routes INSIDE a named netns (``ip -n <ns> -j -4 route show table all``)
     ns_routes: "dict[str, list[dict]]" = field(default_factory=dict)
 
@@ -101,6 +103,8 @@ class FakeNet:
         if a[1:3] == ["-j", "-4"]:
             if "addr" in a:
                 return 0, json.dumps(self.host_addrs).encode()
+            if a[-2:] == ["table", "local"]:
+                return 0, json.dumps(self.host_local).encode()
             return 0, json.dumps(self.host_routes).encode()
         assert a[1] == "-n", a
         ns, rest = a[2], a[3:]
@@ -891,24 +895,30 @@ def _isolation_runner() -> "list[str] | None":
     if bwrap and subprocess.run([bwrap, *_BWRAP, "true"], capture_output=True,
                                 timeout=30).returncode == 0:
         return [bwrap, *_BWRAP]
-    if os.geteuid() == 0 and os.environ.get("BLASTBOX_FC_NET_ROOT_TESTS") == "1":
-        return []
+    unshare = shutil.which("unshare")
+    if unshare and os.geteuid() == 0 and os.environ.get("BLASTBOX_FC_NET_ROOT_TESTS") == "1":
+        # A private netns even as root: the probe reshapes its own netns as the "host" (AG2).
+        return [unshare, "--net", "--"]
     return None
 
 
 def test_a_real_netns_pair_isolates_the_guest_after_net_up(tmp_path):
     """Z7 (marla full sweep): the helper's OWN argvs -- plumb, then net_up -- on a real
     kernel. Every must-drop destination (siblings, metadata, RFC1918, CGNAT, multicast,
-    198.18, 240/4, loopback, a host /32) is unreachable, the positive control routes via the
-    uplink, ip_forward is 1, strict rp_filter/no IPv6 hold, and teardown leaves no peer.
-    Mutation gate: _jail_blackholes -> [] (or pools only) turns it red."""
+    198.18, 240/4, loopback, a host /32, Azure's WireServer) is unreachable, the positive
+    control routes via the uplink, ip_forward is 1, strict rp_filter/no IPv6 hold, and teardown
+    leaves no peer. AG2 (full2): the probe's netns plays the host -- a subnet broadcast (also
+    one inside an allow), a lo /24, an AnyIP local route and an AnyIP SUPERNET of an allow all
+    drop, read by the helper's REAL host read, while the allow's own target routes. Mutation
+    gate: _jail_blackholes -> [] (or pools only), no table-local read, or overlaps -> subnet_of
+    turns it red."""
     runner = _isolation_runner()
     if runner is None:
         pytest.skip("needs bwrap with user namespaces, or root + BLASTBOX_FC_NET_ROOT_TESTS=1")
     root = Path(__file__).resolve().parents[3]
     env = {**os.environ, "PYTHONPATH": f"{root / 'src'}:{root}", "PYTHONDONTWRITEBYTECODE": "1",
-           "TMPDIR": str(tmp_path)}
-    if runner:
+           "TMPDIR": str(tmp_path), "BLASTBOX_ISOLATION_PRIVATE_NETNS": "1"}
+    if runner and "bwrap" in Path(runner[0]).name:
         runner = [*runner, "--bind", str(tmp_path), str(tmp_path)]
     got = subprocess.run([*runner, sys.executable, str(_ISOLATION_PROBE)], env=env,
                          capture_output=True, timeout=120)

@@ -1,0 +1,168 @@
+"""net/1 helper: marla full2 fixes (AG2 local routing table, AG5 Azure WireServer)."""
+from __future__ import annotations
+
+import ipaddress
+import subprocess
+
+
+from blastbox.host.runtime import fc_jail_helper as h
+
+from .test_fc_jail_net import JID, UPLINK, UPNS, NetEnv
+from .test_fc_jail_net_hardening import _route
+
+#: The host of the real-kernel judge run: 10.20.1.15/16 on eth0, lo 192.0.2.1/24, AnyIP
+#: ``local 198.51.100.0/24`` and ``local 10.40.0.0/16`` on lo.
+HOST_ADDRS = [
+    {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"},
+                                   {"family": "inet", "local": "192.0.2.1"}]},
+    {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "10.20.1.15"}]},
+]
+HOST_LOCAL = [
+    {"type": "local", "dst": "127.0.0.0/8", "dev": "lo"},
+    {"type": "local", "dst": "127.0.0.1", "dev": "lo"},
+    {"type": "broadcast", "dst": "127.255.255.255", "dev": "lo"},
+    {"type": "local", "dst": "192.0.2.0/24", "dev": "lo"},
+    {"type": "local", "dst": "198.51.100.0/24", "dev": "lo"},
+    {"type": "local", "dst": "10.40.0.0/16", "dev": "lo"},
+    {"type": "local", "dst": "10.20.1.15", "dev": "eth0"},
+    {"type": "broadcast", "dst": "10.20.255.255", "dev": "eth0"},
+    {"type": "broadcast", "dst": "203.0.113.255", "dev": "eth1"},
+    {"type": "unicast", "dst": "10.99.0.0/16", "dev": "eth0"},      # not local delivery
+]
+
+
+def _env(tmp_path, *allow):
+    up = h.Uplink(name=UPLINK, netns=UPNS, allow=tuple(allow), exit="tor")
+    e = NetEnv(tmp_path)
+    e.helper.cfg = h.HelperConfig(**{**e.cfg.__dict__, "uplinks": (up,)})
+    e.helper._uplinks = {UPLINK: up}
+    e.fake.host_addrs = HOST_ADDRS
+    e.fake.host_local = HOST_LOCAL
+    return e
+
+
+def _up_jail(e):
+    e.gen()
+    jail, _ = e.spawn_restore()
+    jail.sealed = True
+    e.helper.op_net_up(e.owner, {"op": "net_up", "jail": JID}, [])
+    return jail
+
+
+def _mk(tmp_path, n, *allow):
+    d = tmp_path / f"e{n}"
+    d.mkdir()
+    return _env(d, *allow)
+
+
+def test_every_local_and_broadcast_destination_is_blackholed(tmp_path):
+    """AG2: the kernel delivers locally every local/broadcast entry of table local -- subnet
+    broadcasts, lo prefixes and AnyIP routes, not just interface addresses."""
+    e = _mk(tmp_path, 0)
+    try:
+        jail = _up_jail(e)
+        for p in ("10.20.255.255/32", "203.0.113.255/32", "192.0.2.0/24", "198.51.100.0/24",
+                  "10.40.0.0/16", "10.20.1.15/32"):
+            assert p in jail.net_holes, p
+        assert not any(ipaddress.IPv4Network(p).subnet_of(ipaddress.IPv4Network("127.0.0.0/8"))
+                       and p != "127.0.0.0/8" for p in jail.net_holes)
+        assert "10.99.0.0/16" not in jail.net_holes
+        ns = f"bbfcj-{JID}"
+        for ip in ("203.0.113.255", "192.0.2.77", "198.51.100.7", "10.40.200.1"):
+            assert _route(e.fake, ns, ip) == "blackhole", ip
+        assert _route(e.fake, ns, "8.8.8.8") == "default"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_an_allow_overlapping_a_local_supernet_is_skipped(tmp_path, caplog):
+    """AG2: an AnyIP ``local 10.40.0.0/16`` that is a SUPERNET of allow=10.40.128.0/17 -- with
+    subnet_of the /17 route beat the /16 blackhole by LPM and the guest reached the host."""
+    e = _mk(tmp_path, 1, "10.40.128.0/17", "172.20.0.0/16")
+    try:
+        _up_jail(e)
+        ns = f"bbfcj-{JID}"
+        assert _route(e.fake, ns, "10.40.200.1") == "blackhole"
+        assert _route(e.fake, ns, "172.20.0.9") == "via"                 # unrelated: kept
+        assert "10.40.128.0/17" in caplog.text
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_an_allow_holding_a_broadcast_stays_routed_with_the_broadcast_blackholed(tmp_path):
+    """AG2: allow=10.20.128.0/17 holds the host subnet broadcast 10.20.255.255. Skipping the
+    allow for it would cut the allow's own target; the /32 blackhole already wins by LPM."""
+    e = _mk(tmp_path, 2, "10.20.128.0/17")
+    try:
+        _up_jail(e)
+        ns = f"bbfcj-{JID}"
+        assert _route(e.fake, ns, "10.20.200.10") == "via"
+        assert _route(e.fake, ns, "10.20.255.255") == "blackhole"
+        assert _route(e.fake, ns, "10.20.1.15") == "blackhole"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_effective_allow_matches_by_overlap_but_never_for_a_contained_broadcast():
+    up = h.Uplink(name="t", netns="bbgw-t", exit="tor",
+                  allow=("10.40.128.0/17", "10.20.128.0/17", "172.20.0.0/16",
+                         "10.20.255.255/32"))
+    host = ("10.20.1.15/32", h.HostBroadcast("10.20.255.255/32"), "10.40.0.0/16")
+    assert h.effective_allow(up, host) == ("10.20.128.0/17", "172.20.0.0/16")
+
+
+def test_a_failed_local_table_read_refuses_that_op_only(tmp_path):
+    """AG2: same S2 semantics as the address dump -- refused once, never latched."""
+    e = _mk(tmp_path, 3)
+    try:
+        real = e.fake.run
+        fails = {"n": 1}
+
+        def run(argv, **kw):
+            if "local" in argv and "-n" not in argv and fails["n"]:
+                fails["n"] -= 1
+                raise subprocess.TimeoutExpired(argv, 10)
+            return real(argv, **kw)
+        e.helper._run = run
+        assert e.helper.read_host_addresses() is False
+        assert e.helper._host_blackholes == ()               # nothing half-published
+        assert e.helper.read_host_addresses() is True
+        assert "10.40.0.0/16" in e.helper._host_blackholes
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_the_local_table_is_read_under_the_host_read_lock(tmp_path):
+    e = _mk(tmp_path, 4)
+    held = []
+    real = e.fake.run
+
+    def run(argv, **kw):
+        if "local" in argv and "-n" not in argv:
+            held.append(e.helper._host_read_lock.locked())
+        return real(argv, **kw)
+    e.helper._run = run
+    assert e.helper.read_host_addresses()
+    assert held == [True]
+
+
+def test_azure_wireserver_is_blackholed_in_every_networked_jail(tmp_path):
+    """AG5: 168.63.129.16 is not link-local; a gateway forwarding in the clear reached it."""
+    assert "168.63.129.16/32" in h.JAIL_BLACKHOLES
+    e = _mk(tmp_path, 5)
+    try:
+        jail = _up_jail(e)
+        assert "168.63.129.16/32" in jail.net_holes
+        assert _route(e.fake, f"bbfcj-{JID}", "168.63.129.16") == "blackhole"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)

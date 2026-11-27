@@ -69,7 +69,8 @@ def _hold(helper, which):
     parked, go = threading.Event(), threading.Event()
 
     def run(argv, **kw):
-        if which in argv and "-n" not in argv and "show" in argv and not parked.is_set():
+        if (which in argv and "-n" not in argv and "show" in argv and not parked.is_set()
+                and (which != "route" or "all" in argv)):
             parked.set()
             go.wait(10)
         return real(argv, **kw)

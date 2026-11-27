@@ -28,7 +28,7 @@ def test_aa6_a_down_gateway_is_reported_as_one_not_as_a_stale_host_read(tmp_path
     once = {"n": 0}
 
     def run(argv, **kw):
-        if "route" in argv and "table" in argv and "-n" not in argv and once["n"] == 0:
+        if "route" in argv and "all" in argv and "-n" not in argv and once["n"] == 0:
             once["n"] = 1
             raise subprocess.TimeoutExpired(argv, 10)
         return real(argv, **kw)
@@ -59,7 +59,7 @@ def test_aa7_z3_hello_names_a_failed_host_route_read(tmp_path):     # z3_hello_n
     real = net.helper._run
 
     def run(argv, **kw):
-        if "route" in argv and "table" in argv and "-n" not in argv:
+        if "route" in argv and "all" in argv and "-n" not in argv:
             raise subprocess.TimeoutExpired(argv, 10)
         return real(argv, **kw)
     net.helper._run = run
@@ -111,7 +111,8 @@ def _park_first_read(helper, which, *, fail=False):
     parked, go, state = threading.Event(), threading.Event(), {"first": True}
 
     def run(argv, **kw):
-        if which in argv and "-n" not in argv and "show" in argv and state["first"]:
+        if (which in argv and "-n" not in argv and "show" in argv and state["first"]
+                and (which != "route" or "all" in argv)):
             state["first"] = False
             parked.set()
             assert go.wait(10)

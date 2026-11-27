@@ -493,20 +493,24 @@ SYSCTL_SETTING_RE = re.compile(r"net\.ipv[46]\.(conf\.(all|default|tap0|up0)\.)?
                                r"[a-z0-9_]+=[01]")
 #: Blackholed in EVERY networked jail netns before forwarding is turned on (plus both lease
 #: pools: the other jails). Sibling, host and metadata isolation is therefore the helper's
-#: guarantee, whatever the gateway image does: link-local/metadata, loopback, "this network",
-#: CGNAT, multicast and RFC1918 (a gateway's docker bridge reaches host services). The
+#: guarantee, whatever the gateway image does: link-local/metadata (and Azure's WireServer,
+#: 168.63.129.16, which is not link-local), loopback, "this network", CGNAT, multicast and
+#: RFC1918 (a gateway's docker bridge reaches host services). Every local and broadcast
+#: destination of the host's local routing table is blackholed too (see _jail_blackholes). The
 #: connected /30 and /31 are more specific, so the jail's own lease still works; an uplink may
 #: route EXACT RFC1918 prefixes to its gateway (--uplink ...,allow=), root config only.
 JAIL_BLACKHOLES = ("169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "100.64.0.0/10",
-                   "224.0.0.0/4", "198.18.0.0/15", "240.0.0.0/4",
+                   "224.0.0.0/4", "198.18.0.0/15", "240.0.0.0/4", "168.63.129.16/32",
                    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 _RFC1918_BLACKHOLES = frozenset({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"})
 _RFC1918 = tuple(ipaddress.IPv4Network(n) for n in sorted(_RFC1918_BLACKHOLES))
+_LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
 #: Every literal token a network argv may contain (pinned by a property test).
 NET_ARGV_CONSTANTS = frozenset({
     "-n", "-q", "-w", "-o", "-j", "-4", "netns", "exec", "del", "tuntap", "add", "dev",
     "mode", "tap", "user", "group", "link", "type", "veth", "peer", "name", "addr", "route",
     "via", "onlink", "default", "set", "up", "down", "show", "blackhole", "table", "all",
+    "local",
     TAP_NAME, UP_NAME,
 })
 
@@ -858,8 +862,10 @@ def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]",
         if prefix in out or (prefix in _RFC1918_BLACKHOLES and prefix in allow):
             continue
         out.append(prefix)
-    # The host's own addresses (/32 each, read at startup): more specific than any allow, so a
-    # gateway that NATs out can never hand the guest a host-bound service.
+    # Every local and broadcast destination of the host's local routing table (interface
+    # addresses, subnet broadcasts, lo prefixes, AnyIP routes), re-read at startup, spawn and
+    # net_up: an allow never overlaps one (effective_allow), so a gateway that NATs out can
+    # never hand the guest a host-bound service.
     out += [p for p in dict.fromkeys(host) if p not in out]
     return out
 
@@ -917,16 +923,26 @@ def net_up_argvs(cfg: "HelperConfig", ns: str, lease: NetLease, *,
     ]
 
 
+class HostBroadcast(str):
+    """A ``broadcast`` entry of the host's local table (a /32): blackholed like every host
+    prefix, but an allow that merely CONTAINS it stays routed -- the /32 blackhole exists before
+    any allow route and wins by LPM (AG2)."""
+
+    __slots__ = ()
+
+
 def effective_allow(up: Uplink, host: "tuple[str, ...]") -> "tuple[str, ...]":
-    """``up.allow`` minus every prefix equal to or containing a host address: the host
-    blackhole always wins (D1) -- such an allow is skipped, loudly, never routed over it."""
-    hosts = [ipaddress.IPv4Network(h) for h in host]
+    """``up.allow`` minus every prefix that OVERLAPS a host prefix (an interface address or a
+    ``local`` entry, either side the supernet): the host blackhole always wins (D1, AG2) --
+    such an allow is skipped, loudly, never routed over it. A broadcast /32 skips only an allow
+    equal to it (EEXIST); one it merely contains is blackholed underneath it."""
+    hosts = [(ipaddress.IPv4Network(h), isinstance(h, HostBroadcast)) for h in host]
     out = []
     for prefix in up.allow:
         net = ipaddress.IPv4Network(prefix)
-        hit = next((h for h in hosts if h.subnet_of(net)), None)
+        hit = next((h for h, bcast in hosts if (h == net if bcast else h.overlaps(net))), None)
         if hit is not None:
-            _log.error("fc_jail.allow_skipped uplink=%s allow=%s contains host address %s: "
+            _log.error("fc_jail.allow_skipped uplink=%s allow=%s overlaps host destination %s: "
                        "the host blackhole wins; that allow is not routed", up.name, prefix, hit)
             continue
         out.append(prefix)
@@ -1443,7 +1459,8 @@ class Helper:
         self._peer_wait_s = 2.0
         #: A peer still present this long after its jail netns went is deleted by hand.
         self._peer_grace_s = 5.0
-        #: uplink name -> the gateway netns inode already swept and pool-checked.
+        #: uplink name -> the gateway netns generation (namespace ID, cookie, or inode only
+        #: under ``identity=inode``) already swept and pool-checked.
         self._prepared_ino: dict[str, int] = {}
         #: uplink name -> why it is unavailable (a gateway route inside a pool, a sweep that
         #: failed). Never fatal to the helper: offline jails keep running; spawns and net_up
@@ -1652,7 +1669,8 @@ class Helper:
         return host, allow
 
     def read_host_addresses(self) -> bool:
-        """The host's own IPv4 addresses, blackholed (/32) in every networked jail. False when
+        """The host's own IPv4 destinations -- interface addresses (/32) and every local and
+        broadcast entry of its local routing table -- blackholed in every networked jail. False when
         they could not be read: the CURRENT op is refused, and the error (``_host_addrs_err``)
         clears on the next good read -- a transient failure never latches (S2)."""
         return self._read_host_addresses()[0]
@@ -1689,13 +1707,31 @@ class Helper:
                         addr = ipaddress.IPv4Address(local)
                         if not addr.is_loopback:
                             found.append(f"{addr}/32")
+                # AG2: what the kernel delivers locally is table local, not the interface list
+                # (subnet broadcasts, a whole lo prefix, AnyIP ``local P dev lo``). Same lock,
+                # same refusal: a failed read publishes nothing.
+                proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "local"],
+                                 capture_output=True, check=True, timeout=10)
+                entries = json.loads((proc.stdout or b"[]").decode() or "[]")
+                bcast: list[str] = []
+                for ent in entries if isinstance(entries, list) else []:
+                    kind = ent.get("type") if isinstance(ent, dict) else None
+                    dst = ent.get("dst") if isinstance(ent, dict) else None
+                    if kind not in ("local", "broadcast") or not isinstance(dst, str):
+                        continue
+                    pfx = ipaddress.IPv4Network(dst)
+                    if pfx.subnet_of(_LOOPBACK):
+                        continue
+                    (bcast if kind == "broadcast" else found).append(str(pfx))
             except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
                 why = str(exc) or type(exc).__name__
                 self._host_addrs_err = why
                 _log.error("fc_jail.host_addresses_unreadable %s (this op refused; retried on "
                            "the next)", why)
                 return False, why, self._host_blackholes
-            host = tuple(dict.fromkeys(found))
+            # A broadcast equal to a local/interface prefix stays the stricter (local) entry.
+            host = tuple(dict.fromkeys([*found, *(HostBroadcast(b) for b in bcast
+                                                  if b not in found)]))
             self._host_blackholes = host
             self._host_addrs_err = ""
             return True, "", host
@@ -1721,7 +1757,8 @@ class Helper:
         peer no live jail owns (a previous helper's) and refuse a gateway netns whose own routes
         overlap a lease pool. An uplink whose netns is absent is skipped -- its gateway may not
         be up yet -- and is prepared the same way before its first spawn. A peer that will not
-        go, or an overlap, refuses startup."""
+        go, or an overlap, marks THAT uplink unavailable (logged; re-checked at its next
+        networked spawn): the helper starts, and offline jails are unaffected."""
         for up in self.cfg.uplinks:
             try:
                 ino = self._verify_uplink(up)
@@ -1735,8 +1772,9 @@ class Helper:
                            up.name, exc)
 
     def _prepare_uplink(self, up: Uplink, ino: int) -> None:
-        """Sweep orphan peers and check pool overlap in one gateway netns INSTANCE (by inode),
-        once. Raises RuntimeError."""
+        """Sweep orphan peers and check pool overlap in one gateway netns INSTANCE (by its
+        generation: namespace ID, cookie, or inode only under ``identity=inode``), once. Raises
+        RuntimeError."""
         if self._prepared_ino.get(up.name) == ino and up.name not in self._uplink_bad:
             return
         try:

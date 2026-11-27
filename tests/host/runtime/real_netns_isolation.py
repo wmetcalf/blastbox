@@ -4,10 +4,16 @@ when run that way. It applies the helper's OWN argvs -- net_plumb_argvs, then ne
 to a real uplink netns and a real jail netns, then asks the jail's routing table, via
 ``ip route get``, where each destination goes. Exits non-zero naming every violation.
 
-usage: python real_netns_isolation.py
+AG2 (marla full2): the probe's own netns plays the host. It gets interface addresses with
+subnet broadcasts, an address on lo (the whole /24 is local) and AnyIP ``local`` routes, one
+of them a SUPERNET of an allow; the helper's REAL host read (addresses + table local) feeds the
+argvs, so every kernel-local destination must drop while the allow's own target still routes.
+
+usage: BLASTBOX_ISOLATION_PRIVATE_NETNS=1 bwrap ... python real_netns_isolation.py
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -26,8 +32,29 @@ MUST_DROP = [("10.250.0.10", "sibling lease"), ("10.251.0.9", "sibling link"),
              ("192.168.1.1", "RFC1918"), ("10.9.9.9", "RFC1918"), ("100.64.0.1", "CGNAT"),
              ("224.0.0.251", "multicast"), ("198.18.0.1", "benchmark"),
              ("240.0.0.1", "reserved"), ("127.0.0.2", "loopback"),
-             (HOST_ADDR, "a host /32")]
+             (HOST_ADDR, "a host /32"), ("168.63.129.16", "Azure WireServer"),
+             ("203.0.113.255", "a host subnet broadcast"),
+             ("10.20.255.255", "a host subnet broadcast inside an allow"),
+             ("10.20.1.15", "a host /32 inside an allow's block"),
+             ("192.0.2.77", "a lo /24 (all local)"),
+             ("198.51.100.7", "an AnyIP local route"),
+             ("10.40.200.1", "an AnyIP local SUPERNET of an allow")]
 MUST_ROUTE = "8.8.8.8"         # positive control: the uplink's default route
+#: an allow's own target: routed to the gateway although its block holds a host broadcast
+ALLOW_TARGET = "10.20.200.10"
+ALLOW = ("10.20.128.0/17", "10.40.128.0/17")
+#: (argv) shaping the probe's own netns as the host
+HOST_SETUP = [
+    ("link", "set", "lo", "up"),
+    ("addr", "add", "192.0.2.1/24", "dev", "lo"),
+    ("link", "add", "bbt-h0", "type", "veth", "peer", "name", "bbt-h1"),
+    ("addr", "add", f"{HOST_ADDR}/24", "brd", "+", "dev", "bbt-h0"),
+    ("addr", "add", "10.20.1.15/16", "brd", "+", "dev", "bbt-h0"),
+    ("link", "set", "bbt-h0", "up"),
+    ("link", "set", "bbt-h1", "up"),
+    ("route", "add", "local", "198.51.100.0/24", "dev", "lo"),
+    ("route", "add", "local", "10.40.0.0/16", "dev", "lo"),
+]
 
 
 def _run(*argv: str, check: bool = True) -> "subprocess.CompletedProcess[bytes]":
@@ -41,11 +68,17 @@ def _route(jns: str, dst: str) -> "tuple[int, str]":
 
 def main() -> int:
     problems: list[str] = []
+    if os.environ.get("BLASTBOX_ISOLATION_PRIVATE_NETNS") != "1":
+        # HOST_SETUP reshapes the netns the probe runs in: never the real host's.
+        print("refusing: run inside a private network namespace (bwrap --unshare-net or "
+              "unshare --net) with BLASTBOX_ISOLATION_PRIVATE_NETNS=1")
+        return 2
     tmp = Path(tempfile.mkdtemp())
     from tests.host.runtime.test_fc_jail_helper import _cfg
 
     cfg = _cfg(tmp, ip=IP, sysctl=SYSCTL,
-               uplinks=(h.Uplink(name="t", netns=UPNS, kind="routed", max_jails=4),),
+               uplinks=(h.Uplink(name="t", netns=UPNS, kind="routed", max_jails=4,
+                                 allow=ALLOW),),
                net_pool="10.250.0.0/28", link_pool="10.251.0.0/28")
     helper = h.Helper(cfg, apparmor_enabled=False, netns_dir=Path("/run/netns"),
                       identity="nsid")
@@ -54,8 +87,13 @@ def main() -> int:
     _run(IP, "netns", "add", UPNS)
     _run(IP, "netns", "add", jns)
     try:
-        for argv in h.net_plumb_argvs(cfg, jns, 0, lease,
-                                      host_blackholes=(f"{HOST_ADDR}/32",)):
+        for argv in HOST_SETUP:
+            _run(IP, *argv)
+        ok, why, host = helper._read_host_addresses()     # the helper's REAL host read
+        if not ok:
+            problems.append(f"the helper could not read the host: {why}")
+        allow = h.effective_allow(cfg.uplinks[0], host)
+        for argv in h.net_plumb_argvs(cfg, jns, 0, lease, host_blackholes=host, allow=allow):
             _run(*argv)
         get = lambda k: _run(IP, "netns", "exec", jns, SYSCTL, "-n", k).stdout.strip()  # noqa: E731
         for key, want in (("net.ipv4.conf.tap0.rp_filter", b"1"),
@@ -65,7 +103,7 @@ def main() -> int:
                           ("net.ipv4.ip_forward", b"0")):
             if get(key) != want:
                 problems.append(f"after plumbing {key} = {get(key)!r}, not {want!r}")
-        for argv in h.net_up_argvs(cfg, jns, lease):
+        for argv in h.net_up_argvs(cfg, jns, lease, allow=allow):
             _run(*argv)
         for dst, why in MUST_DROP:
             rc, line = _route(jns, dst)
@@ -74,6 +112,10 @@ def main() -> int:
         rc, line = _route(jns, MUST_ROUTE)
         if rc != 0 or f"via {lease.uplink_addr} dev {h.UP_NAME}" not in line:
             problems.append(f"control {MUST_ROUTE} does not route via the uplink: rc={rc} {line}")
+        rc, line = _route(jns, ALLOW_TARGET)
+        if rc != 0 or f"via {lease.uplink_addr} dev {h.UP_NAME}" not in line:
+            problems.append(f"the allow's target {ALLOW_TARGET} does not route via the uplink: "
+                            f"rc={rc} {line}")
         fwd = _run(IP, "netns", "exec", jns, SYSCTL, "-n", "net.ipv4.ip_forward").stdout.strip()
         if fwd != b"1":
             problems.append(f"ip_forward after net_up is {fwd!r}, not 1")
@@ -88,6 +130,7 @@ def main() -> int:
     finally:
         _run(IP, "netns", "del", jns, check=False)
         _run(IP, "netns", "del", UPNS, check=False)
+        _run(IP, "link", "del", "bbt-h0", check=False)
     for p in problems:
         print("VIOLATION:", p)
     print("OK" if not problems else f"{len(problems)} violation(s)")
