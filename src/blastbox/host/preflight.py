@@ -994,6 +994,12 @@ def _jail_net_offer_branch(info: Mapping[str, object], env: Mapping[str, str]
         # Ruling B (marla round 5): no uplink is offered, by design -- the warm tier serves
         # offline and egress runs cold. fc-net WARNs; this is not a refusal.
         return "", text + f"; {_weak_note(info.get('identity'))}", False
+    if any("exit" in offered[n] and not offered[n].get("exit") for n in wanted):
+        # AD3-S: the helper disabled the uplink (no exit= declared) -- the tier runs offline,
+        # like a weak identity; fc-net WARNs naming the helper's error.
+        return "", text + "; " + "; ".join(
+            f"uplink {n}: {offered[n].get('error') or 'declares no exit'}" for n in wanted
+            if "exit" in offered[n] and not offered[n].get("exit")), False
     down = [n for n in wanted if offered[n].get("netns_ino") is None]
     if down:
         # Z8 (marla full sweep): the helper's own reason (a pool overlap, a failed sweep, a
@@ -1171,6 +1177,14 @@ def _check_fc_net(host: HostView) -> Check | None:
             return Check("fc-net", Status.WARN,
                          f"the jail helper could not be asked ({code}; see fc-jailer); the "
                          "gateways are inspected by a preflight run as root on the host", doc)
+        ups = info.get("uplinks")
+        entry = ups.get(wanted[0]) if isinstance(ups, Mapping) else None
+        if isinstance(entry, Mapping) and "exit" in entry and not entry.get("exit"):
+            # AD3-S: the helper disabled this uplink (no exit= declared): the FC tier builds
+            # offline and egress runs cold -- reported, not a refusal.
+            return Check("fc-net", Status.WARN,
+                         f"uplink {wanted[0]}: {entry.get('error') or 'declares no exit'}: the "
+                         "FC warm tier serves offline jobs only and egress runs cold", doc)
         problem, _ = _jail_net_offer(info, host.env)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
@@ -1239,10 +1253,11 @@ def _check_fc_net(host: HostView) -> Check | None:
             total_peers += sum(1 for n in _netdev_names(host.read(f"/proc/{pid}/net/dev"))
                                if PEER_RE.fullmatch(n))
             if not ent.get("exit"):
-                # AC-S (marla round 12): the ROOT declares what the gateway is; an uplink
-                # without it (a helper older than exit=) serves no egress warm.
-                notes.append(f"{name} ({path}) declares no exit (--uplink ...,exit=tor|openvpn|"
-                             "wireguard): no egress job runs warm on it")
+                # AC-S / AD3-S: the ROOT declares what the gateway is; the pool's uplink without
+                # it is disabled by the helper -- networked jails refused, the tier offline.
+                problems.append(f"{name} ({path}) declares no exit (--uplink ...,exit=tor|"
+                                "openvpn|wireguard): the helper disables it -- no egress job "
+                                "runs warm on it")
             passed.append(f"{name} ({kind}, exit {ent.get('exit') or 'undeclared'}) at {path}, "
                           f"gateway pid {pid}")
         networked = sum(1 for p in _sandbox_processes(host)

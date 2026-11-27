@@ -506,15 +506,36 @@ def test_the_dead_net_blocker_is_gone():
 
 
 # --------------------------------------------------------------------------- marla round 12
-def test_a_root_run_warns_when_the_uplink_declares_no_exit():
-    """AC-S: an uplink with no root-declared exit (an older helper's uplinks.json) serves no
-    egress warm -- the root run says so instead of passing it."""
-    host = _net_host()
+@pytest.mark.parametrize("how", ["absent", "empty"])
+def test_a_root_run_fails_the_pools_uplink_when_it_declares_no_exit(how):
+    """AC-S / AD3-S: the pool's own uplink with no root-declared exit serves no egress warm
+    (the helper disables it) -- a root run FAILs it, by the note's own text (AD4: no
+    personality names the uplink, so warm_refusal's text cannot satisfy this)."""
+    env = {"BLASTBOX_FC_NET_UPLINK": "mailtor"}
+    host = _net_host(env=env)
+    host.env = {k: v for k, v in host.env.items() if not k.startswith("BLASTBOX_NETPOLICY_")}
+    host.env["BLASTBOX_FC_NET_UPLINK"] = "mailtor"
     doc = json.loads(host.files[_MAP])
-    doc["uplinks"]["mailtor"].pop("exit")
+    if how == "absent":
+        doc["uplinks"]["mailtor"].pop("exit")
+    else:
+        doc["uplinks"]["mailtor"]["exit"] = ""
     host.files[_MAP] = json.dumps(doc)
     c = _fc_net(host)
-    assert c.status is Status.WARN and "declares no exit" in c.detail
+    assert c.status is Status.FAIL and "declares no exit (--uplink ...,exit=" in c.detail
+
+
+def test_the_dispatcher_uid_warns_naming_the_helpers_no_exit_error():
+    """AD3-S: hello lists the disabled uplink with exit "" and its error -- the tier builds
+    offline (egress cold), so it is a WARN naming that error, never a FAIL."""
+    hello = {**_NEW, "identity": "nsid", "uplinks": {"mailtor": {
+        "kind": "routed", "exit": "", "netns_ino": None, "netns_id": None,
+        "error": "no exit= declared (--uplink mailtor=/run/netns/<ns>,exit=tor|openvpn|"
+                 "wireguard); networked jails on it refused, offline jails served"}}}
+    host = _net_host(root=False, hello=hello)
+    by = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert by["fc-net"].status is Status.WARN and "no exit= declared" in by["fc-net"].detail
+    assert by["fc-jailer"].status is not Status.FAIL
 
 
 def test_the_undeclared_uplink_advice_shows_the_required_exit():
