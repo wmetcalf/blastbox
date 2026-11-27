@@ -185,6 +185,10 @@ class FakeNs:
             "/proc/1/ns/user": _ns(ino=7, nstype=0x10000000, userns_ino=7),
         }
 
+    def ino(self, path: str) -> int:
+        """The ns_ino seam: an inode only (no identity read)."""
+        return self(path).ino
+
     def __call__(self, path: str) -> "h.NsInfo":
         if path in self.info:
             return self.info[path]
@@ -212,7 +216,7 @@ class NetEnv:
         self.helper = h.Helper(self.cfg, popen=self._popen, run=self.fake.run,
                                apparmor_enabled=False, fchown=lambda *a: None,
                                lchown=lambda *a: None, netns_dir=netns_dir,
-                               ns_inspect=self.ns)
+                               ns_inspect=self.ns, ns_ino=self.ns.ino)
         self.helper._uids = _SameUid()
         for d in (self.cfg.chroot_base, self.cfg.assets_dir, self.cfg.gens_dir,
                   self.cfg.bin_dir):
@@ -860,50 +864,44 @@ def test_inspect_netns_reads_a_real_namespace():
         h._inspect_netns("/")                         # not an nsfs file at all (ENOTTY)
 
 
-_ROOT_OK = (os.geteuid() == 0 and shutil.which("ip") and shutil.which("sysctl")
-            and os.environ.get("BLASTBOX_FC_NET_ROOT_TESTS") == "1")
+_ISOLATION_PROBE = Path(__file__).with_name("real_netns_isolation.py")
+_BWRAP = ["--unshare-user", "--unshare-net", "--uid", "0", "--gid", "0", "--cap-add", "ALL",
+          "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run",
+          "--tmpfs", "/tmp",
+          *(["--dev-bind", "/dev/net/tun", "/dev/net/tun"] if os.path.exists("/dev/net/tun")
+            else [])]
 
 
-@pytest.mark.skipif(not _ROOT_OK, reason="needs root, ip, sysctl and BLASTBOX_FC_NET_ROOT_TESTS=1")
-def test_root_a_real_netns_pair_gets_strict_rp_filter_no_ipv6_and_tears_down(tmp_path):
-    """Root-gated: a real uplink netns and a real jail netns, plumbed by the helper's own argv,
-    checked from the kernel's view, then torn down without leaving a peer behind."""
-    ipb, sysctlb = shutil.which("ip") or "", shutil.which("sysctl") or ""
-    upns, jns = "bbt-uplink", f"bbfcj-{JID}"
-    run = lambda *a, check=True: subprocess.run(a, check=check, capture_output=True)  # noqa: E731
-    run(ipb, "netns", "add", upns)
-    try:
-        cfg = _cfg(tmp_path, ip=ipb, sysctl=sysctlb,
-                   uplinks=(h.Uplink(name="t", netns=upns, kind="routed", max_jails=4),),
-                   net_pool="10.250.0.0/28", link_pool="10.251.0.0/28")
-        helper = h.Helper(cfg, apparmor_enabled=False, netns_dir=Path("/run/netns"))
-        lease = helper._allocate_lease(cfg.uplinks[0], 555)
-        run(ipb, "netns", "add", jns)
-        try:
-            for argv in h.net_plumb_argvs(cfg, jns, os.getuid(), lease):
-                subprocess.run(argv, check=True, capture_output=True, timeout=10)
-            get = lambda k: run(ipb, "netns", "exec", jns, sysctlb, "-n", k).stdout.strip()  # noqa: E731
-            assert get("net.ipv4.conf.tap0.rp_filter") == b"1"
-            assert get("net.ipv4.conf.all.rp_filter") == b"1"
-            assert get("net.ipv6.conf.all.disable_ipv6") == b"1"
-            assert get("net.ipv6.conf.tap0.disable_ipv6") == b"1"
-            assert get("net.ipv4.ip_forward") == b"0"
-            # Siblings (the rest of the guest pool), metadata and RFC1918 are unreachable from
-            # the jail by its own routing table, before any forwarding exists.
-            for dst in ("10.250.0.10", "169.254.169.254", "172.17.0.1"):
-                got = run(ipb, "-n", jns, "route", "get", dst, check=False)
-                assert got.returncode != 0 or b"blackhole" in got.stdout, (dst, got.stdout)
-        finally:
-            run(ipb, "netns", "del", jns, check=False)
-        import time
-        for _ in range(100):
-            if run(ipb, "-n", upns, "link", "show", "dev", lease.peer, check=False).returncode:
-                break
-            time.sleep(0.05)
-        else:
-            raise AssertionError("the gateway end outlived the jail netns")
-    finally:
-        run(ipb, "netns", "del", upns, check=False)
+def _isolation_runner() -> "list[str] | None":
+    """How to run the real-kernel probe: unprivileged under bwrap (a private user+net
+    namespace: the host netns is never touched), else as root when explicitly allowed, else
+    None (skip)."""
+    if not (shutil.which("ip") and shutil.which("sysctl")):
+        return None
+    bwrap = shutil.which("bwrap")
+    if bwrap and subprocess.run([bwrap, *_BWRAP, "true"], capture_output=True,
+                                timeout=30).returncode == 0:
+        return [bwrap, *_BWRAP]
+    if os.geteuid() == 0 and os.environ.get("BLASTBOX_FC_NET_ROOT_TESTS") == "1":
+        return []
+    return None
+
+
+def test_a_real_netns_pair_isolates_the_guest_after_net_up():
+    """Z7 (marla full sweep): the helper's OWN argvs -- plumb, then net_up -- on a real
+    kernel. Every must-drop destination (siblings, metadata, RFC1918, CGNAT, multicast,
+    198.18, 240/4, loopback, a host /32) is unreachable, the positive control routes via the
+    uplink, ip_forward is 1, strict rp_filter/no IPv6 hold, and teardown leaves no peer.
+    Mutation gate: _jail_blackholes -> [] (or pools only) turns it red."""
+    runner = _isolation_runner()
+    if runner is None:
+        pytest.skip("needs bwrap with user namespaces, or root + BLASTBOX_FC_NET_ROOT_TESTS=1")
+    root = Path(__file__).resolve().parents[3]
+    env = {**os.environ, "PYTHONPATH": f"{root / 'src'}:{root}", "PYTHONDONTWRITEBYTECODE": "1"}
+    got = subprocess.run([*runner, sys.executable, str(_ISOLATION_PROBE)], env=env,
+                         capture_output=True, timeout=120)
+    out = got.stdout.decode() + got.stderr.decode()
+    assert got.returncode == 0 and "OK" in out, out
 
 
 # --------------------------------------------------------------------------- old/new socket

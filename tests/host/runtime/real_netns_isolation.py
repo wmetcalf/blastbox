@@ -1,0 +1,98 @@
+"""Real-kernel jail isolation probe (Z7, marla full sweep). Run as ROOT, or unprivileged inside
+``bwrap --unshare-user --unshare-net`` (uid 0 in the userns): it never touches the host netns
+when run that way. It applies the helper's OWN argvs -- net_plumb_argvs, then net_up_argvs --
+to a real uplink netns and a real jail netns, then asks the jail's routing table, via
+``ip route get``, where each destination goes. Exits non-zero naming every violation.
+
+usage: python real_netns_isolation.py
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from blastbox.host.runtime import fc_jail_helper as h
+
+IP, SYSCTL = shutil.which("ip") or "", shutil.which("sysctl") or ""
+UPNS = "bbt-uplink"
+JID = "0b4f6d1e-1111-4222-8333-944455556666"
+HOST_ADDR = "203.0.113.10"
+#: (destination, why it must be unreachable). 10.250.0.10 is a sibling's guest address.
+MUST_DROP = [("10.250.0.10", "sibling lease"), ("10.251.0.9", "sibling link"),
+             ("169.254.169.254", "metadata"), ("172.17.0.1", "RFC1918 docker"),
+             ("192.168.1.1", "RFC1918"), ("10.9.9.9", "RFC1918"), ("100.64.0.1", "CGNAT"),
+             ("224.0.0.251", "multicast"), ("198.18.0.1", "benchmark"),
+             ("240.0.0.1", "reserved"), ("127.0.0.2", "loopback"),
+             (HOST_ADDR, "a host /32")]
+MUST_ROUTE = "8.8.8.8"         # positive control: the uplink's default route
+
+
+def _run(*argv: str, check: bool = True) -> "subprocess.CompletedProcess[bytes]":
+    return subprocess.run(argv, check=check, capture_output=True, timeout=10)
+
+
+def _route(jns: str, dst: str) -> "tuple[int, str]":
+    got = _run(IP, "-n", jns, "route", "get", dst, check=False)
+    return got.returncode, got.stdout.decode().split("\n")[0].strip()
+
+
+def main() -> int:
+    problems: list[str] = []
+    tmp = Path(tempfile.mkdtemp())
+    from tests.host.runtime.test_fc_jail_helper import _cfg
+
+    cfg = _cfg(tmp, ip=IP, sysctl=SYSCTL,
+               uplinks=(h.Uplink(name="t", netns=UPNS, kind="routed", max_jails=4),),
+               net_pool="10.250.0.0/28", link_pool="10.251.0.0/28")
+    helper = h.Helper(cfg, apparmor_enabled=False, netns_dir=Path("/run/netns"),
+                      identity="nsid")
+    lease = helper._allocate_lease(cfg.uplinks[0], 555)
+    jns = f"bbfcj-{JID}"
+    _run(IP, "netns", "add", UPNS)
+    _run(IP, "netns", "add", jns)
+    try:
+        for argv in h.net_plumb_argvs(cfg, jns, 0, lease,
+                                      host_blackholes=(f"{HOST_ADDR}/32",)):
+            _run(*argv)
+        get = lambda k: _run(IP, "netns", "exec", jns, SYSCTL, "-n", k).stdout.strip()  # noqa: E731
+        for key, want in (("net.ipv4.conf.tap0.rp_filter", b"1"),
+                          ("net.ipv4.conf.all.rp_filter", b"1"),
+                          ("net.ipv6.conf.all.disable_ipv6", b"1"),
+                          ("net.ipv6.conf.tap0.disable_ipv6", b"1"),
+                          ("net.ipv4.ip_forward", b"0")):
+            if get(key) != want:
+                problems.append(f"after plumbing {key} = {get(key)!r}, not {want!r}")
+        for argv in h.net_up_argvs(cfg, jns, lease):
+            _run(*argv)
+        for dst, why in MUST_DROP:
+            rc, line = _route(jns, dst)
+            if rc == 0 and "blackhole" not in line:
+                problems.append(f"{dst} ({why}) is reachable: {line}")
+        rc, line = _route(jns, MUST_ROUTE)
+        if rc != 0 or f"via {lease.uplink_addr} dev {h.UP_NAME}" not in line:
+            problems.append(f"control {MUST_ROUTE} does not route via the uplink: rc={rc} {line}")
+        fwd = _run(IP, "netns", "exec", jns, SYSCTL, "-n", "net.ipv4.ip_forward").stdout.strip()
+        if fwd != b"1":
+            problems.append(f"ip_forward after net_up is {fwd!r}, not 1")
+        _run(IP, "netns", "del", jns, check=False)
+        import time
+        for _ in range(100):
+            if _run(IP, "-n", UPNS, "link", "show", "dev", lease.peer, check=False).returncode:
+                break
+            time.sleep(0.05)
+        else:
+            problems.append("the gateway end outlived the jail netns")
+    finally:
+        _run(IP, "netns", "del", jns, check=False)
+        _run(IP, "netns", "del", UPNS, check=False)
+    for p in problems:
+        print("VIOLATION:", p)
+    print("OK" if not problems else f"{len(problems)} violation(s)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

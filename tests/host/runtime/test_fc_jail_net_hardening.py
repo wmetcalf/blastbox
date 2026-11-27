@@ -517,7 +517,7 @@ def test_a_wedged_or_garbled_gateway_never_stops_the_helper(net, exc):
 
 @pytest.mark.parametrize("exc", [subprocess.CalledProcessError(1, ["ip"]),
                                  subprocess.TimeoutExpired(["ip"], 10), "badjson"])
-def test_an_unreadable_host_route_table_disables_net_not_the_helper(net, exc):
+def test_an_unreadable_host_route_table_never_latches(net, exc):
     real = net.fake.run
 
     def run(argv, **kw):
@@ -527,8 +527,9 @@ def test_an_unreadable_host_route_table_disables_net_not_the_helper(net, exc):
             raise exc
         return real(argv, **kw)
     net.helper._run = run
-    net.helper.check_net_pools()
-    assert net.helper._net_bad
+    # Z3 (marla full sweep): a read failure is transient -- it refuses only the current op.
+    assert net.helper.check_net_pools() is False
+    assert net.helper._net_bad == "" and net.helper._host_routes_err
 
 
 @pytest.mark.parametrize("pool", ["169.254.0.0/16", "127.0.0.0/16", "240.0.0.0/16",
@@ -848,7 +849,7 @@ def _weak_env(tmp_path) -> NetEnv:
                                      userns_ino=info.userns_ino, nsid=None)
     env.helper = h.Helper(env.cfg, popen=env._popen, run=env.fake.run, apparmor_enabled=False,
                           fchown=lambda *a: None, lchown=lambda *a: None,
-                          netns_dir=env.fake.netns_dir, ns_inspect=env.ns)
+                          netns_dir=env.fake.netns_dir, ns_inspect=env.ns, ns_ino=env.ns.ino)
     env.helper._uids = _SameUid()
     env.owner = env.helper.owner_for(os.getpid(), os.pidfd_open(os.getpid()))
     return env
