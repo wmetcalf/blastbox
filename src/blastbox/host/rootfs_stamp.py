@@ -30,6 +30,7 @@ import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import stat as _stat
 import subprocess
@@ -321,13 +322,6 @@ def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
 _WRAPPERS = frozenset({"exec", "nohup", "env", "setsid", "nice", "ionice", "chrt", "stdbuf"})
 _INTERPRETER = re.compile(r"python(3(\.\d+)?)?")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
-#: Separators; a segment after one of the first two runs unconditionally.
-_UNCONDITIONAL_SEPS = frozenset({";", "&"})
-_SEPARATORS = frozenset({";", "&", "|", "&&", "||", ";;", "|&", "&;"})
-#: A line opening with one of these is a compound command: never provably unconditional.
-_SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "fi", "while", "until", "do", "done",
-                             "for", "case", "esac", "(", ")", "{", "}", "!", "time", "select",
-                             "function", "((", "))", "[[", "]]"})
 #: Interpreter flags that take the NEXT word as their argument.
 _FLAG_WITH_ARG = frozenset({"-W", "-X", "-Q"})
 
@@ -352,54 +346,94 @@ def _starts_here(words: "list[str]") -> bool:
     return i < len(words) and os.path.basename(words[i]) == "sync_clock.py"
 
 
+_BLOCK_OPEN = frozenset({"if", "case", "while", "until", "for", "select", "{", "("})
+_BLOCK_CLOSE = frozenset({"fi", "esac", "done", "}", ")"})
+#: Any of these on a line makes it not provably one unconditional command.
+_NOT_ONE_COMMAND = frozenset({"&&", "||", ";", "|", "|&", ";;", "&;", ";&"})
+
+
+def _lex_line(line: str) -> "list[str]":
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    return list(lexer)
+
+
+def _strip_redirections(tokens: "list[str]") -> "list[str]":
+    """Drop each redirection operator, its target word and an fd digit before it."""
+    out: list[str] = []
+    skip = False
+    for tok in tokens:
+        if skip:
+            skip = False
+            continue
+        if set(tok) <= set("<>&|") and ("<" in tok or ">" in tok):
+            if out and out[-1].isdigit():
+                out.pop()
+            skip = True
+            continue
+        out.append(tok)
+    return out
+
+
 def _init_clock_verdict(init: bytes) -> str:
-    """Tri-state, CONSERVATIVE (no parser gap can FAIL a good image):
+    """``clock-sync`` when ONE logical line of /init provably starts the service, else ``""``.
 
-    ``clock-sync`` -- some line has an UNCONDITIONAL top-level segment (opening the line or after
-    ``;``/``&``, the line not a compound command) whose first real command word starts the
-    service; ``-`` -- no lexed token anywhere names the service; ``""`` -- every other case (a
-    mention that is not a provable start: echo, loops, subshells, guards, ``&&``, a lex error)."""
-    import shlex
-
-    text = re.sub(r"\\\r?\n", " ", init.decode("utf-8", "replace"))   # join continuations
-    mentioned = False
-    for raw in text.splitlines():
+    Never ``-``: absence is decided by file existence only (an init can source or exec other
+    scripts, so no amount of lexing proves it never starts the service). A PASS needs a line
+    that is not a continuation, not in a heredoc, at block depth 0 before and after, with no
+    ``&& || ; | |& ;; &; ;&`` and ``&`` only last, whose first real command word starts the
+    service. The crude trackers below can only ever LOSE a PASS: a heredoc is skipped to its
+    delimiter (a missing one poisons the rest), block depth is counted over the lexed tokens,
+    a ``case``, a negative depth or a lex error poisons the rest, and a top-level ``exit``/``exec``
+    that is not the start makes the remaining lines unreachable."""
+    text = init.decode("utf-8", "replace")
+    depth, heredoc, buf, poisoned = 0, None, [], False
+    for raw in text.split("\n"):
+        line = raw.rstrip("\r")
+        if heredoc is not None:
+            if (line.lstrip("\t") if heredoc[1] else line) == heredoc[0]:
+                heredoc = None
+            continue                                  # heredoc body: data, never a start
+        if line.endswith("\\"):
+            buf.append(line[:-1])
+            continue                                  # a continued line: judged joined
+        joined = bool(buf)
+        line, buf = " ".join([*buf, line]), []
+        ambiguous = joined or poisoned
         try:
-            lexer = shlex.shlex(raw, posix=True, punctuation_chars=True)
-            lexer.whitespace_split = True
-            lexer.commenters = "#"
-            tokens = list(lexer)
+            toks = _lex_line(line)
         except ValueError:
-            if "sync_clock.py" in raw.split("#", 1)[0]:
-                mentioned = True                 # a mention we cannot judge: ambiguous
+            poisoned = True                           # cannot see openers/heredocs any more
             continue
-        if not any(os.path.basename(t) == "sync_clock.py" for t in tokens):
+        if "case" in toks:
+            poisoned = True                           # case arms' ')' defeat the depth count
+        for i, tok in enumerate(toks):                # a heredoc opener on this line
+            if tok in ("<<", "<<-"):
+                if i + 1 >= len(toks):
+                    poisoned = True
+                    break
+                word = toks[i + 1]
+                strip = tok == "<<-" or word.startswith("-")
+                heredoc = (word.lstrip("-") if tok == "<<" else word, strip)
+        before = depth
+        depth += sum(t in _BLOCK_OPEN for t in toks) - sum(t in _BLOCK_CLOSE for t in toks)
+        if depth < 0:
+            poisoned = True                           # e.g. a case arm's ')': give up
+        if ambiguous or before != 0 or depth != 0 or heredoc is not None or not toks:
             continue
-        mentioned = True
-        if tokens and tokens[0] in _SHELL_KEYWORDS:
-            continue                             # a compound command: never provable
-        segment: list[str] = []
-        unconditional = True
-        skip_target = False
-        for tok in [*tokens, ";"]:
-            if skip_target:
-                skip_target = False
-                continue
-            if tok in _SEPARATORS:
-                if unconditional and segment and segment[0] not in _SHELL_KEYWORDS \
-                        and _starts_here(segment):
-                    return "clock-sync"
-                segment = []
-                unconditional = tok in _UNCONDITIONAL_SEPS
-                continue
-            if set(tok) <= set("<>&|") and ("<" in tok or ">" in tok):
-                # a redirection: drop it, its target word, and an fd digit before it
-                if segment and segment[-1].isdigit():
-                    segment.pop()
-                skip_target = True
-                continue
-            segment.append(tok)
-    return "" if mentioned else "-"
+        if any(t in _NOT_ONE_COMMAND for t in toks) or "&" in toks[:-1]:
+            continue
+        words = _strip_redirections(toks[:-1] if toks[-1:] == ["&"] else toks)
+        if not words:
+            continue
+        if _starts_here(words):
+            return "clock-sync"
+        while words and _ASSIGNMENT.fullmatch(words[0]):
+            words = words[1:]
+        if words and words[0] in ("exit", "exec"):
+            return ""                                 # later lines never run
+    return ""
 
 
 def _init_starts_clock_service(init: bytes) -> bool:
@@ -408,8 +442,8 @@ def _init_starts_clock_service(init: bytes) -> bool:
 
 def detect_guest_features(tree: Path | str) -> str:
     """What the image in ``tree`` can do, as the stamp records it: ``clock-sync`` (it ships the
-    guest clock service AND /init provably starts it), ``-`` (the service is absent, or /init
-    never names it, or there is no /init), ``""`` (unknown: anything that could not be judged).
+    guest clock service AND /init provably starts it), ``-`` (EXISTENCE facts only: the service
+    file or /init is absent), ``""`` (unknown: anything else -- preflight WARNs).
     Only ``/init`` is judged: Firecracker boots ``init=/init`` and the kernel never falls back."""
     tree = Path(tree)
     try:
@@ -423,9 +457,8 @@ def detect_guest_features(tree: Path | str) -> str:
     except _CannotTell:
         return ""
     if init is None:
-        return "-"
-    verdict = _init_clock_verdict(init)
-    return verdict
+        return "-"                                    # no /init: nothing can start it
+    return _init_clock_verdict(init)
 
 
 def clock_verdict(stamp: "RootfsStamp") -> "tuple[str, str]":
@@ -447,8 +480,8 @@ def clock_problem_of(stamp: "RootfsStamp") -> str:
     features = stamp.guest_features
     if not features or "clock-sync" in features.split(","):
         return ""
-    return ("image lacks the guest clock service: its init does not start "
-            f"/{CLOCK_SERVICE_PATH} (deploy/firecracker/init and sync_clock.py). A restored "
+    return (f"image lacks the guest clock service: /{CLOCK_SERVICE_PATH} or /init is absent "
+            "(deploy/firecracker/init and sync_clock.py). A restored "
             "snapshot's clock lags the host, and a non-root agent without that service refuses "
             "every warm job (fail-closed). Rebuild the rootfs with the current init")
 

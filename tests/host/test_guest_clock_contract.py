@@ -32,7 +32,7 @@ def _tree(tmp_path: Path, *, service: bool, init_line: bool) -> Path:
 
 
 @pytest.mark.parametrize("service,init_line,want", [(True, True, "clock-sync"),
-                                                     (True, False, "-"), (False, True, "-"),
+                                                     (True, False, ""), (False, True, "-"),
                                                      (False, False, "-")])
 def test_the_stamp_records_whether_the_image_ships_the_clock_service(tmp_path, service,
                                                                      init_line, want):
@@ -125,8 +125,9 @@ def test_a_symlinked_init_is_unknown_not_absent(tmp_path):
     b"#!/bin/sh\necho 'see sync_clock.py docs'  # sync_clock.py\nexec x\n",
 ])
 def test_a_commented_or_mentioned_service_does_not_count(tmp_path, init):
-    """R10: only an uncommented INVOCATION counts as init starting the service."""
-    assert rs.detect_guest_features(_good_tree(tmp_path, init)) == "-"
+    """R10: only an uncommented INVOCATION counts as init starting the service. Round 5 (ruling
+    A): a missing mention is not a FAIL either -- init can source or exec another script."""
+    assert rs.detect_guest_features(_good_tree(tmp_path, init)) == ""
 
 
 def test_a_planted_node_is_never_opened(tmp_path, monkeypatch):
@@ -172,7 +173,7 @@ def test_the_shipped_init_counts_as_starting_the_service():
     "PYTHONUNBUFFERED=1 python3 /opt/blastbox/sync_clock.py &",
     "python3 /opt/blastbox/sync_clock.py&",
     "setsid python3 /opt/blastbox/sync_clock.py &",
-    "true; python3.12 /opt/blastbox/sync_clock.py x > /dev/console 2>&1 &",
+    "python3.12 /opt/blastbox/sync_clock.py x > /dev/console 2>&1 &",
 ])
 def test_every_ordinary_way_to_start_the_service_counts(line):
     """S6: parsed (shlex), not an anchored regex."""
@@ -227,10 +228,10 @@ _P = "/opt/blastbox/sync_clock.py"
     # PASS: an unconditional top-level start
     (f'python3 {_P} "$U" &', "clock-sync"),
     (f"python3 {_P} > /dev/console 2>&1 &", "clock-sync"),
-    (f'python3 {_P} "$DROP_USER" \\\n    > /dev/console 2>&1 &', "clock-sync"),
+    (f'python3 {_P} "$DROP_USER" \\\n    > /dev/console 2>&1 &', ""),
     (f"</dev/null python3 {_P} &", "clock-sync"),
     (f"python3 -W ignore {_P} &", "clock-sync"),
-    (f"true; python3 -u {_P} &", "clock-sync"),
+    (f"true; python3 -u {_P} &", ""),
     (f"exec {_P}", "clock-sync"),
     # WARN (''): a mention that is not a provable start
     (f"while true; do python3 {_P}; sleep 1; done &", ""),
@@ -245,13 +246,13 @@ _P = "/opt/blastbox/sync_clock.py"
     (f"python3 -m runpy {_P}", ""),
     (f"echo {_P}", ""),
     (f'python3 "unterminated {_P}', ""),
-    # FAIL ('-'): init never mentions it
-    (f"# python3 {_P} &", "-"),
-    ("exec setpriv --reuid x python3 /opt/blastbox/run_guest.py", "-"),
+    # round 5 (ruling A): lexing never FAILs -- a missing mention is '' too
+    (f"# python3 {_P} &", ""),
+    ("exec setpriv --reuid x python3 /opt/blastbox/run_guest.py", ""),
 ])
 def test_the_clock_start_verdict_is_conservative(line, want):
-    """T6: PASS only for a provable unconditional start, FAIL only when init never names the
-    service; everything ambiguous is '' (preflight WARNs), so no parser gap FAILs a good image."""
+    """T6/U6: PASS only for a provable unconditional start; lexing never FAILs (that is decided
+    by file existence), everything else is '' (preflight WARNs)."""
     assert rs._init_clock_verdict(f"#!/bin/sh\n{line}\n".encode()) == want
 
 
@@ -280,3 +281,91 @@ def test_only_slash_init_is_judged_because_fc_boots_init_slash_init(tmp_path):
     assert rs.detect_guest_features(t) == "clock-sync"
     (t / "init").unlink()
     assert rs.detect_guest_features(t) == "-"                # no /init: nothing starts it
+
+
+# --------------------------------------------------------------------------- marla round 5
+# Ruling A: '-' from existence facts only; 'clock-sync' needs ONE logical, top-level,
+# unconditional line; crude trackers may only lose a PASS. CASES mirrors the judge's prototype.
+_R5_PASS = [
+    f'python3 {_P} "$U" &', f"python3 -u {_P} &", f"exec python3 {_P}",
+    f"nohup python3 {_P} &", f"/usr/bin/env python3 {_P} &",
+    f"PYTHONUNBUFFERED=1 python3 {_P} &", f"python3 {_P}&", f"setsid python3 {_P} &",
+    f"</dev/null python3 {_P} &", f"python3 -W ignore {_P} &",
+    f"2>/dev/null python3 {_P} &",                      # fd-digit guard
+    f"python3 {_P} > /dev/console 2>&1 &",
+]
+_R5_NOT = [
+    f"cat <<EOF\npython3 {_P}\nEOF",                    # heredoc body
+    f"cat > /etc/motd <<-'EOF'\n\tpython3 {_P} &\n\tEOF",
+    f"while false; do\npython3 {_P} &\ndone",            # multi-line loop body
+    f"if [ -e /run/never ]; then\n  python3 {_P} &\nfi",  # multi-line if
+    f"clock() {{\n  python3 {_P} &\n}}",                 # function body
+    f'case "$X" in\n  y)\n    python3 {_P} &\n    ;;\nesac',  # case arm
+    f"exit 0\npython3 {_P} &",                           # exit first
+    f"if [ -e /run/x ]; then :; python3 {_P} & fi",       # second command in a one-line body
+    f"while :; do sleep 1; python3 {_P} & done",
+    f"test -f /run/enable-clock && python3 {_P} &",
+    f"command -v {_P} >/dev/null || echo missing", f": > {_P}", "> sync_clock.py",
+    f"python3 -c'print(1)' {_P}", f"echo {_P}", f"# python3 {_P} &",
+    f"true; python3.12 {_P} &", f"python3 {_P} & echo started",
+    f'python3 {_P} "$DROP_USER" \\\n    > /dev/console 2>&1 &',  # continuation
+]
+
+
+def test_the_shipped_init_passes_the_round5_rule():
+    init = (Path(__file__).resolve().parents[2] / "deploy" / "firecracker" / "init").read_bytes()
+    assert rs._init_clock_verdict(init) == "clock-sync"
+
+
+@pytest.mark.parametrize("body", _R5_PASS)
+def test_round5_provable_starts_pass(body):
+    assert rs._init_clock_verdict(f"#!/bin/sh\n{body}\n".encode()) == "clock-sync"
+
+
+@pytest.mark.parametrize("body", _R5_NOT)
+def test_round5_everything_else_is_unknown_never_absent(body):
+    assert rs._init_clock_verdict(f"#!/bin/sh\n{body}\n".encode()) == ""
+
+
+# One case per guard that ONLY that guard catches: deleting the guard turns exactly it red.
+@pytest.mark.parametrize("body,want", [
+    (f"cat <<EOF\npython3 {_P} &\nEOF", ""),                       # heredoc skip
+    (f"cat <<EOF\nif\nEOF\npython3 {_P} &", "clock-sync"),          # heredoc body never lexed
+    (f"python3 {_P} <<EOF\nx\nEOF", ""),                           # the opener line itself
+    (f"python3 {_P} {{", ""),                                        # depth after the line
+    (f"(\npython3 {_P} )", ""),                                      # depth before the line
+    (f"cat <<-EOF\n\tx\n\tEOF\npython3 {_P} &", "clock-sync"),     # <<- tab-stripped delimiter
+    (f"cat <<\npython3 {_P} &", ""),                                 # missing delimiter poisons
+    (f"if [ -e /run/never ]; then\npython3 {_P} &\nfi", ""),         # depth before the line
+    (f'case "$X" in\ny)\npython3 {_P} &\n;;\nesac', ""),            # case poisons
+    (f")\n(\npython3 {_P} &", ""),                                   # negative depth poisons
+    (f'echo "abc\npython3 {_P} &\n"', ""),                            # lex error poisons
+    (f"exit 0\npython3 {_P} &", ""),                                 # exit: unreachable
+    (f"exec /sbin/other\npython3 {_P} &", ""),                        # exec: unreachable
+    (f'python3 {_P} "$U" \\\n  > /dev/console 2>&1 &', ""),           # continuation
+    (f"python3 {_P} && echo ok", ""),                                # &&
+    (f"python3 {_P} || true", ""),                                   # ||
+    (f"python3 {_P}; echo ok", ""),                                  # ;
+    (f"python3 {_P} | logger", ""),                                  # |
+    (f"python3 {_P} & echo started", ""),                            # mid-line &
+    (f"2>/dev/null python3 {_P} &", "clock-sync"),                   # fd digit dropped
+    (f"python3 {_P} 2>/dev/null &", "clock-sync"),                   # redirection target dropped
+])
+def test_each_round5_guard_is_pinned(body, want):
+    assert rs._init_clock_verdict(f"#!/bin/sh\n{body}\n".encode()) == want
+
+
+@pytest.mark.parametrize("service,init,want", [
+    (False, f"python3 {_P} &\n", "-"),     # service file absent: FAIL
+    (True, None, "-"),                     # /init absent: nothing can boot, FAIL
+    (True, "#!/bin/sh\nexec x\n", ""),     # no mention: unknown, never FAIL
+    (True, f"python3 {_P} &\n", "clock-sync"),
+])
+def test_only_existence_facts_fail(tmp_path, service, init, want):
+    t = tmp_path / "t"
+    (t / "opt" / "blastbox").mkdir(parents=True)
+    if service:
+        (t / "opt" / "blastbox" / "sync_clock.py").write_text("x")
+    if init is not None:
+        (t / "init").write_text(init)
+    assert rs.detect_guest_features(t) == want
