@@ -1218,6 +1218,23 @@ def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]",
 
 
 def _check_fc_net(host: HostView) -> Check | None:
+    """fc-net, plus AG4 (marla full2): a capture-on dispatcher runs every egress job COLD (the
+    capture runs only there), so a networked warm pool beside BLASTBOX_NET_CAPTURE WARNs."""
+    import dataclasses  # noqa: PLC0415
+
+    from blastbox.host.netpolicy import CAPTURE_COLD_WHY, capture_requested  # noqa: PLC0415
+
+    c = _check_fc_net_offer(host)
+    if (c is None or not capture_requested(host.env)
+            or not host.env.get("BLASTBOX_FC_NET_UPLINK", "").strip()):
+        return c
+    note = (f"{CAPTURE_COLD_WHY}: every egress job runs cold and the networked warm pool "
+            "serves offline jobs only")
+    return dataclasses.replace(c, status=Status.WARN if c.status is Status.PASS else c.status,
+                               detail=f"{c.detail}; {note}" if c.detail else note)
+
+
+def _check_fc_net_offer(host: HostView) -> Check | None:
     """Networked Firecracker (net/1): each uplink this dispatcher's personalities use.
 
     Split by who runs it, because no single uid can see everything on a real host:

@@ -823,9 +823,10 @@ class Dispatcher:
         # (the privileged host capture helper) and the resulting host-only pcap is sealed into the
         # envelope as a trusted artifact. Default OFF — capture has storage/privacy implications and
         # needs netd running; the dispatcher itself stays cap-drop=ALL and never captures.
-        self._net_capture = os.environ.get(
-            "BLASTBOX_NET_CAPTURE", ""
-        ).strip().lower() in ("1", "true", "yes", "on")
+        # AG4: the SAME predicate node-status reads; while on, egress never routes warm.
+        from blastbox.host.netpolicy import capture_requested
+
+        self._net_capture = capture_requested(os.environ)
         # Optional TLS decrypt of the capture (P5): when on AND a keylog sits in the job's capture
         # dir, run GoGoRoboCap to seal decrypted+mixed pcaps alongside the raw capture. Default off
         # (needs the binary + key material); a hostile/absent keylog is a silent no-op.
@@ -1847,7 +1848,10 @@ class Dispatcher:
 
     def _warm_route(self, personality):
         """This dispatcher's static warm route for ``personality`` (AC-S), or None without a
-        warm pool that can network it."""
+        warm pool that can network it -- or while BLASTBOX_NET_CAPTURE is on (AG4: capture runs
+        only on the cold path, so a captured egress job never takes a warm slot)."""
+        if self._net_capture:
+            return None
         fn = getattr(self._pool, "warm_route", None) if self._pool is not None else None
         try:
             return fn(personality) if callable(fn) else None

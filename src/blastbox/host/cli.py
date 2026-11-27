@@ -1895,7 +1895,8 @@ def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
     stated, not guessed."""
     import os as _os
 
-    from blastbox.host.netpolicy import fc_uplink, parse_personalities
+    from blastbox.host.netpolicy import (CAPTURE_COLD_WHY, capture_requested, fc_uplink,
+                                         parse_personalities)
     from blastbox.host.pool_config import PoolConfig, networked_warm_pool
     from blastbox.host.runtime.fc_guest_net import route_for, warm_refusal
     from blastbox.host.runtime.fc_jail import JailSettings
@@ -1916,7 +1917,9 @@ def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
     cold_why = ""
     try:
         cfg = PoolConfig.from_env()
-        if not networked_warm_pool(cfg, env):
+        if capture_requested(env):
+            cold_why = CAPTURE_COLD_WHY                 # AG4: the dispatcher's own predicate
+        elif not networked_warm_pool(cfg, env):
             cold_why = (f"no networked warm pool on this dispatcher (BLASTBOX_POOL_RUNTIME="
                         f"{cfg.runtime or 'none'}, warm_snapshot={cfg.warm_snapshot})")
         else:

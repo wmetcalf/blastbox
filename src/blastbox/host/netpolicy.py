@@ -121,6 +121,18 @@ def dns_servers(personality: Personality) -> list[str]:
 ENV_FC_NET_UPLINK = "BLASTBOX_FC_NET_UPLINK"
 
 
+#: AG4 (marla full2): why a capture-on dispatcher runs every egress job cold.
+CAPTURE_COLD_WHY = "BLASTBOX_NET_CAPTURE is on (capture runs only on the cold path)"
+
+
+def capture_requested(env: Mapping[str, str]) -> bool:
+    """``BLASTBOX_NET_CAPTURE`` is on. Capture runs only on the COLD path (netd labels docker
+    egress workers; a Firecracker jail netns is not one), so while it is on no egress job routes
+    warm: the dispatcher's warm route (and so its grants gate and warm branch) and
+    ``pki node-status``'s would_run_warm both read THIS predicate."""
+    return env.get("BLASTBOX_NET_CAPTURE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def fc_uplink(personality: Personality) -> str | None:
     """The jail-helper uplink a personality routes Firecracker through (None = no FC network)."""
     name = personality.config.get(FC_UPLINK_KEY, "").strip()
