@@ -44,7 +44,7 @@ The mail Tor/VPN exits that were host `TransPort` / host `wg0` (policy table 200
 gateway containers. The jail helper only declares them:
 
 ```sh
---uplink mailtor=/run/netns/bbgw-mailtor,kind=routed,max=16
+--uplink mailtor=/run/netns/bbgw-mailtor,exit=tor,kind=routed,max=16
 --net-pool 10.252.0.0/16 --link-pool 10.251.0.0/16
 ```
 
@@ -66,7 +66,9 @@ BLASTBOX_ENGINE_EMAIL_RENDER_ALLOWED_RUNTIMES=firecracker
 
 A personality reaches a warm slot only when its `fc_uplink` is the pool's uplink, its exit is one
 the guest helper speaks (`none, drop, tor, openvpn, wireguard`), it does not ask for inspection,
-and it declares no destination filter: `egress_ports` / `block_internal` cannot be enforced on a
+its exit is the one the root DECLARED for the uplink (`--uplink ...,exit=`: the gateway IS the
+exit -- a label that differs routes cold, where netd honours it, and preflight `fc-net` names it
+"routes cold: exit mismatch"), and it declares no destination filter: `egress_ports` / `block_internal` cannot be enforced on a
 warm restore (the helper is policy-free), so such a personality runs **cold**, where netd enforces
 them. A pool therefore needs a personality carrying `fc_uplink=<its uplink>`; preflight `fc-net`
 WARNs when none routes warm, naming each that would not and why. The tier refuses to start
@@ -94,10 +96,13 @@ gateway", so a gateway that comes back (A->B->A) is usable again. An egress clai
 capacity, never counted against the base. A cascade forwards all of this to its FC tier. A warm
 receipt signs a VPN exit (openvpn/wireguard) only when verified -- today it is omitted.
 
-**Node grants:** a warm `openvpn`/`wireguard` job's exit is the local gateway container holding
-the provider profile, so on a node with a certificate (`BLASTBOX_NODE_CERT`) it needs the
-`credentials` grant in EVERY egress mode -- unlike a cold VPN job in global mode, which forwards
-over the overlay to a host that holds the profile.
+**Node grants:** a warm job's exit is the gateway behind the uplink -- a local container holding
+the provider profile -- so on a node with a certificate (`BLASTBOX_NODE_CERT`) a job that WOULD
+run warm on an uplink the root declared `exit=openvpn`/`wireguard` needs the `credentials` grant
+in every egress mode. "Would run warm" is one static predicate (the pool's uplink survived
+startup selection, its declared exit, `warm_refusal` empty), never a live slot, so the grants
+gate and the warm branch cannot disagree. Everything else runs cold under the egress-mode rule
+(a cold VPN job in global mode forwards over the overlay and needs no grant).
 
 ## Guest
 

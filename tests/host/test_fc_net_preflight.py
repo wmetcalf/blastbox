@@ -20,8 +20,8 @@ from .test_preflight import FakeHost, _by_name, _healthy, _proc
 JID = "0b4f6d1e-1111-4222-8333-944455556666"
 _OLD = {"protocol": 1, "firecracker": "1.16.0", "apparmor": True, "ready_port": 10000}
 _NEW = {**_OLD, "features": ["net/1"],
-        "uplinks": {"mailtor": {"kind": "routed", "netns_ino": 555},
-                    "registry": {"kind": "proxy-only", "netns_ino": 556}}}
+        "uplinks": {"mailtor": {"kind": "routed", "exit": "tor", "netns_ino": 555},
+                    "registry": {"kind": "proxy-only", "exit": "tor", "netns_ino": 556}}}
 _PERSONALITY = {"BLASTBOX_NETPOLICY_MAIL": "exit=tor,fc_uplink=mailtor"}
 #: A networked POOL: its bases boot with this uplink (what fc-jailer/fc-net gate on).
 _UPLINK_ENV = {**_PERSONALITY, "BLASTBOX_FC_NET_UPLINK": "mailtor"}

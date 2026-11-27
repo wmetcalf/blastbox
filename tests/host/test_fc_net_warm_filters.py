@@ -42,8 +42,8 @@ def _p(decl):
 ])
 def test_a_personality_with_destination_filters_never_routes_warm(extra, refused):
     p = _p(BASE + extra)
-    assert personality_ok(p, "mailtor") is (not refused)
-    why = warm_refusal(p, "mailtor")
+    assert personality_ok(p, "mailtor", "tor") is (not refused)
+    why = warm_refusal(p, "mailtor", "tor")
     assert bool(why) is refused
     if refused:
         assert "egress_ports" in why or "block_internal" in why
@@ -59,7 +59,7 @@ def test_the_dispatcher_never_runs_a_filtered_personality_warm(tmp_path, key, mo
 
     class Pool(FakeWarmPool):
         def supports_net_policy(self, p):            # the REAL gate the runtime uses
-            return personality_ok(p, "mailtor")
+            return personality_ok(p, "mailtor", "tor")
 
         def configure_network(self, slot, p):
             seen.append(p.config)
@@ -125,7 +125,8 @@ from .test_preflight import _by_name, _healthy  # noqa: E402
 
 _HELLO = {"protocol": 1, "firecracker": "1.16.0", "apparmor": True, "ready_port": 10000,
           "features": ["net/1"], "identity": "nsid",
-          "uplinks": {"mailtor": {"kind": "routed", "netns_ino": 555, "netns_id": 9}}}
+          "uplinks": {"mailtor": {"kind": "routed", "exit": "tor", "netns_ino": 555,
+                                  "netns_id": 9}}}
 
 
 def test_an_invalid_uplink_knob_is_a_dropped_fc_tier_in_preflight():

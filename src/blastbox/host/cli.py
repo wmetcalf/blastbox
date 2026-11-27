@@ -1825,6 +1825,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             # diagnostic added for "a node quietly not draining its queue" actively
             # contradicting the gate it exists to explain, on four of the eight tiers it
             # lists.
+            # The COLD answer per tier (a bare driver has no fc_uplink: never warm).
             status["would_run"] = {
                 name: (gate.refuse(engine=args.engine,
                                    personality=type("_P", (), {"exit_driver": name})())
@@ -1832,6 +1833,11 @@ def _pki_cmd(args: argparse.Namespace) -> int:
                 for name in ("none", "direct", "tor", "socks", "httpproxy",
                              "openvpn", "wireguard", "inetsim")
             }
+            # AC-S (marla round 12): the WARM answer per registry personality, through the
+            # SAME predicate the dispatcher uses -- the route it would build, then refuse().
+            warm = _would_run_warm(gate, args.engine)
+            if warm is not None:
+                status["would_run_warm"] = warm
             status["checked_engine"] = args.engine
         print(json.dumps(status, indent=2))
         return 0 if (not armed or value is not None) else 1
@@ -1839,6 +1845,56 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         print((pki_dir / "ca.crt").read_text(), end="")
         return 0
     return 2
+
+
+def _node_jail_hello(socket_path: str):
+    """The jail helper's hello (a seam for tests); raises when it cannot be asked."""
+    from blastbox.host.runtime.fc_jail import JailClient
+
+    client = JailClient(socket_path, timeout_s=5.0)
+    client.hello()
+    return client
+
+
+def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
+    """{personality: verdict} for every registry personality whose fc_uplink is this node's
+    BLASTBOX_FC_NET_UPLINK -- built as the dispatcher builds its warm route (jailed, the helper
+    lists the uplink with a strong identity, its ROOT-declared exit), then judged by the same
+    refuse(). None when this node has no networked pool."""
+    import os as _os
+
+    from blastbox.host.netpolicy import fc_uplink, parse_personalities
+    from blastbox.host.runtime.fc_guest_net import WarmRoute, warm_refusal
+    from blastbox.host.runtime.fc_jail import JailSettings
+
+    uplink = _os.environ.get("BLASTBOX_FC_NET_UPLINK", "").strip()
+    if not uplink:
+        return None
+    try:
+        personalities = [p for name, p in parse_personalities(dict(_os.environ)).items()
+                         if name != "none" and fc_uplink(p) == uplink]
+    except ValueError:
+        return None
+    exit_: "str | None" = ""
+    try:
+        settings = JailSettings.from_env(dict(_os.environ))
+        if settings.enabled:
+            client = _node_jail_hello(settings.socket_path)
+            entry = client.uplinks.get(uplink) if client.supports_net else None
+            if entry is not None and client.identity not in ("inode", "pending"):
+                exit_ = str(entry.get("exit") or "")
+    except Exception:  # noqa: BLE001 - an unreachable helper is UNKNOWN, never a guess
+        exit_ = None
+    out: dict[str, str] = {}
+    for p in personalities:
+        if exit_ is None:
+            out[p.name] = "unknown (jail helper unreachable)"
+            continue
+        why_cold = warm_refusal(p, uplink, exit_) if exit_ else "no warm route on this node"
+        route = None if why_cold else WarmRoute(uplink=uplink, exit=exit_)
+        refused = gate.refuse(engine=engine, personality=p, warm_route=route)
+        out[p.name] = refused or ("yes (warm)" if route is not None else f"cold: {why_cold}")
+    return out
 
 
 def _migrate_results_cmd(args) -> int:

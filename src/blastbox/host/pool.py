@@ -1833,6 +1833,13 @@ class WarmPool:
     # Properties
     # ------------------------------------------------------------------
 
+    def warm_route(self, personality: Any) -> Any:
+        """AC-S (marla round 12): the runtime's STATIC warm route for ``personality`` -- the
+        uplink and its root-declared exit -- or None. The ONE answer the grants gate and the
+        warm branch both read; it never depends on a live slot."""
+        fn = getattr(self._runtime, "warm_route", None)
+        return fn(personality) if callable(fn) else None
+
     def supports_net_policy(self, personality: Any) -> bool:
         """Whether an egress ``personality`` can take a warm slot NOW (net/1): the runtime can
         network it AND an IDLE slot's guest network helper answered. A busy capable slot is no

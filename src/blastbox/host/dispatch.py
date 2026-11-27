@@ -1479,6 +1479,11 @@ class Dispatcher:
         # about whether a peer is, and this node cannot see the fleet. Same reasoning,
         # and the same short shared defer, as the egress health gate.
         personality = self._resolve_personality(job)
+        # AC-S (marla round 12): ONE static warm route feeds the grants gate AND the warm branch
+        # below -- they cannot disagree (no slot liveness in it: refuse() runs before the claim,
+        # and an idle slot appearing between them must not turn "cold, no grant needed" into an
+        # ungranted warm run).
+        warm_route = self._warm_route(personality)
         # ONE COOLDOWN CHECK FOR BOTH REFUSAL PATHS. It used to sit below the
         # engine-not-here guard, so that path WROTE a cooldown entry and never consulted
         # it: the escalation lengthened a window nothing honoured, and the claim /
@@ -1553,7 +1558,8 @@ class Dispatcher:
             # and not the store — the claim/requeue amplification the comment claimed to fix
             # carried on every few seconds, and the "will not reconsider for 300s" it printed
             # was false.
-            why = self._grants_gate.refuse(engine=job.engine, personality=personality)
+            why = self._grants_gate.refuse(engine=job.engine, personality=personality,
+                                           warm_route=warm_route)
             if why is not None:
                 # THROTTLED AND ESCALATING, like the egress health gate below — and more
                 # necessary here, not less. That gate guards a TRANSIENT condition and still
@@ -1603,7 +1609,10 @@ class Dispatcher:
                 personality = self._resolve_personality(job)
                 egress = personality.exit_driver not in ("none", "drop")
                 net_check = getattr(self._pool, "supports_net_policy", None)
-                warm_egress = bool(egress and callable(net_check) and net_check(personality))
+                # The SAME warm_route the grants gate judged (AC-S): eligibility is never
+                # recomputed here, only slot availability is asked.
+                warm_egress = bool(egress and warm_route is not None and callable(net_check)
+                                   and net_check(personality))
                 if egress and not warm_egress:
                     _log.info("net_policy egress job_id=%s → bypassing warm slot (cold wires egress)",
                               job.job_id)
@@ -1833,7 +1842,17 @@ class Dispatcher:
         return self._grants_gate.egress_mode()
 
     def _holds_credentials(self, personality) -> bool:
-        return self._grants_gate.holds_credentials(personality)
+        return self._grants_gate.holds_credentials(
+            personality, warm_route=self._warm_route(personality))
+
+    def _warm_route(self, personality):
+        """This dispatcher's static warm route for ``personality`` (AC-S), or None without a
+        warm pool that can network it."""
+        fn = getattr(self._pool, "warm_route", None) if self._pool is not None else None
+        try:
+            return fn(personality) if callable(fn) else None
+        except Exception:  # noqa: BLE001 - unreadable => no warm route (fail cold, not open)
+            return None
 
     def _node_egress_health(self):
         """Cached verdict on whether THIS node can currently egress, or None to not gate.
@@ -2343,12 +2362,17 @@ class Dispatcher:
             signed_tier = slot_tier_fn(slot) if callable(slot_tier_fn) else self._tier
             # A VPN exit is signed only when VERIFIED, as on the cold path (_verified_net_claim):
             # net_up attests the jail's path to its uplink, not the gateway's tunnel (C6).
-            unverified = warm_personality.exit_driver in ("openvpn", "wireguard")
+            # AC-S: a networked slot's exit is the uplink's ROOT-declared gateway, never the
+            # label (they are equal whenever it ran warm; this signs what the traffic took).
+            route = (self._warm_route(warm_personality)
+                     if warm_personality.exit_driver not in ("none", "drop") else None)
+            signed_exit = route.exit if route is not None else warm_personality.exit_driver
+            unverified = signed_exit in ("openvpn", "wireguard")
             observation = None if receipt_input_sha256 is None else _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime="warm", worker_tier=signed_tier,
                 net_policy_effective=None if unverified else warm_personality.name,
-                net_exit=None if unverified else warm_personality.exit_driver,
+                net_exit=None if unverified else signed_exit,
                 started_at_ms=started_at_ms, finished_at_ms=finished_at_ms)
 
             # The guest is done; the sealing phase below (rdump materialize, output-cap, validate,

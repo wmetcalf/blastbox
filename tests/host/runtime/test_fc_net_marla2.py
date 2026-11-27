@@ -186,7 +186,7 @@ def test_a_policy_name_the_guest_refuses_never_routes_warm(suffix):
     from blastbox.host.runtime.fc_guest_net import personality_ok
 
     reg = parse_personalities({"BLASTBOX_NETPOLICY_" + suffix: "exit=tor,fc_uplink=mailtor"})
-    assert personality_ok(reg[suffix.lower()], "mailtor") is False
+    assert personality_ok(reg[suffix.lower()], "mailtor", "tor") is False
 
 
 def test_personality_ok_is_exactly_the_guests_own_check():
@@ -196,7 +196,7 @@ def test_personality_ok_is_exactly_the_guests_own_check():
 
     for p in (TOR, Personality(name="vpn_1", exit_driver="wireguard",
                                config={"fc_uplink": UPLINK, "dns": "1.1.1.1 9.9.9.9"})):
-        assert personality_ok(p, UPLINK)
+        assert personality_ok(p, UPLINK, p.exit_driver)
         check_configuration(guest_config(SimpleNamespace(guest_cidr="10.250.0.6/30",
                                                          gateway_ipv4="10.250.0.5"),
                                          p, realtime=1.8e9))
@@ -208,4 +208,4 @@ def test_the_cold_resolver_list_grammar_works_warm():
 
     p = _parse_decl("mailtor", "exit=tor,fc_uplink=mailtor,dns=1.1.1.1 9.9.9.9")
     assert worker_resolv_conf(p).startswith("nameserver 1.1.1.1\nnameserver 9.9.9.9\n")
-    assert personality_ok(p, "mailtor") and _resolvers(p) == ["1.1.1.1", "9.9.9.9"]
+    assert personality_ok(p, "mailtor", "tor") and _resolvers(p) == ["1.1.1.1", "9.9.9.9"]

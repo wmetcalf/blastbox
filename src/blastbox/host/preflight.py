@@ -1170,11 +1170,18 @@ def _root_missing_uplinks(host: HostView, socket_path: str) -> str:
             "NAME=/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it") if missing else ""
 
 
-def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]") -> str:
+def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]",
+                       exit: "str | None" = None) -> str:
     """Z11 (marla full sweep): why this networked pool routes nothing warm -- no declared
     personality passes the runtime's own gate on its uplink -- naming each personality that
-    names the uplink but would not route warm, with warm_refusal's reason ('' = one does)."""
-    from blastbox.host.netpolicy import fc_uplink, parse_personalities  # noqa: PLC0415
+    names the uplink but would not route warm, with warm_refusal's reason ('' = one does).
+    ``exit`` is the uplink's ROOT-declared exit (hello / uplinks.json); None = not known here,
+    judged as if each label matched. A label that differs from it routes cold (AC-S)."""
+    from blastbox.host.netpolicy import (  # noqa: PLC0415
+        Personality,
+        fc_uplink,
+        parse_personalities,
+    )
     from blastbox.host.runtime.fc_guest_net import warm_refusal  # noqa: PLC0415
 
     if not wanted:
@@ -1184,13 +1191,19 @@ def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]") -> str:
         personalities = [p for name, p in parse_personalities(env).items() if name != "none"]
     except ValueError:
         return ""
+    def why(p: "Personality") -> str:
+        return warm_refusal(p, uplink, p.exit_driver if exit is None else exit)
+
+    online = [p for p in personalities if p.exit_driver not in ("none", "drop")]
+    # AC-S: a personality on this uplink whose exit is not what its gateway IS routes cold --
+    # loud at deploy, whether or not another one routes warm.
+    mismatch = [f"{p.name} routes cold: exit mismatch ({why(p)})" for p in online
+                if exit is not None and fc_uplink(p) == uplink and p.exit_driver != exit]
     # AA4: an offline exit (none/drop) is never networked by the dispatcher, so it does not
     # count as routing warm -- even though the guest helper accepts it.
-    if any(not warm_refusal(p, uplink) for p in personalities
-           if p.exit_driver not in ("none", "drop")):
-        return ""
-    named = [f"{p.name} ({warm_refusal(p, uplink)})" for p in personalities
-             if fc_uplink(p) == uplink and p.exit_driver not in ("none", "drop")]
+    if any(not why(p) for p in online):
+        return "; ".join(mismatch)
+    named = [f"{p.name} ({why(p)})" for p in online if fc_uplink(p) == uplink]
     note = (f"no personality routes warm on uplink {uplink}: egress on this pool runs cold -- "
             f"add fc_uplink={uplink}")
     return note + (f"; not routed warm: {', '.join(named)}" if named else "")
@@ -1233,9 +1246,6 @@ def _check_fc_net(host: HostView) -> Check | None:
     cold = [u for u in named if u not in wanted]
     cold_note = (f"personalities naming fc_uplink {', '.join(cold)} run cold here: this pool's "
                  f"BLASTBOX_FC_NET_UPLINK is {wanted[0] if wanted else 'unset'}") if cold else ""
-    warm_note = _warm_routing_note(host.env, wanted)
-    if warm_note:
-        cold_note = "; ".join(n for n in (cold_note, warm_note) if n)
     if not wanted:
         return Check("fc-net", Status.WARN, cold_note, doc)
     if not _fc_jailed(host.env):
@@ -1265,6 +1275,11 @@ def _check_fc_net(host: HostView) -> Check | None:
         problem, _ = _jail_net_offer(info, host.env)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
+        ups = info.get("uplinks")
+        entry = ups.get(wanted[0]) if isinstance(ups, Mapping) else None
+        warm_note = _warm_routing_note(host.env, wanted, str(
+            (entry or {}).get("exit") or "") if isinstance(entry, Mapping) else None)
+        warm_note = "; ".join(n for n in (cold_note, warm_note) if n)
         if info.get("identity") in _WEAK_IDENTITIES:
             # AA5: the weak identity first -- "add fc_uplink" cannot help on this host.
             return Check("fc-net", Status.WARN, "; ".join(
@@ -1350,6 +1365,11 @@ def _check_fc_net(host: HostView) -> Check | None:
                          "it restarts")
     if cold_note:
         notes.append(cold_note)
+    root_exit = (str(declared[wanted[0]].get("exit") or "")
+                 if declared and wanted[0] in declared else None)
+    warm_note = _warm_routing_note(host.env, wanted, root_exit)
+    if warm_note:
+        notes.append(warm_note)
     if problems:
         return Check("fc-net", Status.FAIL, "; ".join(problems + notes), doc)
     if notes:

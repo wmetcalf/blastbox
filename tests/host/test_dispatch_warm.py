@@ -181,6 +181,16 @@ class FakeWarmPool:
         # models the gate-saw-idle-then-slot-died race the requeue exists to handle.
         return 1
 
+    def warm_route(self, personality):
+        """Test seam (AC-S): a fake pool that says it can network ``personality`` routes it warm
+        on an uplink whose declared exit is the personality's own (production computes this
+        statically from the runtime; see SnapshotSlotRuntime.warm_route)."""
+        check = getattr(self, "supports_net_policy", None)
+        if callable(check) and check(personality):
+            from blastbox.host.runtime.fc_guest_net import WarmRoute
+            return WarmRoute(uplink="mailtor", exit=personality.exit_driver)
+        return None
+
     def claim(self, *, timeout_s: float) -> Slot | None:
         return self._slot
 

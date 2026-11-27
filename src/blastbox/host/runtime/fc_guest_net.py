@@ -15,7 +15,7 @@ import json
 import socket
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from blastbox.host.netpolicy import Personality, dns_servers, fc_uplink
 
@@ -38,7 +38,17 @@ class GuestNetworkRefused(RuntimeError):
     (the only network-setup failure that is a worker fault)."""
 
 
-def warm_refusal(personality: Personality, uplink: str) -> str:
+class WarmRoute(NamedTuple):
+    """AC-S (marla round 12): how a job WOULD run warm on this dispatcher -- the pool's uplink
+    (it survived startup selection) and the exit the ROOT declared for it, i.e. what the gateway
+    behind it IS. Static: every input is fixed at startup or per job, never slot liveness, so
+    the grants gate and the warm branch -- fed the SAME object -- cannot disagree."""
+
+    uplink: str
+    exit: str
+
+
+def warm_refusal(personality: Personality, uplink: str, exit: str) -> str:
     """Why ``personality`` may NOT run warm on a pool whose jails use ``uplink`` ('' = it
     may). The warm path runs a personality only if every restriction it declares is enforced
     by construction: the helper is policy-free and the guest frame carries no filter, so a
@@ -52,6 +62,13 @@ def warm_refusal(personality: Personality, uplink: str) -> str:
                 f"(add fc_uplink={uplink})")
     if personality.exit_driver not in SUPPORTED:
         return f"exit={personality.exit_driver} is not served warm"
+    # The uplink's gateway IS the exit: a label that differs would run warm through a gateway
+    # it does not name -- and be governed, and signed, by the label. Cold honours the label.
+    if not exit:
+        return (f"uplink {uplink!r} declares no exit (--uplink ...,exit=): egress runs cold")
+    if personality.exit_driver != exit:
+        return (f"exit={personality.exit_driver} does not match uplink {uplink}'s gateway "
+                f"(exit={exit}): egress runs cold")
     if personality.inspect:
         return "inspect is not served warm"
     filters = egress_filters(personality)
@@ -81,9 +98,10 @@ def egress_filters(personality: Personality) -> "list[str]":
     return out
 
 
-def personality_ok(personality: Personality, uplink: str) -> bool:
-    """Whether ``personality`` may run on a pool whose jails use ``uplink`` (warm_refusal)."""
-    return not warm_refusal(personality, uplink)
+def personality_ok(personality: Personality, uplink: str, exit: str) -> bool:
+    """Whether ``personality`` may run on a pool whose jails use ``uplink``, whose gateway the
+    root declared as ``exit`` (warm_refusal)."""
+    return not warm_refusal(personality, uplink, exit)
 
 
 #: A syntactically valid lease, for checking a personality before any jail exists.

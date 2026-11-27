@@ -1315,6 +1315,15 @@ class CascadingRuntime:
         return self._delegate(slot, "host_warm_control")(slot)
 
     # -- net/1 networked warm restores (C5) --------------------------------
+    def warm_route(self, personality: Any) -> Any:
+        """The first member tier's static warm route for ``personality`` (AC-S), or None."""
+        for t in self.tiers:
+            fn = getattr(t.runtime, "warm_route", None)
+            route = fn(personality) if callable(fn) else None
+            if route is not None:
+                return route
+        return None
+
     def supports_net_policy(self, personality: Any) -> bool:
         """Any member can run this egress personality warm (only a networked FC tier can)."""
         for t in self.tiers:

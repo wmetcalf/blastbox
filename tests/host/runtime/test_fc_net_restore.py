@@ -38,7 +38,7 @@ class _NetJail(_FakeJail):
     def __init__(self, tmp_path: Path, *, net: bool = True) -> None:
         super().__init__(tmp_path)
         self.supports_net = net
-        self.uplinks = {UPLINK: {"kind": "routed", "netns_ino": 555}} if net else {}
+        self.uplinks = {UPLINK: {"kind": "routed", "exit": "tor", "netns_ino": 555}} if net else {}
         self._nets: dict[str, JailNet] = {}
         self.net_ups: list[str] = []
 
@@ -236,6 +236,7 @@ def _runtime(tmp_path, handles, *, uplink=UPLINK, jailed=True):
     cfg = _net_cfg(tmp_path, uplink)
     rt = SnapshotSlotRuntime(cfg, _Mgr(handles), settle_s=0.0)
     rt._jailed = jailed
+    rt._declared_net_exit = "tor"           # the root declared the uplink's gateway (AC-S)
     return rt
 
 

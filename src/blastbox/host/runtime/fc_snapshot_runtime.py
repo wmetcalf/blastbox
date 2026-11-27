@@ -358,13 +358,28 @@ class SnapshotSlotRuntime:
         uplink = str(getattr(self._cfg, "fc_net_uplink", "") or "")
         return uplink if uplink and self._jailed else ""
 
-    def supports_net_policy(self, personality: Any) -> bool:
-        """Whether an egress job with ``personality`` may take a warm slot here: a jailed pool
-        networked through the uplink the personality names, an exit the guest helper speaks,
-        no inspection, and at least one live slot whose guest helper answered."""
-        from blastbox.host.runtime.fc_guest_net import personality_ok
+    #: AC-S: the exit the ROOT declared for this pool's uplink (hello, at startup selection);
+    #: "" serves no egress warm.
+    _declared_net_exit: str = ""
 
-        if not personality_ok(personality, self._net_uplink()):
+    def _net_exit(self) -> str:
+        return str(self._declared_net_exit or "")
+
+    def warm_route(self, personality: Any) -> "Any":
+        """AC-S (marla round 12): the STATIC warm route for ``personality`` -- this pool's
+        post-selection uplink and its root-declared exit, when warm_refusal admits it -- or
+        None. No slot liveness: the grants gate and the warm branch read the same answer."""
+        from blastbox.host.runtime.fc_guest_net import WarmRoute, warm_refusal
+
+        uplink, exit_ = self._net_uplink(), self._net_exit()
+        if not uplink or warm_refusal(personality, uplink, exit_):
+            return None
+        return WarmRoute(uplink=uplink, exit=exit_)
+
+    def supports_net_policy(self, personality: Any) -> bool:
+        """Whether an egress job with ``personality`` may take a warm slot here: it has a warm
+        route (warm_route), and at least one live slot whose guest helper answered."""
+        if self.warm_route(personality) is None:
             return False
         with self._lock:
             handles = list(self._handles.values())
@@ -386,13 +401,13 @@ class SnapshotSlotRuntime:
         acknowledge. Returns the Safety Label evidence. Any failure raises: the dispatcher
         fails the job and the slot is recycled dirty -- never retried, never sent input."""
         from blastbox.host.netpolicy import fc_uplink
-        from blastbox.host.runtime.fc_guest_net import configure_guest_network, personality_ok
+        from blastbox.host.runtime.fc_guest_net import configure_guest_network
 
         from blastbox.host.runtime.fc_guest_net import _resolvers
 
         _resolvers(personality)     # an invalid resolver config fails BEFORE any net_up (C11)
         uplink = self._net_uplink()
-        if not personality_ok(personality, uplink):
+        if self.warm_route(personality) is None:
             raise RuntimeError(f"personality {personality.name!r} (uplink "
                                f"{fc_uplink(personality)!r}) cannot run on this pool's uplink "
                                f"{uplink or 'none'!r}")
@@ -983,5 +998,15 @@ def select_snapshot_runtime(
     # Same knob as the gVisor tier: one shared SnapshotManager, one readiness budget,
     # and neither construction site used to pass one (issue #147).
     manager = SnapshotManager.from_env(base_dir, backend, ack_capable=ack_capable)
-    return SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable,
-                               jailed=jail is not None)
+    rt = SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable,
+                             jailed=jail is not None)
+    if uplink and jail is not None:
+        # AC-S: the exit the ROOT declared for the uplink (hello), recorded beside it -- an
+        # uplink the helper declares no exit for serves no egress warm.
+        entry = getattr(jail, "uplinks", {}).get(uplink) or {}
+        rt._declared_net_exit = str(entry.get("exit") or "")
+        if not rt._declared_net_exit:
+            _log.warning("BLASTBOX_FC_NET_UPLINK=%s: the jail helper declares no exit for it "
+                         "(--uplink %s=...,exit=tor|openvpn|wireguard); no egress job runs warm",
+                         uplink, uplink)
+    return rt
