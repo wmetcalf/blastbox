@@ -408,7 +408,8 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
 - The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
   user namespace; not the host's, the helper's, the calling dispatcher's or a jail's). The first
   time a gateway netns instance is used (by namespace ID: NS_GET_ID, else SO_NETNS_COOKIE; a
-  kernel with neither, 5.10 LTS, offers no uplink and preflight fc-net WARNs), its orphan peers are swept and its routes are
+  kernel with neither, 5.10 LTS, offers no uplink and preflight fc-net WARNs; a probe with no
+  definite answer at startup is `pending`: re-probed lazily, no uplink offered meanwhile), its orphan peers are swept and its routes are
   checked against the pools: a route INSIDE a pool, or a kernel (connected, `proto kernel`) subnet
   overlapping one, is a conflict; supernets (OpenVPN `def1` 0.0.0.0/1 + 128.0.0.0/1, a pushed
   10.0.0.0/8, wg-quick's `10.0.0.0/8 dev wg0`, tun2socks' `0.0.0.0/1 dev tun0`) are not. An uplink

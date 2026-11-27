@@ -655,6 +655,10 @@ _SO_NETNS_COOKIE = 71
 #: How long a cookie read's setns thread may take before the read counts as FAILED.
 _COOKIE_JOIN_S = 2.0
 IDENTITY_NSID, IDENTITY_COOKIE, IDENTITY_INODE = "nsid", "cookie", "inode"
+#: Ruling M (marla round 7): the probe has no DEFINITE answer yet -- re-probed lazily, reads
+#: fail closed meanwhile, and no uplink is offered.
+IDENTITY_PENDING = "pending"
+PENDING_IDENTITY = "netns identity pending"
 #: Why a weak-identity host offers no uplink (hello's ``error``).
 WEAK_IDENTITY = ("weak netns identity (kernel lacks NS_GET_ID and SO_NETNS_COOKIE, needs "
                  ">=5.14): networked warm restores are off, egress runs cold")
@@ -707,6 +711,8 @@ def _namespace_id(fd: int, method: str) -> "int | None":
         return _ns_get_id(fd)
     if method == IDENTITY_COOKIE:
         return _netns_cookie(fd)
+    if method == IDENTITY_PENDING:
+        raise OSError(errno.EAGAIN, PENDING_IDENTITY)
     return None
 
 
@@ -717,13 +723,14 @@ _PROBE_ATTEMPTS = 3
 _PROBE_BACKOFF_S = 0.2
 
 
-def probe_identity_method(path: str = "/proc/self/ns/net") -> str:
+def probe_identity_method(path: str = "/proc/self/ns/net", attempts: "int | None" = None) -> str:
     """Which namespace identity this host has, probed on the helper's own netns: ``nsid``
-    (NS_GET_ID), ``cookie`` (SO_NETNS_COOKIE) or ``inode`` (weak: recyclable, so no uplink
-    is offered). Only a DEFINITE errno proves a mechanism absent; an indefinite failure (a late
-    or unstartable cookie thread, EPERM, ...) is retried, and one that stays indefinite is
-    ``cookie`` -- strong but unavailable, so each read fails closed -- never ``inode``."""
-    for attempt in range(_PROBE_ATTEMPTS):
+    (NS_GET_ID), ``cookie`` (SO_NETNS_COOKIE), ``inode`` (BOTH definitely absent: weak and
+    recyclable, so no uplink is offered) or ``pending``. Only a DEFINITE errno proves a
+    mechanism absent; an indefinite failure (a late or unstartable cookie thread, EPERM, ...)
+    is retried, and one that stays indefinite is ``pending`` (ruling M) -- never latched."""
+    attempts = _PROBE_ATTEMPTS if attempts is None else attempts
+    for attempt in range(attempts):
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         try:
             try:
@@ -740,12 +747,12 @@ def probe_identity_method(path: str = "/proc/self/ns/net") -> str:
             os.close(fd)
         if nsid_absent and cookie_absent:
             return IDENTITY_INODE
-        if attempt + 1 < _PROBE_ATTEMPTS:
+        if attempt + 1 < attempts:
             time.sleep(_PROBE_BACKOFF_S * (attempt + 1))
     _log.warning("fc_jail.identity_probe_indefinite: neither NS_GET_ID nor SO_NETNS_COOKIE "
-                 "answered definitely in %d attempts; assuming cookie (reads fail closed)",
-                 _PROBE_ATTEMPTS)
-    return IDENTITY_COOKIE
+                 "answered definitely in %d attempt(s); identity pending (re-probed lazily, "
+                 "no uplink offered meanwhile)", attempts)
+    return IDENTITY_PENDING
 
 
 _HOST_IDENTITY: "list[str]" = []
@@ -1380,10 +1387,10 @@ class Helper:
         if ns_inspect is None:
             # Ruling B (marla round 5): the identity method is decided ONCE, here, on the
             # helper's own netns -- never per call by timing.
-            method = identity or probe_identity_method()
-            self.identity = method
+            self.identity = identity or probe_identity_method()
+            # Reads the CURRENT identity: a pending one that latches rebinds the inspector.
             self._ns_inspect: "Callable[[str], NsInfo]" = (
-                lambda path: _inspect_netns(path, method))
+                lambda path: _inspect_netns(path, self.identity))
         else:
             self._ns_inspect = ns_inspect
             self.identity = identity or (
@@ -1391,6 +1398,12 @@ class Helper:
                 else IDENTITY_INODE)
         if self.identity == IDENTITY_INODE and cfg.uplinks:
             _log.warning("fc_jail.weak_identity %s", WEAK_IDENTITY)
+        #: Ruling M: a pending identity is re-probed (one attempt, at most every
+        #: _IDENTITY_REPROBE_S) on hello and on every spawn/net_up verification.
+        self._probe: "Callable[[], str]" = lambda: probe_identity_method(attempts=1)
+        self._identity_lock = threading.Lock()
+        self._identity_next = 0.0
+        self._uplink_map_written: "Path | None" = None
         self._uplinks = {u.name: u for u in cfg.uplinks}
         self._guest_pool = AddrPool(ipaddress.IPv4Network(cfg.net_pool), 30)
         self._link_pool = AddrPool(ipaddress.IPv4Network(cfg.link_pool), 31)
@@ -1695,6 +1708,7 @@ class Helper:
     def write_uplink_map(self, path: Path) -> None:
         """The operator's uplink config, for a ROOT preflight (which the helper never answers):
         root:<socket group> 0640 next to the socket. Names, netns names, kinds and caps only."""
+        self._uplink_map_written = path
         data = {"features": list(FEATURES), "identity": self.identity, "uplinks": {
             u.name: {"netns": u.netns, "kind": u.kind, "max": u.max_jails,
                      "total": u.total_max, "allow": list(u.allow)} for u in self.cfg.uplinks}}
@@ -1710,11 +1724,35 @@ class Helper:
             os.close(fd)
         os.replace(tmp, path)
 
+    _IDENTITY_REPROBE_S = 1.0
+
+    def _reprobe_identity(self) -> None:
+        """Ruling M: while the identity is pending, re-probe (rate-limited, serialised); the
+        first DEFINITE answer latches, and the uplink map is rewritten to say so."""
+        if self.identity != IDENTITY_PENDING:
+            return
+        with self._identity_lock:
+            now = time.monotonic()
+            if self.identity != IDENTITY_PENDING or now < self._identity_next:
+                return
+            self._identity_next = now + self._IDENTITY_REPROBE_S
+            got = self._probe()
+            if got == IDENTITY_PENDING:
+                return
+            self.identity = got
+        _log.warning("fc_jail.identity_latched %s (was pending)", got)
+        if self._uplink_map_written is not None:
+            with contextlib.suppress(OSError):
+                self.write_uplink_map(self._uplink_map_written)
+
     def _verify_uplink(self, up: Uplink, *, expect_ino: "int | None" = None,
                        owner: "Owner | None" = None) -> int:
         """Re-verify, from the kernel, that the uplink's netns is a NETWORK namespace owned by
         the initial user namespace and is none of: the host's, the helper's own, a jail's.
         Returns its GENERATION (the namespace ID). Called at every networked spawn and net_up."""
+        self._reprobe_identity()
+        if self.identity == IDENTITY_PENDING:
+            raise HelperError("uplink_unavailable", f"{up.name}: {PENDING_IDENTITY} (transient)")
         path = _jp(str(self._netns_dir), up.netns)
         try:
             info = self._ns_inspect(path)
@@ -1832,9 +1870,12 @@ class Helper:
                 # The gateway netns at that name was replaced (or removed): the old one, where
                 # this peer lived, routes no new jail, so the lease cannot be mis-delivered.
                 return True
-            show = self._run([self.cfg.ip, "-n", lease.uplink.netns, "link", "show", "dev",
-                              lease.peer], capture_output=True, check=False, timeout=10)
-            return show.returncode != 0
+            # Ruling L: only a SUCCESSFUL listing without the peer is "gone". A non-zero rc
+            # (255: cannot enter the netns), a failed spawn or a timeout proves nothing.
+            try:
+                return lease.peer not in self._uplink_peers(lease.uplink)
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                return False
 
         gone = peer_gone()
         if not gone:
@@ -1842,8 +1883,9 @@ class Helper:
             if not jail.net_peer_seen:
                 jail.net_peer_seen = now
             if now >= jail.net_peer_seen + self._peer_grace_s:
-                self._run([self.cfg.ip, "-n", lease.uplink.netns, "link", "del", lease.peer],
-                          capture_output=True, check=False, timeout=10)
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    self._run([self.cfg.ip, "-n", lease.uplink.netns, "link", "del",
+                               lease.peer], capture_output=True, check=False, timeout=10)
                 gone = peer_gone()
         if not gone:
             jail.orphaned = True
@@ -1990,11 +2032,14 @@ class Helper:
     def op_hello(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         # net/1 is ADDITIVE: an old dispatcher reads only protocol and ready_port. Each uplink's
         # inode is re-read now (None = its gateway netns is absent or failed verification).
+        self._reprobe_identity()
         uplinks: dict[str, Any] = {}
         for up in self.cfg.uplinks:
             bad = self._net_bad or self._uplink_bad.get(up.name, "")
             if not bad and self.identity == IDENTITY_INODE:
                 bad = WEAK_IDENTITY
+            elif not bad and self.identity == IDENTITY_PENDING:
+                bad = PENDING_IDENTITY
             try:
                 ino: "int | None" = None if bad else self._verify_uplink(up)
             except HelperError:
@@ -2798,11 +2843,19 @@ class Helper:
         if jail.profile is not None:
             _remove_profile(jail.profile)
             jail.profile = None
-        self._run([self.cfg.ip, "netns", "del", jail.netns], capture_output=True,
-                  check=False, timeout=10)
         # net/1: the addresses stay this jail's until its netns AND its gateway-side peer are
-        # confirmed gone; otherwise this raises and the monitor retries.
-        self._teardown_net(jail)
+        # confirmed gone; otherwise this raises and the monitor retries. ANY failure here
+        # reaches the monitor (ruling L): a plain exception must never bypass it.
+        try:
+            self._run([self.cfg.ip, "netns", "del", jail.netns], capture_output=True,
+                      check=False, timeout=10)
+            self._teardown_net(jail)
+        except HelperError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - routed to the monitor, never swallowed
+            jail.orphaned = True
+            raise HelperError("cleanup_failed",
+                              f"{jail.id}: network teardown: {type(exc).__name__}: {exc}") from exc
         with contextlib.suppress(FileNotFoundError):
             os.unlink(_jp(str(self.cfg.bin_dir), exec_name(jail.id)))
         errs: list[str] = []

@@ -1146,9 +1146,182 @@ def test_definite_absence_of_both_is_weak(monkeypatch):
 
 
 def test_an_indefinite_probe_is_strong_but_fails_closed_per_call(monkeypatch):
-    """Still indefinite after the retries: ``cookie`` (strong, unavailable) -- each read then
-    raises (uplink_unavailable), never the inode."""
+    """Still indefinite after the retries: ``pending`` (ruling M) -- each read then raises
+    (uplink_unavailable), never the inode."""
     _cookie_kernel(monkeypatch, lambda fd, nstype=0: time.sleep(0.3))
-    assert h.probe_identity_method() == "cookie"
+    assert h.probe_identity_method() == "pending"
     with pytest.raises(OSError):
-        h._inspect_netns("/proc/self/ns/net", method="cookie")
+        h._inspect_netns("/proc/self/ns/net", method="pending")
+
+
+# --------------------------------------------------------------------------- marla round 7
+def _unreadable_gateway(net, err=None):
+    """A lagging-peer teardown whose gateway ID read fails (ruling F's 'maybe the same')."""
+    net.gen()
+    jail, reply = net.spawn_restore()
+    lease = ipaddress.ip_network(reply["net"]["guest_cidr"], strict=False)
+    net.kill(jail)
+    net.fake.lagging_peers.add(jail.net_peer)
+    net.helper._peer_wait_s = 0.0
+    upath = str(net.fake.netns_dir / UPNS)
+    fake = net.helper._ns_inspect
+
+    def inspect(path):
+        if path == upath:
+            raise err or OSError(errno.EIO, "io")
+        return fake(path)
+    net.helper._ns_inspect = inspect
+    return jail, lease, fake
+
+
+def _freed(net, lease):
+    return any(net.helper._guest_pool.net(i) == lease for i in net.helper._guest_pool._free)
+
+
+def _is_peer_look(argv):
+    return "-n" in argv and "show" in argv and "del" not in argv
+
+
+@pytest.mark.parametrize("err", [OSError(errno.EACCES, "denied"), OSError(errno.EIO, "io")])
+def test_an_unenterable_gateway_netns_is_not_peer_gone(net, err):
+    """W4 (ruling L): ip exiting 255 ("Cannot open network namespace") proves nothing: only a
+    SUCCESSFUL listing without the peer releases the lease."""
+    jail, lease, _ = _unreadable_gateway(net, err)
+    real = net.helper._run
+
+    def run(argv, **kw):
+        if _is_peer_look(argv):
+            return subprocess.CompletedProcess(argv, 255, b"", b"Cannot open network namespace")
+        return real(argv, **kw)
+    net.helper._run = run
+    assert _code(lambda: net.destroy(jail)) == "cleanup_failed"
+    assert jail.orphaned and not _freed(net, lease)
+
+
+def test_a_successful_listing_without_the_peer_releases_after_one_look(net):
+    jail, lease, _ = _unreadable_gateway(net)
+    net.fake.lagging_peers.discard(jail.net_peer)
+    net.fake.finish_cleanup()
+    net.fake.links[UPNS].pop(jail.net_peer, None)
+    net.destroy(jail)
+    assert _freed(net, lease)
+
+
+@pytest.mark.parametrize("exc", [BlockingIOError(errno.EAGAIN, "fork"),
+                                 subprocess.TimeoutExpired(["ip"], 10)])
+def test_an_ip_that_cannot_run_orphans_the_jail_for_the_monitor(net, exc):
+    """W5 (ruling L): an OSError/TimeoutExpired from `ip` during the peer look is
+    cleanup_failed with orphaned set (the monitor retries); a later healthy pass releases."""
+    jail, lease, fake = _unreadable_gateway(net, OSError(errno.EAGAIN, "no thread"))
+    real = net.helper._run
+
+    def run(argv, **kw):
+        if _is_peer_look(argv):
+            raise exc
+        return real(argv, **kw)
+    net.helper._run = run
+    assert _code(lambda: net.destroy(jail)) == "cleanup_failed"
+    assert jail.orphaned and not _freed(net, lease)
+    net.helper._run = real
+    net.helper._ns_inspect = fake
+    net.fake.finish_cleanup()
+    net.helper._teardown_net(jail)
+    assert _freed(net, lease)
+
+
+def test_a_plain_exception_from_the_netns_delete_reaches_the_monitor(net):
+    """W5: any non-HelperError from the net steps of destroy is cleanup_failed + orphaned."""
+    net.gen()
+    jail, _ = net.spawn_restore()
+    net.kill(jail)
+    real = net.helper._run
+
+    def run(argv, **kw):
+        if "netns" in argv and "del" in argv:
+            raise subprocess.TimeoutExpired(argv, 10)
+        return real(argv, **kw)
+    net.helper._run = run
+    assert _code(lambda: net.destroy(jail)) == "cleanup_failed"
+    assert jail.orphaned
+
+
+def _weak_kernel(monkeypatch, late_calls):
+    """5.10: no NS_GET_ID (ENOTTY), no SO_NETNS_COOKIE (ENOPROTOOPT); the first
+    ``late_calls`` cookie threads are slow (a loaded host)."""
+    _no_ns_get_id(monkeypatch)
+
+    class NoCookie:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def getsockopt(self, *a):
+            raise OSError(errno.ENOPROTOOPT, "Protocol not available")
+    monkeypatch.setattr(h.socket, "socket", NoCookie)
+    monkeypatch.setattr(h, "_COOKIE_JOIN_S", 0.05)
+    monkeypatch.setattr(h, "_PROBE_BACKOFF_S", 0.0)
+    calls = []
+
+    def setns(fd, nstype=0):
+        calls.append(1)
+        if len(calls) <= late_calls:
+            time.sleep(0.3)
+    monkeypatch.setattr(h.os, "setns", setns)
+
+
+def test_a_late_first_attempt_on_a_weak_kernel_is_retried_into_inode(monkeypatch):
+    """W3: pins the retry (goes red with _PROBE_ATTEMPTS = 1)."""
+    _weak_kernel(monkeypatch, late_calls=1)
+    assert h.probe_identity_method() == "inode"
+
+
+def test_an_indefinite_probe_is_pending_never_latched(monkeypatch):
+    """W3 (ruling M): indefinite through every attempt is 'pending' -- never cookie or inode."""
+    _weak_kernel(monkeypatch, late_calls=99)
+    assert h.probe_identity_method() == "pending"
+
+
+def test_a_pending_helper_reprobes_lazily_and_latches_the_first_definite_answer(net):
+    """W3: while pending, hello says so (each uplink unavailable with the pending error);
+    the lazy re-probe on hello latches inode, and hello then carries the weak error."""
+    answers = iter(["pending", "inode"])
+    net.helper.identity = "pending"
+    net.helper._probe = lambda: next(answers)
+    net.helper._identity_next = 0.0
+    hello, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert hello["identity"] == "pending"
+    entry = hello["uplinks"][UPLINK]
+    assert entry["netns_id"] is None and entry["error"] == "netns identity pending"
+    net.helper._identity_next = 0.0
+    hello, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert hello["identity"] == "inode"
+    assert "weak netns identity" in hello["uplinks"][UPLINK]["error"]
+
+
+def test_a_pending_strong_host_fails_closed_then_serves_once_it_answers(net):
+    """W3: a strong host indefinite at startup: restores are refused (transient) while
+    pending; the re-probe on the next spawn latches cookie and restores succeed."""
+    answers = iter(["pending", "cookie"])
+    net.helper.identity = "pending"
+    net.helper._probe = lambda: next(answers)
+    net.helper._identity_next = 0.0
+    net.gen()
+    assert _code(lambda: net.spawn_restore(jail_id="jail-0001-a")) == "uplink_unavailable"
+    net.helper._identity_next = 0.0
+    _, reply = net.spawn_restore(jail_id="jail-0002-b")
+    assert net.helper.identity == "cookie" and reply["net"]["guest_cidr"]
+
+
+def test_the_reprobe_is_rate_limited(net):
+    calls = []
+    net.helper.identity = "pending"
+    net.helper._probe = lambda: calls.append(1) or "pending"
+    net.helper._identity_next = 0.0
+    for _ in range(5):
+        net.helper.op_hello(net.owner, {"op": "hello"}, [])
+    assert len(calls) == 1
