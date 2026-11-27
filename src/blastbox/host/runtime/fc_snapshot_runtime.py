@@ -96,6 +96,11 @@ def _vsock_ready_check_factory(vsock_path: Path,
     return _wait
 
 
+#: Ruling M: how often (and how far apart) a pending helper identity is re-asked at selection.
+_PENDING_HELLO_TRIES = 5
+_PENDING_HELLO_WAIT_S = 1.0
+
+
 class SnapshotSlotRuntime:
     """A :class:`~blastbox.host.pool.SlotRuntime` whose ``spawn`` restores a warm
     snapshot instead of cold-booting.
@@ -254,11 +259,12 @@ class SnapshotSlotRuntime:
             raise
 
         with self._lock:
+            # The base generation this slot restored from (probe-failure evidence is per BASE,
+            # S3) -- set BEFORE the handle is published, so no prune sees it without one (K).
+            with contextlib.suppress(Exception):
+                handle.net_base_gen = _ack_gen  # type: ignore[attr-defined]
             self._handles[slot_id] = handle
             self._restored_at[slot_id] = self._clock()
-        # The base generation this slot restored from: probe-failure evidence is per BASE (S3).
-        with contextlib.suppress(Exception):
-            handle.net_base_gen = _ack_gen  # type: ignore[attr-defined]
         self._prune_base_state(_ack_gen)
         # The gateway generation the helper verified for THIS spawn is the current one (T2).
         spawned: Any = getattr(handle, "jail_net", None)
@@ -323,10 +329,14 @@ class SnapshotSlotRuntime:
             base = getattr(handle, "net_base_gen", None)
             if base is not None:
                 recycles, incapable = self._gen_state()
-                recycles.pop(base, None)
-                if base in incapable:
-                    incapable.discard(base)
-                    FC_NET_BASE_UNMARKED_TOTAL.inc()
+                lifted = False
+                with self._lock:                  # ruling K: every mutation under _lock
+                    recycles.pop(base, None)
+                    if base in incapable:
+                        incapable.discard(base)
+                        FC_NET_BASE_UNMARKED_TOTAL.inc()
+                        lifted = True
+                if lifted:
                     _log.info("snapshot.net_base_capable_again base_gen=%s", base)
         return bool(handle.network_capable)
 
@@ -481,16 +491,21 @@ class SnapshotSlotRuntime:
         restores from any more (a rotation or invalidation rebuilt them away). A dropped mark
         counts as unmarked, so marked_total - unmarked_total == marks held now."""
         recycles, incapable = self._gen_state()
-        if not recycles and not incapable:
-            return
-        with self._lock:
+        forgotten: "list[object]" = []
+        with self._lock:          # ruling K: the scan and the removals under ONE hold
+            if not recycles and not incapable:
+                return
             live = {getattr(h, "net_base_gen", None) for h in self._handles.values()}
-        live.add(new_base)
-        for base in [b for b in recycles if b not in live]:
-            del recycles[base]
-        for base in [b for b in incapable if b not in live]:
-            incapable.discard(base)
-            FC_NET_BASE_UNMARKED_TOTAL.inc()
+            if new_base is not None:
+                live.add(new_base)
+            for base in [b for b in list(recycles) if b not in live]:
+                recycles.pop(base, None)
+            for base in [b for b in list(incapable) if b not in live]:
+                if base in incapable:                     # idempotent: count real removals
+                    incapable.discard(base)
+                    FC_NET_BASE_UNMARKED_TOTAL.inc()
+                    forgotten.append(base)
+        for base in forgotten:                            # logged after the lock is released
             _log.info("snapshot.net_base_forgotten base_gen=%s: no live slot of it", base)
 
     def _gen_lock(self) -> threading.Lock:
@@ -575,15 +590,18 @@ class SnapshotSlotRuntime:
                 _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling",
                              slot.slot_id, failures)
                 return False
-            recycles[base] = recycles.get(base, 0) + 1
-            if recycles[base] > self.NET_BASE_RECYCLES:
-                if base not in incapable:
+            with self._lock:                      # ruling K: increment, mark and check together
+                count = recycles.get(base, 0) + 1
+                recycles[base] = count
+                marked = count > self.NET_BASE_RECYCLES
+                if marked and base not in incapable:
                     FC_NET_BASE_MARKED_TOTAL.inc()
-                incapable.add(base)
+                    incapable.add(base)
+            if marked:
                 _log.error("snapshot.net_base_incapable base_gen=%s: %d slots of this base never "
                            "answered the guest network probe; it serves OFFLINE jobs only "
                            "(egress takes the cold/requeue path) until the base is rebuilt",
-                           base, recycles[base] - 1)
+                           base, count - 1)
                 return True
             _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling", slot.slot_id,
                          failures)
@@ -622,6 +640,7 @@ class SnapshotSlotRuntime:
         with self._lock:
             handle = self._handles.pop(slot.slot_id, None)
             self._restored_at.pop(slot.slot_id, None)
+        self._prune_base_state(None)       # ruling K (W2): its base may have no live slot now
         vm_gone = True
         if handle is not None:
             try:
@@ -865,6 +884,22 @@ def select_snapshot_runtime(
         return None
 
     uplink = str(getattr(cfg, "fc_net_uplink", "") or "")
+    if uplink and jail is not None and getattr(jail, "identity", None) == "pending":
+        # Ruling M (marla round 7): the helper has no definite identity yet -- ask again a
+        # bounded number of times before deciding.
+        for _ in range(_PENDING_HELLO_TRIES):
+            time.sleep(_PENDING_HELLO_WAIT_S)
+            with contextlib.suppress(Exception):
+                jail.hello()
+            if getattr(jail, "identity", None) != "pending":
+                break
+        if getattr(jail, "identity", None) == "pending":
+            _log.warning("BLASTBOX_FC_NET_UPLINK=%s: the jail helper's netns identity is still "
+                         "pending; this dispatcher runs the FC warm tier OFFLINE (egress cold) "
+                         "-- a dispatcher restart re-decides", uplink)
+            import dataclasses
+            cfg = dataclasses.replace(cfg, fc_net_uplink="")  # type: ignore[type-var]
+            uplink = ""
     if uplink and jail is not None and getattr(jail, "identity", None) == "inode":
         # Ruling B (marla round 5): a host kernel with neither NS_GET_ID nor SO_NETNS_COOKIE
         # (5.10 LTS) cannot tell a replacement gateway from the original, so the helper offers

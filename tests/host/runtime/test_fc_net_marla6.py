@@ -157,3 +157,149 @@ def test_a_start_order_miss_is_bounded_and_heals(tmp_path):
         rt.configure_network(s_b, TOR)
     assert getattr(exc.value, "code", None) == "uplink_replaced"   # stale: no budget charged
     assert rt.current_gen(NET.uplink) == 556         # healed by the next observation
+
+
+# --------------------------------------------------------------------------- marla round 7
+def test_a_concurrent_prune_waits_for_the_lock_and_counts_nothing_twice(tmp_path, monkeypatch):
+    """W1 (ruling K): deterministic, not a timing race -- the first unmark starts a second
+    prune on another thread. With the lock held across the scan and the removals, the second
+    blocks, then finds nothing: total unmarks == marks held, and neither thread raises."""
+    import threading
+
+    from blastbox.host.runtime import fc_snapshot_runtime as sr
+
+    rt = _runtime(tmp_path, [])
+    recycles, incapable = rt._gen_state()
+    for b in (7, 8):
+        recycles[b] = 4
+        incapable.add(b)
+    real = sr.FC_NET_BASE_UNMARKED_TOTAL
+    counted, errors, threads = [], [], []
+
+    def second():
+        try:
+            rt._prune_base_state(10)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    class Spy:
+        def inc(self, n=1):
+            counted.append(1)
+            real.inc(n)
+            if len(counted) == 1:
+                t = threading.Thread(target=second)
+                threads.append(t)
+                t.start()
+                t.join(0.3)
+    monkeypatch.setattr(sr, "FC_NET_BASE_UNMARKED_TOTAL", Spy())
+    rt._prune_base_state(10)
+    for t in threads:
+        t.join(5)
+    assert not errors
+    assert len(counted) == 2 and rt.net_incapable_generations() == set()
+    assert rt._gen_state()[0] == {}
+
+
+def test_a_published_handle_already_carries_its_base(tmp_path):
+    """W1 (ruling K): net_base_gen is set BEFORE the handle is published in _handles."""
+    jail = _NetJail(tmp_path)
+    rt = _runtime(tmp_path, [])
+    rt._manager = _EpochMgr(jail, {"v": 8})
+
+    class Checked(dict):
+        def __setitem__(self, key, value):
+            assert getattr(value, "net_base_gen", None) == 8, "published without its base"
+            super().__setitem__(key, value)
+    rt._handles = Checked()
+    rt.spawn()
+
+
+def test_reaping_a_dead_bases_last_slot_drops_its_mark(tmp_path):
+    """W2 (ruling K): reap() prunes too -- an idle full pool spawns nothing."""
+    logging.disable(logging.CRITICAL)
+    try:
+        jail = _NetJail(tmp_path)
+        rt = _runtime(tmp_path, [])
+        epoch = {"v": 7}
+        rt._manager = _NeverAnswersMgr(jail, epoch)
+        rt._net_probe_backoff_s = 0.0
+        rt.NET_PROBE_FAILURES = 1
+        rt.NET_BASE_RECYCLES = 0
+        m0 = _sample("blastbox_fc_net_base_marked_total")
+        u0 = _sample("blastbox_fc_net_base_unmarked_total")
+        s = rt.spawn()
+        rt.is_ready(s)
+        rt.maintain_idle(s)                     # base 7 marked; its slot stays (offline)
+        epoch["v"] = 8
+        rt.spawn()                              # replacement while base 7's slot is live
+        rt.reap(s)                              # base 7's last slot
+        live = {getattr(h, "net_base_gen", None) for h in rt._handles.values()}
+        held = (_sample("blastbox_fc_net_base_marked_total") - m0
+                - (_sample("blastbox_fc_net_base_unmarked_total") - u0))
+        assert rt.net_incapable_generations() <= live
+        assert held == len(rt.net_incapable_generations())
+        assert 7 not in rt._gen_state()[0]
+    finally:
+        logging.disable(logging.NOTSET)
+
+
+@pytest.mark.skipif(not __import__("os").environ.get("BLASTBOX_SOAK"),
+                    reason="soak test (BLASTBOX_SOAK=1): the real spawn() raced from 2 threads")
+def test_soak_concurrent_spawns_race_the_prune(tmp_path):
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    from blastbox.host.runtime.fc_snapshot_runtime import SnapshotSlotRuntime
+
+    from .test_fc_net_restore import _net_cfg
+
+    class Mgr:
+        def __init__(self, tmp):
+            self.tmp = tmp
+
+        def build(self):
+            return object()
+
+        def restore(self, slot_id):
+            wd = self.tmp / "slots" / slot_id
+            wd.mkdir(parents=True, exist_ok=True)
+            return SimpleNamespace(vsock_uds=str(wd / "vsock.sock"), jail_net=None,
+                                   kill=lambda: None)
+
+        def pinned_epoch(self, slot_id):
+            return 10
+
+        def release(self, slot_id):
+            pass
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    leaked = over = 0
+    errs: dict = {}
+    try:
+        for r in range(1500):
+            rt = SnapshotSlotRuntime(_net_cfg(tmp_path, ""), Mgr(tmp_path / str(r)),
+                                     settle_s=0.0)
+            recycles, incapable = rt._gen_state()
+            for b in (7, 8):
+                recycles[b] = 4
+                incapable.add(b)
+            u0 = _sample("blastbox_fc_net_base_unmarked_total")
+            got, bar = [], threading.Barrier(2)
+
+            def go():
+                bar.wait()
+                try:
+                    got.append(rt.spawn())
+                except Exception as exc:  # noqa: BLE001
+                    errs[type(exc).__name__] = errs.get(type(exc).__name__, 0) + 1
+            ts = [threading.Thread(target=go) for _ in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            leaked += len(rt._handles) - len(got)
+            over += _sample("blastbox_fc_net_base_unmarked_total") - u0 > 2
+    finally:
+        sys.setswitchinterval(old)
+    assert leaked == 0 and over == 0 and not errs

@@ -224,3 +224,34 @@ def test_marking_and_lifting_a_base_are_counted_at_the_source(tmp_path, cascade)
 def test_the_pool_has_no_net_health_surface():
     from blastbox.host.pool import WarmPool
     assert not hasattr(WarmPool, "net_health")
+
+
+# --------------------------------------------------------------------------- marla round 7 (W3)
+def test_a_pending_helper_that_stays_pending_gets_an_offline_tier(monkeypatch, tmp_path):
+    """Ruling M: pending is re-asked a bounded number of times; still pending is treated like
+    inode for this dispatcher -- the warm tier builds OFFLINE (never a NIC base the helper
+    will refuse), egress runs cold."""
+    from blastbox.host.runtime import fc_snapshot_runtime as sr
+
+    monkeypatch.setattr(sr, "_PENDING_HELLO_WAIT_S", 0.0)
+    jail = _NetJail(tmp_path)
+    jail.identity = "pending"
+    asked = []
+    jail.hello = lambda: asked.append(1)
+    rt = _select(monkeypatch, tmp_path, jail)
+    assert rt is not None and rt._net_uplink() == ""
+    assert len(asked) == sr._PENDING_HELLO_TRIES
+
+
+def test_a_pending_helper_that_latches_strong_keeps_the_networked_tier(monkeypatch, tmp_path):
+    from blastbox.host.runtime import fc_snapshot_runtime as sr
+
+    monkeypatch.setattr(sr, "_PENDING_HELLO_WAIT_S", 0.0)
+    jail = _NetJail(tmp_path)
+    jail.identity = "pending"
+
+    def hello():
+        jail.identity = "cookie"
+    jail.hello = hello
+    rt = _select(monkeypatch, tmp_path, jail)
+    assert rt is not None and rt._net_uplink() == "mailtor"
