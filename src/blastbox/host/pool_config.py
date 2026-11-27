@@ -311,9 +311,10 @@ def _configured_only(cfg: PoolConfig) -> dict[str, Any]:
 def networked_warm_pool(cfg: "PoolConfig", env: "Mapping[str, str] | None" = None) -> bool:
     """AD2-S: whether this pool config builds a WARM-SNAPSHOT Firecracker tier -- the only kind
     that can be networked (net/1): ``firecracker`` with warm snapshots, or a ``cascade`` with
-    warm snapshots and a ``firecracker`` member. Shared by the pool build and ``pki
-    node-status`` so the two never disagree about whether a warm route can exist here. Raises
-    CascadeMisconfigured for a cascade spec the build refuses."""
+    warm snapshots and a ``firecracker`` member. ``pki node-status`` reads it; it runs the
+    build's own cascade spec check (_parse_tiers) first, so the two never disagree about whether
+    a warm route can exist here. Raises CascadeMisconfigured for a cascade spec the build
+    refuses."""
     import os as _os
 
     if cfg.runtime == RUNTIME_CASCADE:

@@ -1842,10 +1842,6 @@ class Dispatcher:
     def _egress_mode(self) -> str:
         return self._grants_gate.egress_mode()
 
-    def _holds_credentials(self, personality) -> bool:
-        return self._grants_gate.holds_credentials(
-            personality, warm_route=self._warm_route(personality))
-
     def _warm_route(self, personality):
         """This dispatcher's static warm route for ``personality`` (AC-S), or None without a
         warm pool that can network it -- or while BLASTBOX_NET_CAPTURE is on (AG4: capture runs

@@ -136,22 +136,26 @@ on a host share one helper. Bumping the protocol would make every not-yet-upgrad
 (ClippyShot on toolz2) drop its FC tier with `decided=True`. The delta is therefore
 feature-flagged:
 
-- **hello** gains `"features": ["net/1"]` and
-  `"uplinks": {"<name>": {"kind": "routed"|"proxy-only", "netns_ino": <int>, "netns_id": <int>}}`
-  (`netns_ino` is the nsfs inode, `netns_id` the gateway's generation: its NS_GET_ID or netns
-  cookie; both null, with an `error`, for an unavailable uplink). Old clients ignore both keys. A new client that sees no `net/1` treats networked FC as unavailable on that host
+- **hello** gains `"features": ["net/1"]`, `"identity": "nsid"|"cookie"|"inode"|"pending"` and
+  `"uplinks": {"<name>": {"exit": "tor"|"openvpn"|"wireguard"|"", "kind": "routed"|"proxy-only",
+  "netns_ino": <int>, "netns_id": <int>[, "error": <str>]}}` (`exit` is what the root declared
+  the gateway IS, "" when undeclared; `netns_ino` is the nsfs inode, `netns_id` the gateway's
+  generation: its NS_GET_ID or netns cookie; both null, with an `error`, for an unavailable
+  uplink). Old clients ignore both keys. A new client that sees no `net/1` treats networked FC as unavailable on that host
   and keeps offline FC as it is.
 - **spawn** gains an OPTIONAL key `net`. When the key is absent the request is byte-identical to
   today's (empty netns, tun denied). The validator learns "optional key, absent means null",
   because every other key keeps the exact-keys rule. A new client sends `net` only when hello
   advertised `net/1`, because an old helper would refuse the unknown key with `ProtocolError`.
   The reply gains
-  `"net": {"guest_cidr", "gateway_ipv4", "mac", "uplink", "uplink_addr"}`. Everything in it is
-  output.
+  `"net": {"guest_cidr", "gateway_ipv4", "mac", "uplink", "uplink_addr", "uplink_gen",
+  "uplink_exit"}` (`uplink_gen`/`uplink_exit`: the gateway generation and its declared exit this
+  jail was spawned against). Everything in it is output.
 - **net_up** `{jail}` is a new op with no other fields. It sets `ip_forward=1` and brings `tap0`
   and `up0` up, and returns
-  `{"uplink", "netns_id", "uplink_addr", "state_digest"}` as evidence for the Safety Label
-  (`netns_id` is the same generation hello reports).
+  `{"uplink", "exit", "netns_id", "uplink_addr", "state_digest"}` as evidence for the Safety
+  Label (`netns_id` is the same generation hello reports; `exit` the root-declared exit). A
+  refusal carries `error` and, for `uplink_replaced`, the current generation.
 - **status** gains `"net": null | {"uplink", "up": bool}`.
 
 Validation rules, all checked before any privileged step:
@@ -257,7 +261,7 @@ Under U3, "both modes must work" means:
 
 - Unjailed offline FC is unchanged.
 - Unjailed networked FC **refuses clearly**: `supports_net_policy()` returns False, the job falls
-  back to cold or the requeue path, and preflight reports `fc-net` as SKIP with the reason.
+  back to cold or the requeue path, and preflight reports `fc-net` as WARN with the reason.
 - It never falls back silently to direct egress.
 
 The fc-netd ledger code stays on its branch and is not landed.
@@ -422,8 +426,9 @@ The design questions of marla round 2 were settled by its rulings (see the revie
 address never lifts it) and DQ3 (stamp detection: an image that cannot be judged is unknown and
 WARNs; superseded in round 6 by judging /init only by its sha256 against KNOWN_CLOCK_INITS). The
 later rounds' final rulings (gateway identity by namespace ID decided at startup, pending
-re-probe, base-mark pruning, destination-filtered personalities run cold) are recorded in
-`deploy/firecracker/NETWORKING.md`.
+re-probe) live in `docs/HOST-PREP.md`; base-mark pruning, destination-filtered
+personalities running cold, admission re-decided at each base rebuild and capture-on egress
+running cold are in `deploy/firecracker/NETWORKING.md`.
 
 ## Known pre-existing violation (outside this series)
 

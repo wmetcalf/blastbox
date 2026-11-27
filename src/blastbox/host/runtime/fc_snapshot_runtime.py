@@ -703,7 +703,8 @@ class SnapshotSlotRuntime:
             if marked:
                 _log.error("snapshot.net_base_incapable base_gen=%s: %d slots of this base never "
                            "answered the guest network probe; it serves OFFLINE jobs only "
-                           "(egress takes the cold/requeue path) until the base is rebuilt",
+                           "(egress takes the cold/requeue path) until a probe of it succeeds "
+                           "or it is pruned",
                            base, count - 1)
                 return True
             _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling", slot.slot_id,

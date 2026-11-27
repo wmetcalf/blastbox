@@ -19,12 +19,18 @@ guest eth0 <lease .2/30>  -> tap0 <lease .1/30>              [jail netns bbfcj-<
 - **No netfilter anywhere, and never the host firewall.** Isolation is the private jail netns,
   strict `rp_filter` (a spoofed guest source dies on `tap0`), IPv6 disabled, and forwarding off
   until `net_up`. Policy lives in the gateway image, not in blastbox.
+- **The helper blackholes, in every networked jail,** both lease pools (the other jails), the
+  reserved ranges (link-local/metadata, Azure's WireServer 168.63.129.16, loopback, CGNAT,
+  multicast, RFC1918 unless an uplink `allow=`s an exact prefix) and every local and broadcast
+  destination of the host's local routing table (interface addresses, subnet broadcasts, lo
+  prefixes, AnyIP routes), re-read at every spawn and `net_up`. An `allow=` overlapping one of
+  those host destinations is skipped (docs/HOST-PREP.md).
 - **Order per job:** `spawn(restore, net)` -> snapshot load (tap0 down) -> resume -> `seal` ->
   `net_up` -> the guest helper's acknowledged configuration (vsock 10002) -> GO. `net_up` is
   accepted only after `seal`, once per jail. Offline jobs on a networked pool never open it.
 - **Generations are pinned** to the uplink their base booted with: a networked generation is
   never restored offline, an offline one never with a network, and changing
-  `BLASTBOX_FC_NET_UPLINK` rebuilds the base.
+  `BLASTBOX_FC_NET_UPLINK` (or the admission, at a rebuild) rebuilds the base.
 - **Unjailed Firecracker (`BLASTBOX_FC_JAILER=off`) has no networked mode.** With an uplink set it
   logs a warning, runs offline, and egress jobs take the existing cold/requeue path -- never a
   network nobody isolated.
@@ -74,8 +80,14 @@ blame-free, and a slot whose gateway is not the exit a job was judged for is ref
 `net_up`), and it declares no destination filter: `egress_ports` / `block_internal` cannot be enforced on a
 warm restore (the helper is policy-free), so such a personality runs **cold**, where netd enforces
 them. A pool therefore needs a personality carrying `fc_uplink=<its uplink>`; preflight `fc-net`
-WARNs when none routes warm, naming each that would not and why. The tier refuses to start
-(decided) when the helper lacks net/1 or the uplink.
+WARNs when none routes warm, naming each that would not and why. When the helper lacks net/1 or
+the uplink, the tier starts OFFLINE (an ERROR; preflight `fc-jailer` WARNs) and egress runs cold.
+Admission is decided from the startup hello and RE-DECIDED at every base rebuild (a fresh hello;
+a failed one keeps the current admission), so a helper restart -- which forces the rebuild --
+that adds an `exit=`, drops the uplink or latches a pending identity takes effect without a
+dispatcher restart. A slot with no NIC, or a NIC on another uplink, is never claimed for egress.
+While `BLASTBOX_NET_CAPTURE` is on, every egress job runs **cold** (capture runs only on the
+cold path; `pki node-status` says so and preflight `fc-net` WARNs).
 
 A network setup failure before GO (no capable slot, the gateway netns replaced, `net_up`
 refused) sends no input: the job is REQUEUED (deferred 5 s, 15 s, 45 s) and the slot recycled; a
@@ -135,6 +147,9 @@ each uplink's netns and gateway process, proxy-only forwarding, orphaned peers, 
 
 ## Rollback
 
-Unset `BLASTBOX_FC_NET_UPLINK` (the pool rebuilds an offline base) or drop the uplink from the
-helper; the helper deletes its `bbu*` peers as each jail goes and sweeps leftovers when it starts.
-Nothing on the host firewall or routing tables is touched in either direction.
+Unset `BLASTBOX_FC_NET_UPLINK` on every dispatcher on the uplink and restart them, then drop the
+uplink from the helper (restarting the helper kills every live microVM). Dropping it first is
+safe too: each dispatcher rebuilds an OFFLINE base after the helper restart, and a restarted one
+starts offline (ERROR) until its env is unset. The helper deletes its `bbu*` peers as each jail
+goes and sweeps leftovers when it starts. Nothing on the host firewall or routing tables is
+touched in either direction.
