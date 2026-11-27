@@ -94,6 +94,11 @@ gateway", so a gateway that comes back (A->B->A) is usable again. An egress clai
 capacity, never counted against the base. A cascade forwards all of this to its FC tier. A warm
 receipt signs a VPN exit (openvpn/wireguard) only when verified -- today it is omitted.
 
+**Node grants:** a warm `openvpn`/`wireguard` job's exit is the local gateway container holding
+the provider profile, so on a node with a certificate (`BLASTBOX_NODE_CERT`) it needs the
+`credentials` grant in EVERY egress mode -- unlike a cold VPN job in global mode, which forwards
+over the overlay to a host that holds the profile.
+
 ## Guest
 
 The shipped `deploy/firecracker/init` starts `python3 -m blastbox.worker.fc_network` as root

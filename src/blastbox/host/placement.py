@@ -596,7 +596,23 @@ class SelfGrants:
         driver = getattr(personality, "exit_driver", "") or ""
         if driver in ALWAYS_CREDENTIALED:
             return True
+        if driver in CREDENTIALED_IN_LOCAL_MODE and self._runs_warm_here(personality):
+            # A WARM networked restore's VPN exit is a LOCAL gateway container holding the
+            # provider profile, in every egress mode -- never forwarded over the overlay.
+            return True
         return driver in CREDENTIALED_IN_LOCAL_MODE and self.egress_mode() == "local"
+
+    @staticmethod
+    def _runs_warm_here(personality) -> bool:
+        """Whether this node's networked FC warm pool serves ``personality`` (its fc_uplink is
+        this node's BLASTBOX_FC_NET_UPLINK): then its exit is a local gateway container."""
+        from blastbox.host.netpolicy import fc_uplink
+
+        uplink = os.environ.get("BLASTBOX_FC_NET_UPLINK", "").strip()
+        try:
+            return bool(uplink) and fc_uplink(personality) == uplink
+        except Exception:  # noqa: BLE001 - an unreadable personality is judged elsewhere
+            return False
 
     def refuse(self, *, engine: str, personality) -> str | None:
         """The whole question in one call: why may this node not run this, or None."""
