@@ -45,8 +45,13 @@ gateway containers. The jail helper only declares them:
 
 ```sh
 --uplink mailtor=/run/netns/bbgw-mailtor,kind=routed,max=16
---net-pool 10.250.0.0/16 --link-pool 10.251.0.0/16
+--net-pool 10.252.0.0/16 --link-pool 10.251.0.0/16
 ```
+
+fc-netd (0.1.46+g8089a91) uses `10.250.0.0/16` on host taps: keep the helper's `--net-pool`
+distinct while any fc-netd stack runs (the default `10.252.0.0/16` is). An overlap refuses
+networked jails only while it exists -- the host routes are re-checked at every networked spawn,
+so no helper restart is needed once those leases are gone.
 
 ## Dispatcher
 
@@ -60,8 +65,12 @@ BLASTBOX_ENGINE_EMAIL_RENDER_ALLOWED_RUNTIMES=firecracker
 ```
 
 A personality reaches a warm slot only when its `fc_uplink` is the pool's uplink, its exit is one
-the guest helper speaks (`none, drop, tor, openvpn, wireguard`), and it does not ask for
-inspection. The tier refuses to start (decided) when the helper lacks net/1 or the uplink.
+the guest helper speaks (`none, drop, tor, openvpn, wireguard`), it does not ask for inspection,
+and it declares no destination filter: `egress_ports` / `block_internal` cannot be enforced on a
+warm restore (the helper is policy-free), so such a personality runs **cold**, where netd enforces
+them. A pool therefore needs a personality carrying `fc_uplink=<its uplink>`; preflight `fc-net`
+WARNs when none routes warm, naming each that would not and why. The tier refuses to start
+(decided) when the helper lacks net/1 or the uplink.
 
 A network setup failure before GO (no capable slot, the gateway netns replaced, `net_up`
 refused) sends no input: the job is REQUEUED (deferred 5 s, 15 s, 45 s) and the slot recycled; a
@@ -73,13 +82,15 @@ warm. Egress jobs claim only IDLE slots whose guest helper answered, and never w
 a slot whose probe was unknown or failed is re-probed on later maintenance passes and recycled
 after 3 definite failures (a timeout is unknown, never a failure). After 3 such recycles of one
 base generation with no successful probe, that base is marked net-incapable: its slots stay and
-serve offline jobs, egress goes cold, and one ERROR says so until the base is rebuilt. The pre-GO
+serve offline jobs, egress goes cold, and one ERROR says so. The mark lifts on any successful
+probe of its base, or when the base is pruned (no live slot of it and it is no longer the
+current base); `blastbox_fc_net_base_marked_total` / `blastbox_fc_net_base_unmarked_total` count
+both, so marked minus unmarked is the number of marks held. The pre-GO
 count is stored on the job, so every dispatcher (and a restarted one) shares it. A `net_up`
 refused because the gateway was replaced (`uplink_replaced`, which names the current generation:
 the kernel namespace ID, never a recycled inode; a vanished veth counts too) recycles every slot
 of another generation and does not spend the job's budget. Staleness is "differs from the current
-gateway", so a gateway that comes back (A->B->A) is usable again. Any successful probe of a base
-lifts its net-incapable mark (`WarmPool.net_health()`). An egress claim is one atomic scan, never a wait. A per-uplink cap or an unavailable gateway at restore is
+gateway", so a gateway that comes back (A->B->A) is usable again. An egress claim is one atomic scan, never a wait. A per-uplink cap or an unavailable gateway at restore is
 capacity, never counted against the base. A cascade forwards all of this to its FC tier. A warm
 receipt signs a VPN exit (openvpn/wireguard) only when verified -- today it is omitted.
 
