@@ -978,6 +978,10 @@ def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple
     if missing:
         return (f"uplink(s) {', '.join(missing)} not declared on the helper (--uplink); "
                 f"it offers {', '.join(sorted(offered)) or 'none'}"), text
+    if info.get("identity") == "inode":
+        # Ruling B (marla round 5): no uplink is offered, by design -- the warm tier serves
+        # offline and egress runs cold. fc-net WARNs; this is not a refusal.
+        return "", text + f"; {_WEAK_IDENTITY_NOTE}"
     down = [n for n in wanted if offered[n].get("netns_ino") is None]
     if down:
         return (f"uplink(s) {', '.join(down)}: gateway netns absent or failed verification "
@@ -1041,9 +1045,12 @@ def _pool_uplinks(env: Mapping[str, str]) -> list[str]:
     return [name] if name else []
 
 
-def _read_uplink_map(host: HostView, socket_path: str) -> "dict[str, Mapping[str, object]] | None":
-    """The jail helper's root-readable uplink map (``<socket>.uplinks.json``): what
-    a ROOT preflight uses instead of a hello, which the helper never answers for uid 0."""
+_WEAK_IDENTITY_NOTE = ("weak netns identity (the kernel lacks NS_GET_ID and SO_NETNS_COOKIE, "
+                       "needs >=5.14): the jail helper offers no uplink, the FC warm tier "
+                       "serves offline jobs only and egress runs cold")
+
+
+def _uplink_map_doc(host: HostView, socket_path: str) -> "dict[str, object] | None":
     from blastbox.host.runtime.fc_jail_helper import uplink_map_path  # noqa: PLC0415
 
     raw = host.read(str(uplink_map_path(Path(socket_path))))
@@ -1053,7 +1060,14 @@ def _read_uplink_map(host: HostView, socket_path: str) -> "dict[str, Mapping[str
         data = json.loads(raw)
     except ValueError:
         return None
-    ups = data.get("uplinks") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else None
+
+
+def _read_uplink_map(host: HostView, socket_path: str) -> "dict[str, Mapping[str, object]] | None":
+    """The jail helper's root-readable uplink map (``<socket>.uplinks.json``): what
+    a ROOT preflight uses instead of a hello, which the helper never answers for uid 0."""
+    data = _uplink_map_doc(host, socket_path)
+    ups = data.get("uplinks") if data is not None else None
     if not isinstance(ups, dict):
         return None
     return {str(k): v for k, v in ups.items() if isinstance(v, Mapping)}
@@ -1127,6 +1141,8 @@ def _check_fc_net(host: HostView) -> Check | None:
         problem, _ = _jail_net_offer(info, host.env)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
+        if info.get("identity") == "inode":
+            return Check("fc-net", Status.WARN, _WEAK_IDENTITY_NOTE, doc)
         return Check("fc-net", Status.WARN,
                      f"the jail helper offers {', '.join(wanted)}; the gateway netns, its "
                      "process, forwarding and the host firewall are checked by preflight run "
@@ -1141,6 +1157,8 @@ def _check_fc_net(host: HostView) -> Check | None:
     if note:
         notes.append(note)
     declared = _read_uplink_map(host, settings.socket_path)
+    if (_uplink_map_doc(host, settings.socket_path) or {}).get("identity") == "inode":
+        notes.append(_WEAK_IDENTITY_NOTE)
     entries = host.listdir("/run/netns")
     if declared is None:
         notes.append(f"no readable uplinks.json beside {settings.socket_path} (a helper without "

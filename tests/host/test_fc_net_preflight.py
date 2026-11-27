@@ -378,3 +378,28 @@ def test_the_profile_self_test_says_what_it_does_and_does_not_check(monkeypatch)
                         lambda *a, **kw: real(*a, **kw).replace("  deny mount,\n", ""))
     c = _by_name(pf.run_preflight(_healthy(), ["firecracker"]))["sandbox-confinement"]
     assert c.status is Status.FAIL and "not the installed" in c.detail
+
+
+# --------------------------------------------------------------------------- marla round 5 (U3)
+_WEAK = {**_NEW, "identity": "inode",
+         "uplinks": {"mailtor": {"kind": "routed", "netns_ino": None, "netns_id": None,
+                                 "error": "weak netns identity (kernel lacks NS_GET_ID and "
+                                          "SO_NETNS_COOKIE, needs >=5.14)"}}}
+
+
+def test_a_weak_identity_helper_warns_never_fails_as_the_dispatcher():
+    """Ruling B: the helper offers no uplink on a weak-identity kernel; the warm tier serves
+    offline and egress goes cold -- a WARN (from the hello preflight already reads)."""
+    host = _net_host(root=False, hello=_WEAK)
+    by = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert by["fc-net"].status is Status.WARN and "weak netns identity" in by["fc-net"].detail
+    assert by["fc-jailer"].status is not Status.FAIL
+
+
+def test_a_weak_identity_helper_warns_as_root_from_the_uplink_map():
+    host = _net_host()
+    doc = json.loads(host.files[_MAP])
+    doc["identity"] = "inode"
+    host.files[_MAP] = json.dumps(doc)
+    c = _fc_net(host)
+    assert c.status is Status.WARN and "weak netns identity" in c.detail
