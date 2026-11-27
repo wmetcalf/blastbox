@@ -16,6 +16,13 @@ CASCADE = {"BLASTBOX_POOL_RUNTIME": "cascade", "BLASTBOX_POOL_TIERS": "gvisor:2,
 FW = "*nat\n:BFCN_3f2a9c1d0b7e4a5f6c8d - [0:0]\n"
 
 
+@pytest.fixture(autouse=True)
+def _networked_runtime(monkeypatch):
+    """These checks judge a pool against the networked dispatcher (PR 5), whose FC runtime
+    reads BLASTBOX_FC_NET_UPLINK; without it they skip (AG6, test_fc_net_preflight_full2)."""
+    monkeypatch.setattr(pf, "_runtime_reads_fc_net_uplink", lambda: True)
+
+
 # --- AA1 -----------------------------------------------------------------------------------
 def test_aa1_an_admitted_warm_fc_tier_keeps_its_root_fc_net_fail():
     host = _net_host(env=CASCADE, ruleset=FW)

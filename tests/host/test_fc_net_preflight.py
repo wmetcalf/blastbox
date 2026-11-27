@@ -27,6 +27,13 @@ _PERSONALITY = {"BLASTBOX_NETPOLICY_MAIL": "exit=tor,fc_uplink=mailtor"}
 _UPLINK_ENV = {**_PERSONALITY, "BLASTBOX_FC_NET_UPLINK": "mailtor"}
 
 
+@pytest.fixture(autouse=True)
+def _networked_runtime(monkeypatch):
+    """These checks judge a pool against the networked dispatcher (PR 5), whose FC runtime
+    reads BLASTBOX_FC_NET_UPLINK; without it they skip (AG6, test_fc_net_preflight_full2)."""
+    monkeypatch.setattr(pf, "_runtime_reads_fc_net_uplink", lambda: True)
+
+
 # --------------------------------------------------------------------------- which uplinks
 def test_the_uplinks_a_dispatcher_uses_come_from_personalities_and_the_explicit_knob():
     assert fc_net_uplinks({}) == []

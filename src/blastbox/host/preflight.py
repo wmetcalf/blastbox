@@ -862,6 +862,17 @@ _JAIL_UNDECIDED = frozenset({"unreachable", "timeout", "refused", "internal", "b
                              "exhausted", "protocol-transient"})
 
 
+def _runtime_reads_fc_net_uplink() -> bool:
+    """AG6 (marla full2): whether THIS release's FC runtime reads BLASTBOX_FC_NET_UPLINK. The
+    networked checks judge a pool only against a runtime that can run one; without it a
+    networked pool boots offline exactly as before, so they skip."""
+    import dataclasses  # noqa: PLC0415
+
+    from blastbox.host.runtime.firecracker import FCConfig  # noqa: PLC0415
+
+    return "fc_net_uplink" in {f.name for f in dataclasses.fields(FCConfig)}
+
+
 def _check_fc_jailer(host: HostView) -> Check:
     """The Firecracker jail helper: ON by default, and the FC tier fails closed without it."""
     from blastbox.host.runtime.fc_jail import ENV_JAILER, JailSettings, opt_out_hint  # noqa: PLC0415
@@ -886,7 +897,8 @@ def _check_fc_jailer(host: HostView) -> Check:
         # The helper never allows uid 0: it says "forbidden" (an older helper just closed the
         # connection: "refused"). For a root preflight that is the expected answer, not a fault.
         if code in ("forbidden", "refused") and host.euid == 0:
-            missing = _root_missing_uplinks(host, settings.socket_path)
+            missing = (_root_missing_uplinks(host, settings.socket_path)
+                       if _runtime_reads_fc_net_uplink() else "")
             if missing:
                 return Check("fc-jailer", Status.FAIL, missing, doc)
             if mem_knobs and _warm_snapshot(host.env):
@@ -932,6 +944,8 @@ def _check_fc_jailer(host: HostView) -> Check:
                      f"the jail helper runs firecracker {raw or 'of unknown version'}; need >= "
                      f"{minimum}", doc)
     net_problem, net_text, down = _jail_net_offer_branch(info, host.env)
+    if not _runtime_reads_fc_net_uplink():
+        net_problem = ""                    # AG6: this runtime boots every pool offline
     if net_problem:
         # AB2 (marla round 11): a DOWN uplink is still listed in hello, so the runtime ADMITS
         # the tier -- not a startup gate (fc-net then keeps its FAIL through _SKIP_ONLY).
@@ -1147,6 +1161,15 @@ def _check_fc_net(host: HostView) -> Check | None:
     from blastbox.host.runtime.fc_jail_helper import PEER_RE  # noqa: PLC0415
 
     doc = f"{DOC}#networked-jails-net1-uplinks"
+    if not _runtime_reads_fc_net_uplink():
+        # AG6: judged against a runtime that cannot run a networked pool, every verdict below
+        # would be false -- the pool boots offline and egress runs cold, exactly as before.
+        if not host.env.get("BLASTBOX_FC_NET_UPLINK", "").strip():
+            return None
+        return Check("fc-net", Status.WARN,
+                     "skipped: this release's FC runtime does not read BLASTBOX_FC_NET_UPLINK "
+                     "(networked warm restores need the networked dispatcher); the FC tier "
+                     "boots offline and egress runs cold", doc)
     try:
         named = fc_net_uplinks(host.env)
     except ValueError as exc:
