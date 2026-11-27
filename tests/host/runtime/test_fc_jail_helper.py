@@ -183,18 +183,17 @@ def test_profile_is_per_jail_and_names_the_exact_listener_path(tmp_path):
 
 # --------------------------------------------------------------------------- live helper
 def spawn_fake_fc(root) -> "subprocess.Popen[bytes]":
-    """A fake Firecracker child. It dies with the test process (PR_SET_PDEATHSIG), and the
-    runtime conftest reaps every live one after each test, pass or fail (AB7)."""
-    return subprocess.Popen([sys.executable, "-c", FAKE_FC, str(root)],
+    """A fake Firecracker child. It dies with the test PROCESS (its stdin is a lifetime pipe),
+    and the runtime conftest reaps every live one after each test, pass or fail (AB7, AC7)."""
+    return subprocess.Popen([sys.executable, "-c", FAKE_FC, str(root)], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
 FAKE_FC = r"""
-import ctypes, os, signal, socket, sys, time
-try:                                    # die with the test process, never orphaned (AB7)
-    ctypes.CDLL(None).prctl(1, signal.SIGKILL)        # PR_SET_PDEATHSIG
-except Exception:
-    pass
+import os, signal, socket, sys, threading, time
+# AC7: die with the test PROCESS, never orphaned -- stdin is a lifetime pipe whose EOF comes
+# when the test process exits (PR_SET_PDEATHSIG fired on the CREATING THREAD's exit instead).
+threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
 root = sys.argv[1]
 os.chdir(root)
 api = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

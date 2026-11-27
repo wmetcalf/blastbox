@@ -204,7 +204,8 @@ class NetEnv:
         self.tmp = tmp_path
         netns_dir = tmp_path / "netns"
         netns_dir.mkdir()
-        up = h.Uplink(name=UPLINK, netns=UPNS, kind="routed", max_jails=cfg_over.pop("max", 16))
+        up = h.Uplink(name=UPLINK, netns=UPNS, kind="routed", max_jails=cfg_over.pop("max", 16),
+                      exit="tor")
         self.cfg = _cfg(tmp_path, uplinks=(up,), net_pool="10.250.0.0/28",
                         link_pool="10.251.0.0/28", **cfg_over)
         self.fake = FakeNet(netns_dir, self.cfg.ip, self.cfg.sysctl)
@@ -334,7 +335,7 @@ def test_hello_advertises_net1_and_the_verified_uplinks(net):
     reply, _ = net.helper.op_hello(net.owner, {"op": "hello"}, [])
     assert reply["protocol"] == h.PROTOCOL_VERSION == 1
     assert "net/1" in reply["features"]
-    assert reply["uplinks"] == {UPLINK: {"kind": "routed", "netns_ino": 555,
+    assert reply["uplinks"] == {UPLINK: {"kind": "routed", "exit": "tor", "netns_ino": 555,
                                          "netns_id": 555 + NSID_OFFSET}}
 
 
@@ -346,10 +347,11 @@ def test_hello_without_uplinks_has_net1_but_no_uplinks(tmp_path):
 
 # --------------------------------------------------------------------------- config
 def test_uplink_cli_spec_is_parsed_strictly():
-    up = h.parse_uplink("mailtor=/run/netns/bbgw-mailtor,kind=proxy-only,max=4")
-    assert up == h.Uplink(name="mailtor", netns="bbgw-mailtor", kind="proxy-only", max_jails=4)
-    assert h.parse_uplink("reg=/run/netns/bbgw-reg") == h.Uplink(
-        name="reg", netns="bbgw-reg", kind="routed", max_jails=16)
+    up = h.parse_uplink("mailtor=/run/netns/bbgw-mailtor,kind=proxy-only,max=4,exit=tor")
+    assert up == h.Uplink(name="mailtor", netns="bbgw-mailtor", kind="proxy-only", max_jails=4,
+                          exit="tor")
+    assert h.parse_uplink("reg=/run/netns/bbgw-reg,exit=wireguard") == h.Uplink(
+        name="reg", netns="bbgw-reg", kind="routed", max_jails=16, exit="wireguard")
     for bad in ("Mail=/run/netns/x", "mail=/tmp/x", "mail=/run/netns/../x", "mail=/run/netns/",
                 "mail=/run/netns/bbfcj-0b4f6d1e", "mail=/run/netns/x,kind=open",
                 "mail=/run/netns/x,max=0", "mail=/run/netns/x,max=99999",

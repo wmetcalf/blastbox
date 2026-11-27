@@ -371,11 +371,16 @@ A jail is offline (an empty netns) unless the dispatcher asks for one of the **u
 declared** on the helper's command line. Design: `docs/design/fc-network-through-jail.md`.
 
 ```sh
---uplink mailtor=/run/netns/bbgw-mailtor[,kind=routed|proxy-only][,max=16][,total=64][,allow=P+P]
+--uplink mailtor=/run/netns/bbgw-mailtor,exit=tor[,kind=routed|proxy-only][,max=16][,total=64][,allow=P+P]
 --net-pool 10.252.0.0/16    # guest /30 leases (inside RFC1918, /16../28, no overlap with a host route)
 --link-pool 10.251.0.0/16   # jail<->gateway veth /31s (same rules, disjoint from --net-pool)
 --sysctl /usr/sbin/sysctl
 ```
+
+`exit=` (required: `tor`, `openvpn` or `wireguard`) is what the gateway behind the uplink IS --
+declared here, by root, never by the dispatcher. A warm job runs on the uplink only when its
+personality's exit matches; a mismatch runs cold. On a node with a certificate, an `openvpn` /
+`wireguard` uplink needs the `credentials` grant for its warm jobs.
 
 **Migrating from fc-netd:** fc-netd (0.1.46+g8089a91) uses `10.250.0.0/16` on host taps. Keep the
 helper's `--net-pool` distinct while any fc-netd stack still runs (the default, `10.252.0.0/16`, is).

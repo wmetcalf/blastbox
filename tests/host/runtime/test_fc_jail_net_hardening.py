@@ -88,13 +88,13 @@ def test_the_jail_blackholes_siblings_host_and_metadata_before_forwarding(net):
 
 
 def test_an_uplink_may_allow_exact_private_prefixes_only(net):
-    up = h.parse_uplink("corp=/run/netns/bbgw-corp,allow=10.20.0.0/16+192.168.5.0/24")
+    up = h.parse_uplink("corp=/run/netns/bbgw-corp,exit=tor,allow=10.20.0.0/16+192.168.5.0/24")
     assert up.allow == ("10.20.0.0/16", "192.168.5.0/24")
-    for bad in ("corp=/run/netns/x,allow=10.20.0.1/16",         # not an exact prefix
-                "corp=/run/netns/x,allow=8.8.8.0/24",           # not private
-                "corp=/run/netns/x,allow=169.254.0.0/16",       # metadata: never
-                "corp=/run/netns/x,allow=0.0.0.0/0",
-                "corp=/run/netns/x,allow=10.0.0.0/7"):
+    for bad in ("corp=/run/netns/x,exit=tor,allow=10.20.0.1/16",         # not an exact prefix
+                "corp=/run/netns/x,exit=tor,allow=8.8.8.0/24",           # not private
+                "corp=/run/netns/x,exit=tor,allow=169.254.0.0/16",       # metadata: never
+                "corp=/run/netns/x,exit=tor,allow=0.0.0.0/0",
+                "corp=/run/netns/x,exit=tor,allow=10.0.0.0/7"):
         with pytest.raises(ValueError):
             h.parse_uplink(bad)
     with pytest.raises(ValueError, match="overlap"):
@@ -266,7 +266,7 @@ def test_the_helper_publishes_a_root_readable_uplink_map(net, tmp_path):
     net.helper.write_uplink_map(out)
     data = json.loads(out.read_text())
     assert data == {"features": ["net/1"], "identity": "nsid", "uplinks": {
-        UPLINK: {"netns": UPNS, "kind": "routed", "max": 16, "total": 64, "allow": []}}}
+        UPLINK: {"netns": UPNS, "kind": "routed", "exit": "tor", "max": 16, "total": 64, "allow": []}}}
     assert out.stat().st_mode & 0o777 == 0o640
 
 

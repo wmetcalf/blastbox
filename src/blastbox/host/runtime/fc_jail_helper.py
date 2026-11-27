@@ -511,6 +511,10 @@ NET_ARGV_CONSTANTS = frozenset({
 })
 
 
+#: The exits a gateway behind an uplink may be (AC-S): what warm egress through it IS.
+UPLINK_EXITS = ("tor", "openvpn", "wireguard")
+
+
 @dataclass(frozen=True)
 class Uplink:
     """One operator-declared uplink: a gateway container's netns under /run/netns."""
@@ -524,6 +528,11 @@ class Uplink:
     total_max: int = 0
     #: EXACT RFC1918 prefixes routed to the gateway instead of blackholed
     allow: "tuple[str, ...]" = ()
+    #: AC-S (marla round 12): the EXIT the gateway behind this uplink IS (tor, openvpn,
+    #: wireguard), declared by the ROOT operator -- never by the dispatcher the certificate
+    #: governs. Every warm job on the uplink leaves through it. "" (constructed without one)
+    #: serves no egress warm.
+    exit: str = ""
 
     def __post_init__(self) -> None:
         if not self.total_max:
@@ -545,6 +554,8 @@ class Uplink:
             raise ValueError(f"uplink {self.name}: bad netns name {self.netns!r}")
         if self.kind not in UPLINK_KINDS:
             raise ValueError(f"uplink {self.name}: kind must be one of {UPLINK_KINDS}")
+        if self.exit and self.exit not in UPLINK_EXITS:
+            raise ValueError(f"uplink {self.name}: exit must be one of {UPLINK_EXITS}")
         lo, hi = _UPLINK_MAX_JAILS_RANGE
         if isinstance(self.max_jails, bool) or not lo <= self.max_jails <= hi:
             raise ValueError(f"uplink {self.name}: max must be in [{lo}, {hi}]")
@@ -561,9 +572,10 @@ class Uplink:
 
 
 def parse_uplink(spec: str) -> Uplink:
-    """``NAME=/run/netns/<ns>[,kind=routed|proxy-only][,max=N][,total=N][,allow=P+P]`` (the
-    --uplink option). ``max`` is per dispatcher, ``total`` across dispatchers; ``allow`` lists
-    exact RFC1918 prefixes (``+``-separated) the gateway may route for the guest."""
+    """``NAME=/run/netns/<ns>,exit=tor|openvpn|wireguard[,kind=routed|proxy-only][,max=N]
+    [,total=N][,allow=P+P]`` (the --uplink option). ``exit`` (REQUIRED) is what the gateway
+    behind the uplink is; ``max`` is per dispatcher, ``total`` across dispatchers; ``allow``
+    lists exact RFC1918 prefixes (``+``-separated) the gateway may route for the guest."""
     name, eq, rest = spec.partition("=")
     if not eq:
         raise ValueError(f"--uplink {spec!r}: expected NAME=/run/netns/<name>[,...]")
@@ -575,7 +587,7 @@ def parse_uplink(spec: str) -> Uplink:
     for opt in opts:
         key, eq, value = opt.partition("=")
         field_name = {"kind": "kind", "max": "max_jails", "total": "total_max",
-                      "allow": "allow"}.get(key)
+                      "allow": "allow", "exit": "exit"}.get(key)
         if not eq or field_name is None or field_name in kw:
             raise ValueError(f"--uplink {name}: unknown option {opt!r}")
         if key in ("max", "total"):
@@ -586,6 +598,9 @@ def parse_uplink(spec: str) -> Uplink:
             kw[field_name] = tuple(value.split("+"))
         else:
             kw[field_name] = value
+    if not kw.get("exit"):
+        raise ValueError(f"--uplink {name}: exit= is required (one of {', '.join(UPLINK_EXITS)}"
+                         "): the exit the gateway behind this uplink is")
     return Uplink(name=name, netns=path[len(prefix):], **kw)
 
 
@@ -1582,8 +1597,9 @@ class Helper:
     def _check_net_pools(self) -> "tuple[bool, str]":
         """(ok, the CURRENT read's own failure reason). Read, verdict and publish happen under
         _host_read_lock (AB-S); a holder wedged past the timeout refuses this op."""
-        if not self._host_read_lock.acquire(timeout=self.host_read_timeout):
-            return False, "another host-route read is still running"
+        held = self._acquire_host_read("route")
+        if held:
+            return False, held
         try:
             try:
                 proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all"],
@@ -1614,13 +1630,16 @@ class Helper:
                    ) -> "tuple[tuple[str, ...], tuple[str, ...]]":
         """(host /32s, the jail's effective allow) as of NOW: the addresses are re-read, and an
         unreadable list refuses THIS op (fail-closed, never a stale list) without latching."""
+        # AC4 (marla round 12): ONE snapshot -- host and allow from the same list, never two
+        # unlocked reads a concurrent publish can land between.
+        host = self._host_blackholes
         if self.cfg.uplinks and fresh:
-            ok, why = self._read_host_addresses()
+            ok, why, host = self._read_host_addresses()
             if not ok:
                 raise HelperError("uplink_unavailable", f"cannot read the host's addresses: {why}")
         lease = jail.net_lease
-        allow = effective_allow(lease.uplink, self._host_blackholes) if lease else ()
-        return self._host_blackholes, allow
+        allow = effective_allow(lease.uplink, host) if lease else ()
+        return host, allow
 
     def read_host_addresses(self) -> bool:
         """The host's own IPv4 addresses, blackholed (/32) in every networked jail. False when
@@ -1628,10 +1647,24 @@ class Helper:
         clears on the next good read -- a transient failure never latches (S2)."""
         return self._read_host_addresses()[0]
 
-    def _read_host_addresses(self) -> "tuple[bool, str]":
-        """(ok, the CURRENT read's own failure reason), serialised like _check_net_pools."""
-        if not self._host_read_lock.acquire(timeout=self.host_read_timeout):
-            return False, "another host-address read is still running"
+    def _acquire_host_read(self, kind: str) -> str:
+        """Take _host_read_lock for a ``kind`` ("route"/"address") dump: "" once held, else
+        the reason THIS op is refused -- naming the dump that HOLDS the lock (AC5)."""
+        if self._host_read_lock.acquire(timeout=self.host_read_timeout):
+            self._host_read_holder = (kind, time.monotonic())
+            return ""
+        holder, since = getattr(self, "_host_read_holder", ("unknown", time.monotonic()))
+        why = (f"another host read ({holder} dump, running {time.monotonic() - since:.0f}s) is "
+               "still running")
+        _log.warning("fc_jail.host_read_lock_timeout %s read refused: %s", kind, why)
+        return why
+
+    def _read_host_addresses(self) -> "tuple[bool, str, tuple[str, ...]]":
+        """(ok, the CURRENT read's own failure reason, the host /32s it published), serialised
+        like _check_net_pools."""
+        held = self._acquire_host_read("address")
+        if held:
+            return False, held, self._host_blackholes
         try:
             try:
                 proc = self._run([self.cfg.ip, "-j", "-4", "addr", "show"], capture_output=True,
@@ -1651,10 +1684,11 @@ class Helper:
                 self._host_addrs_err = why
                 _log.error("fc_jail.host_addresses_unreadable %s (this op refused; retried on "
                            "the next)", why)
-                return False, why
-            self._host_blackholes = tuple(dict.fromkeys(found))
+                return False, why, self._host_blackholes
+            host = tuple(dict.fromkeys(found))
+            self._host_blackholes = host
             self._host_addrs_err = ""
-            return True, ""
+            return True, "", host
         finally:
             self._host_read_lock.release()
 
@@ -1782,7 +1816,7 @@ class Helper:
         root:<socket group> 0640 next to the socket. Names, netns names, kinds and caps only."""
         self._uplink_map_written = path
         data = {"features": list(FEATURES), "identity": self.identity, "uplinks": {
-            u.name: {"netns": u.netns, "kind": u.kind, "max": u.max_jails,
+            u.name: {"netns": u.netns, "kind": u.kind, "exit": u.exit, "max": u.max_jails,
                      "total": u.total_max, "allow": list(u.allow)} for u in self.cfg.uplinks}}
         tmp = path.with_name(f".{path.name}.tmp")
         tmp.unlink(missing_ok=True)
@@ -2132,7 +2166,8 @@ class Helper:
             if ino is not None:
                 with contextlib.suppress(OSError):
                     netns_ino = self._ns_inspect(_jp(str(self._netns_dir), up.netns)).ino
-            uplinks[up.name] = {"kind": up.kind, "netns_ino": netns_ino, "netns_id": ino}
+            uplinks[up.name] = {"kind": up.kind, "exit": up.exit, "netns_ino": netns_ino,
+                                "netns_id": ino}
             if bad:
                 uplinks[up.name]["error"] = bad
             elif ino is None:
@@ -2401,17 +2436,19 @@ class Helper:
             # Only for a request _spawn_net would accept: nothing runs for a refused one.
             if gen is None or gen.owner is not owner or gen.retired or gen.net != name:
                 return
-        try:
-            self._verify_uplink(up)      # (re-probes a pending identity, outside _lock)
-        except HelperError:
-            return
-        ok, why = self._read_host_addresses()
+        # AC6 (marla round 12): the host-wide reads come FIRST -- a transient verify failure
+        # below must never leave this spawn to an older read's verdict.
+        ok, why, _host = self._read_host_addresses()
         if not ok:
             # Refused (capacity), never plumbed with a stale list.
             raise HelperError("uplink_unavailable", f"cannot read the host's addresses: {why}")
         ok, why = self._check_net_pools()
         if not ok:
             raise HelperError("uplink_unavailable", f"cannot read the host's routes: {why}")
+        try:
+            self._verify_uplink(up)      # (re-probes a pending identity, outside _lock)
+        except HelperError:
+            return                       # _spawn_net refuses it, on THIS request's own reads
         if self._net_bad:
             return                    # _spawn_net refuses it, naming the conflict
         with self._prepare_locks.setdefault(up.name, threading.Lock()):

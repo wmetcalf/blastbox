@@ -38,6 +38,9 @@ ExecStart=/usr/bin/python3 -I /usr/local/libexec/blastbox/fc_jail_helper.py \
     --jailer /usr/local/libexec/blastbox/jailer \
     --chroot-base /srv/blastbox-fc-jail \
     --cgroup-parent auto
+# Networked warm restores (deploy/firecracker/NETWORKING.md): one --uplink per gateway netns,
+# with the exit that gateway IS (required), e.g.
+#   --uplink mailtor=/run/netns/bbgw-mailtor,exit=tor,kind=routed,max=16
 # The helper owns this cgroup subtree: every jail is a leaf under <this unit>/jails, so the cap
 # below bounds ALL microVMs together, and stopping the unit kills every one of them.
 Delegate=yes

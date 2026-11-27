@@ -173,7 +173,8 @@ uplink netns           re-verified at every spawn: nsfs inode, type CLONE_NEWNET
 Helper configuration is root-owned CLI, so the operator supplies it and no client does:
 
 ```text
---uplink NAME=/run/netns/<name>[,kind=proxy-only|routed][,max=N]   (repeatable)
+--uplink NAME=/run/netns/<name>,exit=tor|openvpn|wireguard[,kind=proxy-only|routed][,max=N]
+                             (repeatable; exit = what the gateway IS, root-declared)
 --net-pool 10.250.0.0/16    (guest /30 leases; private /16-/28; must not overlap any host route)
 --link-pool 10.251.0.0/16   (veth /31s; same rules; disjoint from --net-pool)
 ```
