@@ -40,7 +40,7 @@ unique among live jails), with Firecracker's own seccomp filters. On top of that
   ambient capability sets.
 
 NETWORKED JAILS (net/1, additive; the protocol stays 1). A jail is offline unless the client
-names one of the uplinks the OPERATOR declared (``--uplink NAME=/run/netns/<ns>``). The helper
+names one of the uplinks the OPERATOR declared (``--uplink NAME=/run/netns/<ns>,exit=<what its gateway is>``). The helper
 then builds the jail's tap and a veth to that gateway netns INSIDE the jail netns it already
 owns, from its own constants and allocations only: no policy, port, DNS server, address or route
 ever comes from a client, and no netfilter is written anywhere (design:
@@ -3576,7 +3576,8 @@ def parse_args(argv: "list[str] | None" = None) -> HelperConfig:
     ap.add_argument("--max-conns-per-peer", type=int, default=32)
     ap.add_argument("--uplink", action="append", default=[], metavar="NAME=/run/netns/NS[,..]",
                     help="net/1: a gateway netns networked jails may use, "
-                         "NAME=/run/netns/<ns>[,kind=routed|proxy-only][,max=N] (repeatable)")
+                         "NAME=/run/netns/<ns>,exit=tor|openvpn|wireguard[,kind=routed|proxy-only][,max=N] "
+                         "(repeatable; exit= is what the gateway IS, required)")
     ap.add_argument("--net-pool", default="10.252.0.0/16",
                     help="guest /30 leases (default avoids fc-netd's 10.250.0.0/16)")
     ap.add_argument("--link-pool", default="10.251.0.0/16", help="jail<->gateway veth /31s")
