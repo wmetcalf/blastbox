@@ -1731,26 +1731,37 @@ class Helper:
         first DEFINITE answer latches, and the uplink map is rewritten to say so."""
         if self.identity != IDENTITY_PENDING:
             return
-        with self._identity_lock:
-            now = time.monotonic()
-            if self.identity != IDENTITY_PENDING or now < self._identity_next:
+        # Ruling O (marla round 8): never queue behind a probe in flight -- a caller that finds
+        # one stays pending (fail closed, transient); the rate limit is stamped AFTER the probe.
+        if not self._identity_lock.acquire(blocking=False):
+            return
+        try:
+            if self.identity != IDENTITY_PENDING or time.monotonic() < self._identity_next:
                 return
-            self._identity_next = now + self._IDENTITY_REPROBE_S
-            got = self._probe()
+            try:
+                got = self._probe()
+            except OSError as exc:
+                _log.warning("fc_jail.identity_reprobe_failed %s (still pending)", exc)
+                got = IDENTITY_PENDING
+            finally:
+                self._identity_next = time.monotonic() + self._IDENTITY_REPROBE_S
             if got == IDENTITY_PENDING:
                 return
             self.identity = got
+        finally:
+            self._identity_lock.release()
         _log.warning("fc_jail.identity_latched %s (was pending)", got)
         if self._uplink_map_written is not None:
             with contextlib.suppress(OSError):
                 self.write_uplink_map(self._uplink_map_written)
 
     def _verify_uplink(self, up: Uplink, *, expect_ino: "int | None" = None,
-                       owner: "Owner | None" = None) -> int:
+                       owner: "Owner | None" = None, reprobe: bool = True) -> int:
         """Re-verify, from the kernel, that the uplink's netns is a NETWORK namespace owned by
         the initial user namespace and is none of: the host's, the helper's own, a jail's.
         Returns its GENERATION (the namespace ID). Called at every networked spawn and net_up."""
-        self._reprobe_identity()
+        if reprobe:
+            self._reprobe_identity()
         if self.identity == IDENTITY_PENDING:
             raise HelperError("uplink_unavailable", f"{up.name}: {PENDING_IDENTITY} (transient)")
         path = _jp(str(self._netns_dir), up.netns)
@@ -2033,15 +2044,16 @@ class Helper:
         # net/1 is ADDITIVE: an old dispatcher reads only protocol and ready_port. Each uplink's
         # inode is re-read now (None = its gateway netns is absent or failed verification).
         self._reprobe_identity()
+        ident = self.identity          # ONE snapshot for the whole reply (ruling O)
         uplinks: dict[str, Any] = {}
         for up in self.cfg.uplinks:
             bad = self._net_bad or self._uplink_bad.get(up.name, "")
-            if not bad and self.identity == IDENTITY_INODE:
+            if not bad and ident == IDENTITY_INODE:
                 bad = WEAK_IDENTITY
-            elif not bad and self.identity == IDENTITY_PENDING:
+            elif not bad and ident == IDENTITY_PENDING:
                 bad = PENDING_IDENTITY
             try:
-                ino: "int | None" = None if bad else self._verify_uplink(up)
+                ino: "int | None" = None if bad else self._verify_uplink(up, reprobe=False)
             except HelperError:
                 ino = None
             netns_ino = None
@@ -2056,7 +2068,7 @@ class Helper:
                                              f"{self._host_addrs_err}")
         return {"protocol": PROTOCOL_VERSION, "firecracker": self.fc_version,
                 "apparmor": self.apparmor, "ready_port": READY_PORT,
-                "features": list(FEATURES), "uplinks": uplinks, "identity": self.identity}, []
+                "features": list(FEATURES), "uplinks": uplinks, "identity": ident}, []
 
     def op_asset(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         st = os.fstat(fds[0])
@@ -2293,7 +2305,8 @@ class Helper:
         bad = self._net_bad or self._uplink_bad.get(name)
         if bad:
             raise HelperError("uplink_unavailable", f"uplink {name}: {bad}")
-        ino = self._verify_uplink(up, owner=owner)
+        # Under self._lock: never re-probe here (_prepare_for_spawn just did, outside it).
+        ino = self._verify_uplink(up, owner=owner, reprobe=False)
         if self._prepared_ino.get(name) != ino:
             raise HelperError("uplink_unavailable",
                               f"uplink {name}: gateway netns changed during the spawn; retry")
