@@ -263,6 +263,7 @@ class SnapshotSlotRuntime:
             # S3) -- set BEFORE the handle is published, so no prune sees it without one (K).
             with contextlib.suppress(Exception):
                 handle.net_base_gen = _ack_gen  # type: ignore[attr-defined]
+            self._last_base = _ack_gen        # ruling N's fallback for a manager w/o build_epoch
             self._handles[slot_id] = handle
             self._restored_at[slot_id] = self._clock()
         self._prune_base_state(_ack_gen)
@@ -492,12 +493,23 @@ class SnapshotSlotRuntime:
         counts as unmarked, so marked_total - unmarked_total == marks held now."""
         recycles, incapable = self._gen_state()
         forgotten: "list[object]" = []
+        # Ruling N (marla round 8): the CURRENT base -- the epoch the next restore() pins -- is
+        # always live. Read BEFORE _lock: build_epoch takes the manager's _build_lock, and the
+        # two are never nested. A manager without it falls back to the last published base.
+        try:
+            current = getattr(self._manager, "build_epoch", None)
+        except Exception:  # noqa: BLE001 - a manager that cannot say: use the fallback
+            current = None
         with self._lock:          # ruling K: the scan and the removals under ONE hold
             if not recycles and not incapable:
                 return
             live = {getattr(h, "net_base_gen", None) for h in self._handles.values()}
             if new_base is not None:
                 live.add(new_base)
+            if current is not None:
+                live.add(current)
+            else:
+                live.add(self.__dict__.get("_last_base"))
             for base in [b for b in list(recycles) if b not in live]:
                 recycles.pop(base, None)
             for base in [b for b in list(incapable) if b not in live]:
@@ -640,7 +652,6 @@ class SnapshotSlotRuntime:
         with self._lock:
             handle = self._handles.pop(slot.slot_id, None)
             self._restored_at.pop(slot.slot_id, None)
-        self._prune_base_state(None)       # ruling K (W2): its base may have no live slot now
         vm_gone = True
         if handle is not None:
             try:
@@ -652,6 +663,10 @@ class SnapshotSlotRuntime:
                 _log.warning(
                     "snapshot.reap_kill_error slot_id=%s: %s", slot.slot_id, exc
                 )
+        if vm_gone:
+            # Ruling K/N (W2, X1): its base may have no live slot now. Only once the VM is
+            # provably gone -- a quarantined slot keeps everything about it, its base's mark too.
+            self._prune_base_state(None)
         # slot.output_dir is <slot_workdir>/out — its parent is the per-slot workdir.
         slot_workdir = Path(slot.output_dir).parent
         if slot_workdir.exists():
