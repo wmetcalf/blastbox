@@ -865,18 +865,25 @@ def test_inspect_netns_reads_a_real_namespace():
 
 
 _ISOLATION_PROBE = Path(__file__).with_name("real_netns_isolation.py")
+#: No --tmpfs /tmp: it would hide a checkout, PYTHONPATH or venv under /tmp (AA3); the probe's
+#: scratch goes to the test's own tmp_path (bound read-write, TMPDIR).
 _BWRAP = ["--unshare-user", "--unshare-net", "--uid", "0", "--gid", "0", "--cap-add", "ALL",
           "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run",
-          "--tmpfs", "/tmp",
-          *(["--dev-bind", "/dev/net/tun", "/dev/net/tun"] if os.path.exists("/dev/net/tun")
-            else [])]
+          "--dev-bind", "/dev/net/tun", "/dev/net/tun"]
 
 
 def _isolation_runner() -> "list[str] | None":
     """How to run the real-kernel probe: unprivileged under bwrap (a private user+net
     namespace: the host netns is never touched), else as root when explicitly allowed, else
-    None (skip)."""
+    None (skip). The probe's first step creates a tap, so /dev/net/tun must be a char device."""
+    import stat as _stat
+
     if not (shutil.which("ip") and shutil.which("sysctl")):
+        return None
+    try:
+        if not _stat.S_ISCHR(os.stat("/dev/net/tun").st_mode):
+            return None
+    except OSError:
         return None
     bwrap = shutil.which("bwrap")
     if bwrap and subprocess.run([bwrap, *_BWRAP, "true"], capture_output=True,
@@ -887,7 +894,7 @@ def _isolation_runner() -> "list[str] | None":
     return None
 
 
-def test_a_real_netns_pair_isolates_the_guest_after_net_up():
+def test_a_real_netns_pair_isolates_the_guest_after_net_up(tmp_path):
     """Z7 (marla full sweep): the helper's OWN argvs -- plumb, then net_up -- on a real
     kernel. Every must-drop destination (siblings, metadata, RFC1918, CGNAT, multicast,
     198.18, 240/4, loopback, a host /32) is unreachable, the positive control routes via the
@@ -897,7 +904,10 @@ def test_a_real_netns_pair_isolates_the_guest_after_net_up():
     if runner is None:
         pytest.skip("needs bwrap with user namespaces, or root + BLASTBOX_FC_NET_ROOT_TESTS=1")
     root = Path(__file__).resolve().parents[3]
-    env = {**os.environ, "PYTHONPATH": f"{root / 'src'}:{root}", "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {**os.environ, "PYTHONPATH": f"{root / 'src'}:{root}", "PYTHONDONTWRITEBYTECODE": "1",
+           "TMPDIR": str(tmp_path)}
+    if runner:
+        runner = [*runner, "--bind", str(tmp_path), str(tmp_path)]
     got = subprocess.run([*runner, sys.executable, str(_ISOLATION_PROBE)], env=env,
                          capture_output=True, timeout=120)
     out = got.stdout.decode() + got.stderr.decode()
