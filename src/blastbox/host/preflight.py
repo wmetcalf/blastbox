@@ -1170,6 +1170,29 @@ def _root_missing_uplinks(host: HostView, socket_path: str) -> str:
             "NAME=/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it") if missing else ""
 
 
+def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]") -> str:
+    """Z11 (marla full sweep): why this networked pool routes nothing warm -- no declared
+    personality passes the runtime's own gate on its uplink -- naming each personality that
+    names the uplink but would not route warm, with warm_refusal's reason ('' = one does)."""
+    from blastbox.host.netpolicy import fc_uplink, parse_personalities  # noqa: PLC0415
+    from blastbox.host.runtime.fc_guest_net import warm_refusal  # noqa: PLC0415
+
+    if not wanted:
+        return ""
+    uplink = wanted[0]
+    try:
+        personalities = [p for name, p in parse_personalities(env).items() if name != "none"]
+    except ValueError:
+        return ""
+    if any(not warm_refusal(p, uplink) for p in personalities):
+        return ""
+    named = [f"{p.name} ({warm_refusal(p, uplink)})" for p in personalities
+             if fc_uplink(p) == uplink]
+    note = (f"no personality routes warm on uplink {uplink}: egress on this pool runs cold -- "
+            f"add fc_uplink={uplink}")
+    return note + (f"; not routed warm: {', '.join(named)}" if named else "")
+
+
 def _check_fc_net(host: HostView) -> Check | None:
     """Networked Firecracker (net/1): each uplink this dispatcher's personalities use.
 
@@ -1207,6 +1230,9 @@ def _check_fc_net(host: HostView) -> Check | None:
     cold = [u for u in named if u not in wanted]
     cold_note = (f"personalities naming fc_uplink {', '.join(cold)} run cold here: this pool's "
                  f"BLASTBOX_FC_NET_UPLINK is {wanted[0] if wanted else 'unset'}") if cold else ""
+    warm_note = _warm_routing_note(host.env, wanted)
+    if warm_note:
+        cold_note = "; ".join(n for n in (cold_note, warm_note) if n)
     if not wanted:
         return Check("fc-net", Status.WARN, cold_note, doc)
     if not _fc_jailed(host.env):
@@ -1236,6 +1262,8 @@ def _check_fc_net(host: HostView) -> Check | None:
         problem, _ = _jail_net_offer(info, host.env)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
+        if warm_note:
+            return Check("fc-net", Status.WARN, warm_note, doc)
         if info.get("identity") in _WEAK_IDENTITIES:
             return Check("fc-net", Status.WARN, _weak_note(info.get("identity")), doc)
         return Check("fc-net", Status.WARN,
@@ -2133,6 +2161,10 @@ def _fc_config_refusal(env: Mapping[str, str]) -> str:
                 values[field] = int(raw)
             except ValueError:
                 return f"invalid integer for {key}={raw!r}"
+    # Z10 (marla full sweep): FCConfig.__post_init__ validates the networked pool's uplink
+    # name too -- read exactly as from_env does (stripped, blank = unset).
+    if env.get("BLASTBOX_FC_NET_UPLINK", "").strip():
+        values["fc_net_uplink"] = env["BLASTBOX_FC_NET_UPLINK"].strip()
     for key, field in ((fc._ENV_FC_KERNEL, "fc_kernel"), (fc._ENV_FC_ROOTFS, "fc_rootfs")):
         if not values.get(field):
             return f"{key} must be set to use the Firecracker runtime"

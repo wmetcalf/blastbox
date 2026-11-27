@@ -38,21 +38,52 @@ class GuestNetworkRefused(RuntimeError):
     (the only network-setup failure that is a worker fault)."""
 
 
-def personality_ok(personality: Personality, uplink: str) -> bool:
-    """Whether ``personality`` may run on a pool whose jails use ``uplink`` -- including a
-    resolver config the guest will accept, so a typo never routes a job warm (C11)."""
-    if not (bool(uplink) and fc_uplink(personality) == uplink
-            and personality.exit_driver in SUPPORTED and not personality.inspect):
-        return False
+def warm_refusal(personality: Personality, uplink: str) -> str:
+    """Why ``personality`` may NOT run warm on a pool whose jails use ``uplink`` ('' = it
+    may). The warm path runs a personality only if every restriction it declares is enforced
+    by construction: the helper is policy-free and the guest frame carries no filter, so a
+    destination filter (egress_ports, block_internal) runs cold, where netd enforces it (Z1).
+    A resolver config the guest would refuse is refused here too, so a typo never routes a job
+    warm (C11). One source for the runtime's gate and preflight's explanation (Z11)."""
+    if not uplink:
+        return "the pool is not networked (BLASTBOX_FC_NET_UPLINK unset)"
+    if fc_uplink(personality) != uplink:
+        return (f"it routes to uplink {fc_uplink(personality) or 'none'!r}, not {uplink!r} "
+                f"(add fc_uplink={uplink})")
+    if personality.exit_driver not in SUPPORTED:
+        return f"exit={personality.exit_driver} is not served warm"
+    if personality.inspect:
+        return "inspect is not served warm"
+    filters = egress_filters(personality)
+    if filters:
+        return (f"{' and '.join(filters)} cannot be enforced on a warm restore (the helper is "
+                "policy-free): egress runs cold, where netd enforces it")
     from blastbox.worker.fc_network import check_configuration
 
     # EXACTLY the guest's own check (one validator): whatever routes warm, the guest accepts --
     # policy name, exit, resolvers -- so no operator config is ever charged to a slot (R7).
     try:
         check_configuration(guest_config(_PROBE_NET, personality, realtime=time.time()))
-    except ValueError:
-        return False
-    return True
+    except ValueError as exc:
+        return f"the guest would refuse its configuration: {exc}"
+    return ""
+
+
+def egress_filters(personality: Personality) -> "list[str]":
+    """The destination filters ``personality`` declares, parsed exactly as the cold path does
+    (dispatch: a non-blank egress_ports; a truthy block_internal)."""
+    out = []
+    raw = personality.config.get("egress_ports")
+    if raw and raw.strip():
+        out.append(f"egress_ports={raw.strip()}")
+    if personality.config.get("block_internal", "").strip().lower() in ("1", "true", "yes", "on"):
+        out.append("block_internal")
+    return out
+
+
+def personality_ok(personality: Personality, uplink: str) -> bool:
+    """Whether ``personality`` may run on a pool whose jails use ``uplink`` (warm_refusal)."""
+    return not warm_refusal(personality, uplink)
 
 
 #: A syntactically valid lease, for checking a personality before any jail exists.
