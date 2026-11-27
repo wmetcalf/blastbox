@@ -692,7 +692,11 @@ def _netns_cookie(fd: int) -> int:
     if t.is_alive():
         raise OSError(errno.ETIMEDOUT, f"netns cookie: no answer in {_COOKIE_JOIN_S}s")
     if not found or not found[0]:
-        raise OSError(errno.EIO, f"netns cookie: {errs[0] if errs else 'no cookie'}")
+        err = errs[0] if errs else None
+        # The INNER errno is kept (ruling G): it separates "absent" from "late/failed".
+        code = (errno.ENOSYS if isinstance(err, AttributeError)
+                else getattr(err, "errno", None) or errno.EIO)
+        raise OSError(code, f"netns cookie: {err or 'no cookie'}")
     return found[0]
 
 
@@ -706,21 +710,42 @@ def _namespace_id(fd: int, method: str) -> "int | None":
     return None
 
 
+#: errnos that prove a mechanism ABSENT (ruling G); anything else is indefinite and retried.
+_ABSENT_NSID = frozenset({errno.ENOTTY, errno.EINVAL, errno.ENOSYS})
+_ABSENT_COOKIE = frozenset({errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS})
+_PROBE_ATTEMPTS = 3
+_PROBE_BACKOFF_S = 0.2
+
+
 def probe_identity_method(path: str = "/proc/self/ns/net") -> str:
     """Which namespace identity this host has, probed on the helper's own netns: ``nsid``
     (NS_GET_ID), ``cookie`` (SO_NETNS_COOKIE) or ``inode`` (weak: recyclable, so no uplink
-    is offered)."""
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-    try:
-        for method, read in ((IDENTITY_NSID, _ns_get_id), (IDENTITY_COOKIE, _netns_cookie)):
+    is offered). Only a DEFINITE errno proves a mechanism absent; an indefinite failure (a late
+    or unstartable cookie thread, EPERM, ...) is retried, and one that stays indefinite is
+    ``cookie`` -- strong but unavailable, so each read fails closed -- never ``inode``."""
+    for attempt in range(_PROBE_ATTEMPTS):
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
             try:
-                read(fd)
-                return method
-            except OSError:
-                continue
-    finally:
-        os.close(fd)
-    return IDENTITY_INODE
+                _ns_get_id(fd)
+                return IDENTITY_NSID
+            except OSError as exc:
+                nsid_absent = exc.errno in _ABSENT_NSID
+            try:
+                _netns_cookie(fd)
+                return IDENTITY_COOKIE
+            except OSError as exc:
+                cookie_absent = exc.errno in _ABSENT_COOKIE
+        finally:
+            os.close(fd)
+        if nsid_absent and cookie_absent:
+            return IDENTITY_INODE
+        if attempt + 1 < _PROBE_ATTEMPTS:
+            time.sleep(_PROBE_BACKOFF_S * (attempt + 1))
+    _log.warning("fc_jail.identity_probe_indefinite: neither NS_GET_ID nor SO_NETNS_COOKIE "
+                 "answered definitely in %d attempts; assuming cookie (reads fail closed)",
+                 _PROBE_ATTEMPTS)
+    return IDENTITY_COOKIE
 
 
 _HOST_IDENTITY: "list[str]" = []
@@ -1792,11 +1817,15 @@ class Helper:
             raise HelperError("cleanup_failed", f"{jail.id}: netns still present")
         try:
             info = self._ns_inspect(_jp(str(self._netns_dir), lease.uplink.netns))
-            # U1: compare GENERATIONS (what lease.uplink_ino holds), never the inode. An ID
-            # that cannot be read is "maybe the same gateway": look for the peer.
+            # U1: compare GENERATIONS (what lease.uplink_ino holds), never the inode. (A None
+            # ID only comes from test seams: the strong inspector raises instead.)
             cur: "int | None" = lease.uplink_ino if info.nsid is None else info.gen
+        except FileNotFoundError:
+            cur = None                  # the gateway netns is unbound: its old peer routes nothing
         except OSError:
-            cur = None
+            # V1 (ruling F): an unreadable ID (a late cookie thread, EAGAIN) is "maybe the
+            # same gateway": look for the peer by name before releasing anything.
+            cur = lease.uplink_ino
 
         def peer_gone() -> bool:
             if cur != lease.uplink_ino:

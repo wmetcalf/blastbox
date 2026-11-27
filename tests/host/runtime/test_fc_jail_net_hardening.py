@@ -954,7 +954,7 @@ def test_the_startup_probe_picks_the_strongest_method(monkeypatch):
     assert h.probe_identity_method() == "cookie"
 
     def no_sock(*a, **k):
-        raise OSError("no SO_NETNS_COOKIE")
+        raise OSError(errno.ENOPROTOOPT, "no SO_NETNS_COOKIE")      # a DEFINITE absence
     monkeypatch.setattr(h.socket, "socket", no_sock)
     assert h.probe_identity_method() == "inode"
 
@@ -1026,3 +1026,129 @@ def test_the_client_reads_the_helpers_identity():
     old = _Recorder(_NEW_HELLO)
     old.client.hello()
     assert old.client.identity is None
+
+
+# --------------------------------------------------------------------------- marla round 6
+def _fail_gateway_reads(net, monkeypatch, how):
+    """Reading the GATEWAY's identity fails the way the strong production inspector fails."""
+    upath = str(net.fake.netns_dir / UPNS)
+    fake = net.helper._ns_inspect
+    if how == "real_cookie_late":
+        monkeypatch.setattr(h, "_COOKIE_JOIN_S", 0.05)
+        monkeypatch.setattr(h.os, "setns", lambda fd, nstype=0: time.sleep(0.3))
+
+        def inspect(path):
+            if path == upath:
+                return h._inspect_netns("/proc/self/ns/net", method="cookie")
+            return fake(path)
+    else:
+        err = how if isinstance(how, OSError) else OSError(errno.EAGAIN, "no thread")
+
+        def inspect(path):
+            if path == upath:
+                raise err
+            return fake(path)
+    net.helper._ns_inspect = inspect
+
+
+@pytest.mark.parametrize("how", ["real_cookie_late", "thread_eagain"])
+def test_a_failed_gateway_id_read_at_teardown_keeps_the_lease(net, monkeypatch, how):
+    """V1 (ruling F): an unreadable gateway ID at teardown is "maybe the same gateway" -- look
+    for the peer by name; a lagging peer keeps the lease (cleanup_failed, monitor retries)."""
+    net.gen()
+    jail, reply = net.spawn_restore()
+    peer = jail.net_peer
+    lease = ipaddress.ip_network(reply["net"]["guest_cidr"], strict=False)
+    net.kill(jail)
+    net.fake.lagging_peers.add(peer)
+    net.helper._peer_wait_s = 0.0
+    _fail_gateway_reads(net, monkeypatch, how)
+    with pytest.raises(h.HelperError) as exc:
+        net.destroy(jail)
+    assert exc.value.code == "cleanup_failed"
+    assert all(net.helper._guest_pool.net(i) != lease for i in net.helper._guest_pool._free)
+
+
+def test_a_kept_lease_is_never_handed_out_while_its_route_lingers(net, monkeypatch):
+    net.gen()
+    jail, _ = net.spawn_restore()
+    net.kill(jail)
+    net.fake.lagging_peers.add(jail.net_peer)
+    net.helper._peer_wait_s = 0.0
+    _fail_gateway_reads(net, monkeypatch, "thread_eagain")
+    assert _code(lambda: net.destroy(jail)) == "cleanup_failed"
+    net.helper._ns_inspect = net.ns
+    for i in range(3):
+        _, r = net.spawn_restore(jail_id=f"jail-{i:04d}-x")
+        assert r["net"]["guest_cidr"]
+
+
+@pytest.mark.parametrize("err,lagging,want", [
+    (FileNotFoundError(errno.ENOENT, "gone"), True, "ok"),      # gateway unbound: release
+    (OSError(errno.ETIMEDOUT, "late"), False, "ok"),            # peer gone: release after a look
+    (OSError(errno.ETIMEDOUT, "late"), True, "cleanup_failed"), # peer still there: keep
+])
+def test_teardown_with_an_unreadable_gateway(net, monkeypatch, err, lagging, want):
+    net.gen()
+    jail, reply = net.spawn_restore()
+    peer = jail.net_peer
+    lease = ipaddress.ip_network(reply["net"]["guest_cidr"], strict=False)
+    net.kill(jail)
+    if lagging:
+        net.fake.lagging_peers.add(peer)
+    net.helper._peer_wait_s = 0.0
+    _fail_gateway_reads(net, monkeypatch, err)
+    code = _code(lambda: net.destroy(jail)) if want != "ok" else (net.destroy(jail) or "ok")
+    freed = any(net.helper._guest_pool.net(i) == lease for i in net.helper._guest_pool._free)
+    assert code == want and freed == (want == "ok")
+
+
+def _cookie_kernel(monkeypatch, setns):
+    """A cookie-class kernel (no NS_GET_ID): 6.1/6.6/6.12 LTS."""
+    _no_ns_get_id(monkeypatch)
+    monkeypatch.setattr(h.os, "setns", setns)
+    monkeypatch.setattr(h, "_COOKIE_JOIN_S", 0.05)
+    monkeypatch.setattr(h, "_PROBE_BACKOFF_S", 0.0)
+
+
+def test_a_late_cookie_thread_at_startup_is_retried_not_latched_weak(monkeypatch):
+    """V3 (ruling G): ETIMEDOUT is INDEFINITE -- retried, never 'the kernel lacks it'."""
+    calls = []
+
+    def setns(fd, nstype=0):
+        calls.append(1)
+        if len(calls) == 1:
+            time.sleep(0.3)
+    _cookie_kernel(monkeypatch, setns)
+    assert h.probe_identity_method() == "cookie"
+
+
+def test_definite_absence_of_both_is_weak(monkeypatch):
+    _cookie_kernel(monkeypatch, lambda fd, nstype=0: None)
+
+    class NoCookie:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def getsockopt(self, *a):
+            raise OSError(errno.ENOPROTOOPT, "Protocol not available")
+    monkeypatch.setattr(h.socket, "socket", NoCookie)
+    assert h.probe_identity_method() == "inode"
+    with pytest.raises(OSError) as exc:
+        h._netns_cookie(os.open("/proc/self/ns/net", os.O_RDONLY))
+    assert exc.value.errno == errno.ENOPROTOOPT                    # the inner errno is kept
+
+
+def test_an_indefinite_probe_is_strong_but_fails_closed_per_call(monkeypatch):
+    """Still indefinite after the retries: ``cookie`` (strong, unavailable) -- each read then
+    raises (uplink_unavailable), never the inode."""
+    _cookie_kernel(monkeypatch, lambda fd, nstype=0: time.sleep(0.3))
+    assert h.probe_identity_method() == "cookie"
+    with pytest.raises(OSError):
+        h._inspect_netns("/proc/self/ns/net", method="cookie")
