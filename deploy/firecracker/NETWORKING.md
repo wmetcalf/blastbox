@@ -119,6 +119,14 @@ is present, so a guest that could not apply a configuration is never opened. Reb
 to pick it up. Slot readiness does not depend on it: a slot whose guest helper does not answer still serves
 offline jobs, and egress jobs never claim such a pool.
 
+On a warm restore `Limits.net_egress` stays False (limits are built at guest start). An engine
+learns that the host opened egress, and through which exit, from
+`blastbox.worker.fc_network.trusted_network_state()` -- the root-owned marker the helper publishes
+in `/run` once the configuration applied (`None` when absent; a marker that is not a root-owned
+regular file in a root-owned, non-group/world-writable directory, or does not assert
+`enforced`, raises) -- and must not fetch inside `select_sandbox()`. It is guest API: engines
+(email-render's `network_state()`) import it on every capture.
+
 ## Verification
 
 `blastbox preflight` (`fc-jailer`, `fc-net`, run as root on the host) checks the helper's offer,

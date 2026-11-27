@@ -168,9 +168,3 @@ def test_a_routing_personality_raises_no_warm_note():
     host.jail = (_HELLO, "", "")
     c = _by_name(pf.run_preflight(host, ["firecracker"]))["fc-net"]
     assert "no personality routes warm" not in c.detail
-
-
-def test_the_dead_trusted_network_state_is_gone():
-    """Z12: fc_network.trusted_network_state had no caller."""
-    from blastbox.worker import fc_network
-    assert not hasattr(fc_network, "trusted_network_state")

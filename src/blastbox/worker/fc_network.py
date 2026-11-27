@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -183,6 +184,23 @@ def serve() -> None:
                     reply = {"error": str(exc)[:300]}
                 _send(conn, json.dumps(reply).encode() + b"\n")
                 return  # one configuration attempt per slot: no retry, no mode switch
+
+
+def trusted_network_state() -> dict[str, Any] | None:
+    """Only the root helper can create this marker in the immutable root-owned directory."""
+    try:
+        st = STATE_PATH.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            raise ValueError("untrusted network marker")
+        parent = STATE_PATH.parent.stat()
+        if parent.st_uid != 0 or parent.st_mode & 0o022:
+            raise ValueError("untrusted network marker directory")
+        data = json.loads(STATE_PATH.read_text())
+        if data.get("enforced") is not True:
+            raise ValueError("network marker does not assert enforcement")
+        return data
+    except FileNotFoundError:
+        return None
 
 
 if __name__ == "__main__":
