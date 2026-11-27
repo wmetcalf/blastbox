@@ -50,7 +50,7 @@ def _shared(tmp_path, monkeypatch):
         def supports_net_policy(self, p):
             return True
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             attempts.append(1)
             raise GuestNetworkRefused("guest did not acknowledge")
 
@@ -97,7 +97,7 @@ def test_a_successful_configure_keeps_the_lifetime_budget(tmp_path, monkeypatch)
     d, store, job, pool, attempts = _refusing_dispatcher(tmp_path, monkeypatch, RuntimeError())
     seq = [GuestNetworkRefused("x")]
 
-    def configure(slot, p):
+    def configure(slot, p, route=None):
         attempts.append(1)
         if len(attempts) <= len(seq):
             raise seq[len(attempts) - 1]
@@ -134,7 +134,7 @@ def test_a_first_refusal_on_the_terminal_attempt_is_not_a_worker_fault(tmp_path,
            GuestNetworkRefused("guest did not acknowledge")]
     d, store, job, pool, attempts = _refusing_dispatcher(tmp_path, monkeypatch, RuntimeError())
 
-    def configure(slot, p):
+    def configure(slot, p, route=None):
         attempts.append(1)
         raise seq[len(attempts) - 1]
     pool.configure_network = configure

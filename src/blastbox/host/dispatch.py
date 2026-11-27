@@ -1645,7 +1645,7 @@ class Dispatcher:
                 try:
                     self._dispatch_warm(
                         job, staged_input_path=input_path, slot=slot, output_dir=output_dir,
-                        phases=phases,
+                        phases=phases, warm_route=warm_route,
                     )
                 finally:
                     # Delete the staged input on every terminal path WE own, then purge the
@@ -2065,6 +2065,7 @@ class Dispatcher:
         slot: "Slot",
         output_dir: Path,
         phases: "_PhaseTimer | None" = None,
+        warm_route: Any = None,
     ) -> None:
         """Execute one claimed job via a pre-warmed slot.
 
@@ -2166,10 +2167,14 @@ class Dispatcher:
             # configuration; the host's, the gateway's or the operator's failures are not.
             # ------------------------------------------------------------------
             warm_net_personality = self._resolve_personality(job)
+            net_evidence: "dict[str, Any] | None" = None
             if warm_net_personality.exit_driver not in ("none", "drop"):
                 try:
+                    # AD1-S: the route refuse() judged goes to the slot -- a slot whose gateway
+                    # is not that exit is refused there (uplink_replaced, blame-free), so a
+                    # route that flipped since can only make the job cold or requeued.
                     net_evidence = self._pool.configure_network(  # type: ignore[union-attr]
-                        slot, warm_net_personality)
+                        slot, warm_net_personality, route=warm_route)
                 except Exception as exc:  # noqa: BLE001 - any failure: no input, no GO
                     from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
                     from blastbox.host.runtime.fc_jail import JailError
@@ -2362,12 +2367,13 @@ class Dispatcher:
             signed_tier = slot_tier_fn(slot) if callable(slot_tier_fn) else self._tier
             # A VPN exit is signed only when VERIFIED, as on the cold path (_verified_net_claim):
             # net_up attests the jail's path to its uplink, not the gateway's tunnel (C6).
-            # AC-S: a networked slot's exit is the uplink's ROOT-declared gateway, never the
-            # label (they are equal whenever it ran warm; this signs what the traffic took).
-            route = (self._warm_route(warm_personality)
-                     if warm_personality.exit_driver not in ("none", "drop") else None)
-            signed_exit = route.exit if route is not None else warm_personality.exit_driver
-            unverified = signed_exit in ("openvpn", "wireguard")
+            # AD1-S: a networked slot signs the exit its OWN net_up reported (the gateway the
+            # traffic took), never a recomputed route nor the label.
+            signed_exit: "str | None" = warm_personality.exit_driver
+            if warm_personality.exit_driver not in ("none", "drop"):
+                signed_exit = str((net_evidence or {}).get("exit") or "") or None
+            # No reported exit (an older helper) is unverified too: the posture is omitted.
+            unverified = signed_exit is None or signed_exit in ("openvpn", "wireguard")
             observation = None if receipt_input_sha256 is None else _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime="warm", worker_tier=signed_tier,

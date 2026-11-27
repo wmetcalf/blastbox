@@ -135,7 +135,7 @@ def test_dead_generation_slots_never_fail_the_egress_job(tmp_path, monkeypatch):
     _vanish(jail)
     d, store, job, pool, attempts = _refusing_dispatcher(tmp_path, monkeypatch, RuntimeError())
 
-    def configure(slot, p):
+    def configure(slot, p, route=None):
         attempts.append(1)
         return rt.configure_network(rt_slots.pop(0), p)
     pool.configure_network = configure

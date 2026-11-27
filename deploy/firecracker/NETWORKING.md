@@ -68,7 +68,10 @@ A personality reaches a warm slot only when its `fc_uplink` is the pool's uplink
 the guest helper speaks (`none, drop, tor, openvpn, wireguard`), it does not ask for inspection,
 its exit is the one the root DECLARED for the uplink (`--uplink ...,exit=`: the gateway IS the
 exit -- a label that differs routes cold, where netd honours it, and preflight `fc-net` names it
-"routes cold: exit mismatch"), and it declares no destination filter: `egress_ports` / `block_internal` cannot be enforced on a
+"routes cold: exit mismatch"; the declared exit travels with every networked spawn, so a helper
+restarted with a re-declared exit is seen at the next spawn, old-exit slots are recycled
+blame-free, and a slot whose gateway is not the exit a job was judged for is refused before
+`net_up`), and it declares no destination filter: `egress_ports` / `block_internal` cannot be enforced on a
 warm restore (the helper is policy-free), so such a personality runs **cold**, where netd enforces
 them. A pool therefore needs a personality carrying `fc_uplink=<its uplink>`; preflight `fc-net`
 WARNs when none routes warm, naming each that would not and why. The tier refuses to start

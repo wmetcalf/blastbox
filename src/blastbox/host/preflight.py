@@ -1203,10 +1203,18 @@ def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]",
     # count as routing warm -- even though the guest helper accepts it.
     if any(not why(p) for p in online):
         return "; ".join(mismatch)
-    named = [f"{p.name} ({why(p)})" for p in online if fc_uplink(p) == uplink]
-    note = (f"no personality routes warm on uplink {uplink}: egress on this pool runs cold -- "
-            f"add fc_uplink={uplink}")
-    return note + (f"; not routed warm: {', '.join(named)}" if named else "")
+    mismatched = {p.name for p in online
+                  if exit is not None and fc_uplink(p) == uplink and p.exit_driver != exit}
+    named = [f"{p.name} ({why(p)})" for p in online
+             if fc_uplink(p) == uplink and p.name not in mismatched]
+    note = f"no personality routes warm on uplink {uplink}: egress on this pool runs cold"
+    # AD5: "add fc_uplink=" helps only a personality that does not name the uplink yet (or
+    # when there is none); it is wrong advice for ones that already do but mismatch its exit.
+    if not online or any(fc_uplink(p) != uplink for p in online):
+        note += f" -- add fc_uplink={uplink}"
+    if named:
+        note += f"; not routed warm: {', '.join(named)}"
+    return "; ".join([*mismatch, note])     # the mismatch list LEADS (AD5)
 
 
 def _check_fc_net(host: HostView) -> Check | None:

@@ -61,7 +61,7 @@ def test_the_dispatcher_never_runs_a_filtered_personality_warm(tmp_path, key, mo
         def supports_net_policy(self, p):            # the REAL gate the runtime uses
             return personality_ok(p, "mailtor", "tor")
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             seen.append(p.config)
             return {"uplink": "mailtor"}
 

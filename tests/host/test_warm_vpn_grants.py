@@ -196,8 +196,14 @@ def _node_status(monkeypatch, tmp_path, capsys, client):
     return json.loads(capsys.readouterr().out)
 
 
+def _networked_pool(monkeypatch):
+    monkeypatch.setenv("BLASTBOX_POOL_RUNTIME", "firecracker")
+    monkeypatch.setenv("BLASTBOX_POOL_WARM_SNAPSHOT", "1")
+
+
 def test_node_status_would_run_warm_agrees_with_the_gate(monkeypatch, tmp_path, capsys):
     _mode(monkeypatch, tmp_path, "global")
+    _networked_pool(monkeypatch)
     monkeypatch.setenv("BLASTBOX_FC_NET_UPLINK", "mailvpn")
     monkeypatch.setenv("BLASTBOX_NETPOLICY_MAILVPN", "exit=openvpn,fc_uplink=mailvpn")
     monkeypatch.setenv("BLASTBOX_NETPOLICY_MAILTOR", "exit=tor,fc_uplink=mailvpn")
@@ -214,6 +220,7 @@ def test_node_status_would_run_warm_agrees_with_the_gate(monkeypatch, tmp_path, 
 
 def test_node_status_never_guesses_without_the_helper(monkeypatch, tmp_path, capsys):
     _mode(monkeypatch, tmp_path, "global")
+    _networked_pool(monkeypatch)
     monkeypatch.setenv("BLASTBOX_FC_NET_UPLINK", "mailvpn")
     monkeypatch.setenv("BLASTBOX_NETPOLICY_MAILVPN", "exit=openvpn,fc_uplink=mailvpn")
     _cert(tmp_path, monkeypatch)

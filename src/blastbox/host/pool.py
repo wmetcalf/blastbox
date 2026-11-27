@@ -1865,12 +1865,16 @@ class WarmPool:
         # ``timeout_s`` is accepted for the interface and deliberately not waited on.
         return self.claim(timeout_s=0.0, accept=lambda s: bool(capable(s)))
 
-    def configure_network(self, slot: Slot, personality: Any) -> "dict[str, Any]":
-        """Open ``slot``'s network for ``personality`` before its input is sent (net/1)."""
+    def configure_network(self, slot: Slot, personality: Any,
+                          route: Any = None) -> "dict[str, Any]":
+        """Open ``slot``'s network for ``personality`` before its input is sent (net/1).
+        ``route``: the warm route the grants gate judged (AD1-S) -- the slot must match it."""
         configure = getattr(self._runtime, "configure_network", None)
         if not callable(configure):
             raise RuntimeError("warm runtime cannot network a slot")
-        return configure(slot, personality)  # type: ignore[no-any-return]
+        if route is None:
+            return configure(slot, personality)  # type: ignore[no-any-return]
+        return configure(slot, personality, route=route)  # type: ignore[no-any-return]
 
     @property
     def runtime(self) -> SlotRuntime:

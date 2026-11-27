@@ -33,6 +33,7 @@ from blastbox.observability.metrics import (
     FC_NET_BASE_MARKED_TOTAL,
     FC_NET_BASE_UNMARKED_TOTAL,
 )
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from blastbox.worker.warm import AckCapability
@@ -99,6 +100,36 @@ def _vsock_ready_check_factory(vsock_path: Path,
 #: Ruling M: how often (and how far apart) a pending helper identity is re-asked at selection.
 _PENDING_HELLO_TRIES = 5
 _PENDING_HELLO_WAIT_S = 1.0
+
+
+def admitted_uplink(uplink: str, info: "Mapping[str, Any]"
+                    ) -> "tuple[str, str, str, bool]":
+    """AD2-S: ``(uplink, exit, why, refuse_tier)`` for a networked pool on ``uplink`` against a
+    hello-shaped ``info`` (supports_net, identity, uplinks) -- the decisions
+    select_snapshot_runtime makes, shared with ``pki node-status``. Admitted: ``(uplink, exit,
+    "", False)``. Not served networked but the tier builds offline (weak or still-pending
+    identity, no exit= declared): ``("", "", why, False)``. Refused outright (no net/1, the
+    uplink not listed): ``("", "", why, True)``."""
+    if not info.get("supports_net"):
+        return "", "", "the jail helper does not offer net/1 (networked jails); upgrade it", True
+    uplinks = info.get("uplinks") or {}
+    entry = uplinks.get(uplink) if isinstance(uplinks, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return "", "", (f"the jail helper offers no uplink {uplink!r} (it offers "
+                        f"{', '.join(sorted(uplinks)) or 'none'}); add --uplink {uplink}="
+                        "/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it"), True
+    identity = info.get("identity")
+    if identity == "inode":
+        return "", "", ("the jail helper has only a weak netns identity (kernel lacks NS_GET_ID "
+                        "and SO_NETNS_COOKIE, needs >=5.14)"), False
+    if identity == "pending":
+        return "", "", ("the jail helper's netns identity is still pending (a dispatcher "
+                        "restart re-decides)"), False
+    exit_ = str(entry.get("exit") or "")
+    if not exit_:
+        return "", "", (f"the jail helper declares no exit for uplink {uplink} ("
+                        f"{entry.get('error') or 'no exit= declared'})"), False
+    return uplink, exit_, "", False
 
 
 class SnapshotSlotRuntime:
@@ -270,7 +301,9 @@ class SnapshotSlotRuntime:
         # The gateway generation the helper verified for THIS spawn is the current one (T2).
         spawned: Any = getattr(handle, "jail_net", None)
         if getattr(spawned, "uplink_gen", None) is not None:
-            self._observe_gen(spawned.uplink, gen_seq, spawned.uplink_gen)
+            # AD1-S: (gen, exit) IS the gateway generation -- a re-declared exit is a new one.
+            self._observe_gen(spawned.uplink, gen_seq, spawned.uplink_gen,
+                              str(getattr(spawned, "uplink_exit", "") or ""))
 
         _log.info("snapshot.spawn slot_id=%s workdir=%s", slot_id, slot_workdir)
         return Slot(
@@ -363,18 +396,19 @@ class SnapshotSlotRuntime:
     _declared_net_exit: str = ""
 
     def _net_exit(self) -> str:
-        return str(self._declared_net_exit or "")
+        """AD1-S: the exit of the LATEST observation of this pool's uplink (each networked
+        spawn reports it), falling back to the hello-time declaration before any spawn -- so a
+        helper restarted with a re-declared exit re-decides the route, as a restart would."""
+        seen = self.current_exit(self._net_uplink())
+        return str(seen if seen is not None else (self._declared_net_exit or ""))
 
     def warm_route(self, personality: Any) -> "Any":
         """AC-S (marla round 12): the STATIC warm route for ``personality`` -- this pool's
         post-selection uplink and its root-declared exit, when warm_refusal admits it -- or
         None. No slot liveness: the grants gate and the warm branch read the same answer."""
-        from blastbox.host.runtime.fc_guest_net import WarmRoute, warm_refusal
+        from blastbox.host.runtime.fc_guest_net import route_for
 
-        uplink, exit_ = self._net_uplink(), self._net_exit()
-        if not uplink or warm_refusal(personality, uplink, exit_):
-            return None
-        return WarmRoute(uplink=uplink, exit=exit_)
+        return route_for(personality, self._net_uplink(), self._net_exit())
 
     def supports_net_policy(self, personality: Any) -> bool:
         """Whether an egress job with ``personality`` may take a warm slot here: it has a warm
@@ -394,7 +428,8 @@ class SnapshotSlotRuntime:
                     continue
         return False
 
-    def configure_network(self, slot: Slot, personality: Any) -> "dict[str, Any]":
+    def configure_network(self, slot: Slot, personality: Any,
+                          route: Any = None) -> "dict[str, Any]":
         """Open this slot's network and configure its guest, IN ORDER, before any input:
         the jail was sealed at restore; ``net_up`` opens the jail's path to the uplink
         (single attempt, helper-side); then the guest helper is told its lease and must
@@ -407,6 +442,18 @@ class SnapshotSlotRuntime:
 
         _resolvers(personality)     # an invalid resolver config fails BEFORE any net_up (C11)
         uplink = self._net_uplink()
+        # AD1-S, the enforcement point: the slot's gateway must BE the exit the grants gate
+        # judged (``route``; else the current route). A slot of another exit is stale -- refused
+        # BEFORE net_up with uplink_replaced, so the dispatcher requeues it blame-free.
+        jnet0 = getattr(self._get(slot.slot_id), "jail_net", None)
+        judged = route if route is not None else self.warm_route(personality)
+        slot_exit = str(getattr(jnet0, "uplink_exit", "") or "")
+        if judged is not None and jnet0 is not None and slot_exit != judged.exit:
+            from blastbox.host.runtime.fc_jail import JailError
+
+            raise JailError("uplink_replaced",
+                            f"slot's gateway is exit={slot_exit or 'undeclared'}, the job was "
+                            f"judged for exit={judged.exit}: the slot is stale")
         if self.warm_route(personality) is None:
             raise RuntimeError(f"personality {personality.name!r} (uplink "
                                f"{fc_uplink(personality)!r}) cannot run on this pool's uplink "
@@ -553,16 +600,24 @@ class SnapshotSlotRuntime:
             self.__dict__["_gen_seq"] = seq
         return seq
 
-    def _observe_gen(self, uplink: str, seq: int, gen: object) -> None:
-        """Record ``gen`` as ``uplink``'s current gateway generation unless a LATER-started
-        observation is already recorded. Not a denylist: a generation that becomes current
+    def _observe_gen(self, uplink: str, seq: int, gen: object,
+                     exit: "str | None" = None) -> None:
+        """Record ``(gen, exit)`` as ``uplink``'s current gateway generation unless a
+        LATER-started observation is already recorded. ``exit`` None (a refusal names only the
+        gen) keeps the last observed exit. Not a denylist: a generation that becomes current
         again is current again (T2)."""
         with self._gen_lock():
-            seen: "dict[str, tuple[int, object]]" = self.__dict__.setdefault(
+            seen: "dict[str, tuple[int, object, str | None]]" = self.__dict__.setdefault(
                 "_current_gen_map", {})
             prev = seen.get(uplink)
             if prev is None or seq > prev[0]:
-                seen[uplink] = (seq, gen)
+                kept = prev[2] if prev is not None else None
+                seen[uplink] = (seq, gen, kept if exit is None else exit)
+
+    def current_exit(self, uplink: str) -> "str | None":
+        """The exit of the latest-STARTED observation of ``uplink`` (AD1-S), or None."""
+        entry = self.__dict__.get("_current_gen_map", {}).get(uplink)
+        return entry[2] if entry is not None else None
 
     def current_gen(self, uplink: str) -> object:
         """The gateway generation the helper reported for ``uplink`` in the latest-STARTED
@@ -571,10 +626,16 @@ class SnapshotSlotRuntime:
         return entry[1] if entry is not None else None
 
     def _gateway_stale(self, handle: Any) -> bool:
+        """Its (gen, exit) is not the current observation's: the gateway was replaced, or
+        re-declared as another exit (AD1-S) -- recycled blame-free (S4/T2)."""
         jnet = getattr(handle, "jail_net", None)
+        uplink = getattr(jnet, "uplink", "")
         gen = getattr(jnet, "uplink_gen", None)
-        current = self.current_gen(getattr(jnet, "uplink", ""))
-        return gen is not None and current is not None and current != gen
+        current = self.current_gen(uplink)
+        if gen is not None and current is not None and current != gen:
+            return True
+        exit_now = self.current_exit(uplink)
+        return exit_now is not None and str(getattr(jnet, "uplink_exit", "") or "") != exit_now
 
     def _handle_net_usable(self, handle: Any) -> bool:
         """Its gateway generation is the current one, and it is not of a net-incapable base --
@@ -930,31 +991,30 @@ def select_snapshot_runtime(
             import dataclasses
             cfg = dataclasses.replace(cfg, fc_net_uplink="")  # type: ignore[type-var]
             uplink = ""
-    if uplink and jail is not None and getattr(jail, "identity", None) == "inode":
-        # Ruling B (marla round 5): a host kernel with neither NS_GET_ID nor SO_NETNS_COOKIE
-        # (5.10 LTS) cannot tell a replacement gateway from the original, so the helper offers
-        # no uplink. The tier builds and serves OFFLINE; egress jobs take the cold path.
-        _log.warning("BLASTBOX_FC_NET_UPLINK=%s: the jail helper has only a weak netns "
-                     "identity (kernel lacks NS_GET_ID and SO_NETNS_COOKIE, needs >=5.14); "
-                     "the FC warm tier serves offline jobs only, egress runs cold", uplink)
-        import dataclasses
-        cfg = dataclasses.replace(cfg, fc_net_uplink="")  # type: ignore[type-var]
-        uplink = ""
-    if uplink and jail is not None and not (
-            getattr(jail, "supports_net", False) and uplink in getattr(jail, "uplinks", {})):
-        # A networked pool the helper cannot serve: refuse the tier (DECIDED -- a restart of
-        # this dispatcher, not a retry, fixes it), never boot it offline and route egress jobs
-        # into slots with no network.
-        msg = (f"BLASTBOX_FC_NET_UPLINK={uplink}: the jail helper "
-               + ("does not offer net/1 (networked jails); upgrade it"
-                  if not getattr(jail, "supports_net", False) else
-                  f"offers no uplink {uplink!r} (it offers "
-                  f"{', '.join(sorted(getattr(jail, 'uplinks', {}))) or 'none'}); add "
-                  f"--uplink {uplink}=/run/netns/<gateway netns> to it"))
-        if require_available:
-            raise FCUnavailable(msg)
-        _log.error("%s. Snapshot tier unavailable.", msg)
-        return None
+    declared_exit = ""
+    if uplink and jail is not None:
+        # AD2-S: the SAME admission node-status uses (admitted_uplink).
+        admitted, declared_exit, why, refuse_tier = admitted_uplink(uplink, {
+            "supports_net": getattr(jail, "supports_net", False),
+            "identity": getattr(jail, "identity", None),
+            "uplinks": getattr(jail, "uplinks", {})})
+        if refuse_tier:
+            # A networked pool the helper cannot serve: refuse the tier (DECIDED -- a restart of
+            # this dispatcher, not a retry, fixes it), never boot it offline and route egress
+            # jobs into slots with no network.
+            msg = f"BLASTBOX_FC_NET_UPLINK={uplink}: {why}"
+            if require_available:
+                raise FCUnavailable(msg)
+            _log.error("%s. Snapshot tier unavailable.", msg)
+            return None
+        if not admitted:
+            # Ruling B (weak identity), M (still pending), AD3-S (no exit= declared): the tier
+            # builds and serves OFFLINE; egress jobs take the cold path.
+            _log.warning("BLASTBOX_FC_NET_UPLINK=%s: %s; the FC warm tier serves offline jobs "
+                         "only, egress runs cold", uplink, why)
+            import dataclasses
+            cfg = dataclasses.replace(cfg, fc_net_uplink="")  # type: ignore[type-var]
+            uplink = ""
     base_dir = Path(cfg.scratch_root)  # type: ignore[attr-defined]
     if jail is not None and resolve_mem_dir() is not None:
         msg = ("BLASTBOX_SNAPSHOT_MEM_DIR / BLASTBOX_SNAPSHOT_MEM_TMPFS cannot apply under the "
@@ -1001,12 +1061,7 @@ def select_snapshot_runtime(
     rt = SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable,
                              jailed=jail is not None)
     if uplink and jail is not None:
-        # AC-S: the exit the ROOT declared for the uplink (hello), recorded beside it -- an
-        # uplink the helper declares no exit for serves no egress warm.
-        entry = getattr(jail, "uplinks", {}).get(uplink) or {}
-        rt._declared_net_exit = str(entry.get("exit") or "")
-        if not rt._declared_net_exit:
-            _log.warning("BLASTBOX_FC_NET_UPLINK=%s: the jail helper declares no exit for it "
-                         "(--uplink %s=...,exit=tor|openvpn|wireguard); no egress job runs warm",
-                         uplink, uplink)
+        # AC-S: the exit the ROOT declared for the uplink (hello), recorded beside it; the
+        # spawn replies then keep it current (AD1-S).
+        rt._declared_net_exit = declared_exit
     return rt

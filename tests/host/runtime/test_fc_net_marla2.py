@@ -34,7 +34,7 @@ def _refusing_dispatcher(tmp_path, monkeypatch, exc):
         def supports_net_policy(self, p):
             return True
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             attempts.append(1)
             raise exc
 

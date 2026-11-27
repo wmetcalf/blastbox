@@ -106,6 +106,9 @@ class JailNet:
     #: The gateway netns generation (its namespace ID, cookie, or inode only under the helper's
     #: ``identity=inode``) this jail was spawned against; None from a helper that predates it.
     uplink_gen: "int | None" = None
+    #: AD1-S: what the gateway behind the uplink IS for this lease (root-declared, from the
+    #: spawn reply); "" from a helper without the field -- such a slot serves no egress warm.
+    uplink_exit: str = ""
 
     @classmethod
     def from_reply(cls, raw: object) -> "JailNet":
@@ -117,7 +120,9 @@ class JailNet:
                        gateway_ipv4=_opt_str(raw["gateway_ipv4"]),
                        uplink_addr=_opt_str(raw["uplink_addr"]),
                        uplink_gen=(int(raw["uplink_gen"]) if isinstance(raw.get("uplink_gen"), int)
-                                   and not isinstance(raw.get("uplink_gen"), bool) else None))
+                                   and not isinstance(raw.get("uplink_gen"), bool) else None),
+                       uplink_exit=(raw["uplink_exit"] if raw.get("uplink_exit") in
+                                    ("tor", "openvpn", "wireguard") else ""))
         except KeyError as exc:
             raise JailError("protocol", f"spawn: net reply lacks {exc}") from exc
 

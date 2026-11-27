@@ -216,7 +216,7 @@ def test_a_cascade_supports_egress_if_a_member_does_and_routes_per_slot():
 
     calls = []
     fc = SimpleNamespace(supports_net_policy=lambda p: True,
-                         configure_network=lambda s, p: calls.append(("fc", s)) or {"ok": 1},
+                         configure_network=lambda s, p, route=None: calls.append(("fc", s)) or {"ok": 1},
                          slot_net_capable=lambda s: True)
     gv = SimpleNamespace()
     cas = CascadingRuntime.__new__(CascadingRuntime)

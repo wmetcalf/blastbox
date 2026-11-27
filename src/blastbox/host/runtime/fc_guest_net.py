@@ -86,6 +86,14 @@ def warm_refusal(personality: Personality, uplink: str, exit: str) -> str:
     return ""
 
 
+def route_for(personality: Personality, uplink: str, exit: str) -> "WarmRoute | None":
+    """AD2-S: the warm route ``personality`` gets on a pool admitted on ``uplink`` whose
+    gateway is ``exit`` -- the ONE body the runtime and ``pki node-status`` share."""
+    if not uplink or warm_refusal(personality, uplink, exit):
+        return None
+    return WarmRoute(uplink=uplink, exit=exit)
+
+
 def egress_filters(personality: Personality) -> "list[str]":
     """The destination filters ``personality`` declares, parsed exactly as the cold path does
     (dispatch: a non-blank egress_ports; a truthy block_internal)."""

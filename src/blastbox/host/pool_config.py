@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Mapping
 from typing import Any
 from dataclasses import dataclass, field as dc_field
 
@@ -305,6 +306,28 @@ def _configured_only(cfg: PoolConfig) -> dict[str, Any]:
         "maintain_budget_s": cfg.maintain_budget_s,
     }
     return {k: v for k, v in candidates.items() if v is not None}
+
+
+def networked_warm_pool(cfg: "PoolConfig", env: "Mapping[str, str] | None" = None) -> bool:
+    """AD2-S: whether this pool config builds a WARM-SNAPSHOT Firecracker tier -- the only kind
+    that can be networked (net/1): ``firecracker`` with warm snapshots, or a ``cascade`` with
+    warm snapshots and a ``firecracker`` member. Shared by the pool build and ``pki
+    node-status`` so the two never disagree about whether a warm route can exist here."""
+    import os as _os
+
+    if not cfg.warm_snapshot:
+        return False
+    if cfg.runtime == "firecracker":
+        return True
+    if cfg.runtime != RUNTIME_CASCADE:
+        return False
+    from blastbox.host.runtime.cascade import _parse_tiers
+
+    spec = (env if env is not None else _os.environ).get("BLASTBOX_POOL_TIERS", "")
+    try:
+        return any(name == "firecracker" for name, _n in _parse_tiers(spec))
+    except ValueError:
+        return False
 
 
 def build_warm_pool(

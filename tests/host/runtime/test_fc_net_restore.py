@@ -27,7 +27,7 @@ from .test_fc_jail import _cfg, _FakeJail, _launcher
 UPLINK = "mailtor"
 GEN = "g" + "b" * 32
 NET = JailNet(uplink=UPLINK, mac="06:00:ac:10:00:02", guest_cidr="10.250.0.6/30",
-              gateway_ipv4="10.250.0.5", uplink_addr="10.251.0.2")
+              gateway_ipv4="10.250.0.5", uplink_addr="10.251.0.2", uplink_exit="tor")
 TOR = Personality(name="mailtor", exit_driver="tor",
                   config={"fc_uplink": UPLINK, "dns": "1.1.1.1"})
 
@@ -348,7 +348,7 @@ def test_the_pool_delegates_to_its_runtime():
 
     seen = []
     runtime = SimpleNamespace(supports_net_policy=lambda p: True, slot_net_capable=lambda s: True,
-                              configure_network=lambda s, p: seen.append((s, p)) or {"ok": 1})
+                              configure_network=lambda s, p, route=None: seen.append((s, p)) or {"ok": 1})
     pool = WarmPool.__new__(WarmPool)
     pool._runtime = runtime
     pool._lock = threading.RLock()

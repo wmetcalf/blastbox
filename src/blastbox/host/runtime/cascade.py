@@ -1337,13 +1337,13 @@ class CascadingRuntime:
         fn = getattr(tier.runtime, "slot_net_capable", None) if tier is not None else None
         return bool(callable(fn) and fn(slot))
 
-    def configure_network(self, slot: Any, personality: Any) -> Any:
+    def configure_network(self, slot: Any, personality: Any, route: Any = None) -> Any:
         tier = self._tier_of(slot)
         fn = getattr(tier.runtime, "configure_network", None) if tier is not None else None
         if not callable(fn):
             raise RuntimeError(f"cascade: slot {getattr(slot, 'slot_id', slot)!r} is on a tier "
                                "that cannot network a slot")
-        return fn(slot, personality)
+        return fn(slot, personality) if route is None else fn(slot, personality, route=route)
 
     def stage_warm_input(self, slot: Any, staged_input_path: Any) -> Any:
         return self._delegate(slot, "stage_warm_input")(slot, staged_input_path)

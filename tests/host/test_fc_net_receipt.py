@@ -32,7 +32,7 @@ def _run(tmp_path, key, monkeypatch, exit_driver):  # noqa: F811
         def supports_net_policy(self, p):
             return True
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             return {"uplink": "mailnet"}
 
     store = InMemoryJobStore()

@@ -181,15 +181,16 @@ class FakeWarmPool:
         # models the gate-saw-idle-then-slot-died race the requeue exists to handle.
         return 1
 
+    #: Test seam (AC-S): an EXPLICIT static route -- never derived from supports_net_policy
+    #: (AD4: an agreement pin must not pass by coupling the two). None = no warm route.
+    net_route: "object | None" = None
+
     def warm_route(self, personality):
-        """Test seam (AC-S): a fake pool that says it can network ``personality`` routes it warm
-        on an uplink whose declared exit is the personality's own (production computes this
-        statically from the runtime; see SnapshotSlotRuntime.warm_route)."""
-        check = getattr(self, "supports_net_policy", None)
-        if callable(check) and check(personality):
-            from blastbox.host.runtime.fc_guest_net import WarmRoute
-            return WarmRoute(uplink="mailtor", exit=personality.exit_driver)
-        return None
+        if self.net_route is not None:
+            return self.net_route
+        from blastbox.host.runtime.fc_guest_net import WarmRoute
+        return WarmRoute(uplink="mailtor", exit=personality.exit_driver) \
+            if personality.exit_driver not in ("none", "drop") else None
 
     def claim(self, *, timeout_s: float) -> Slot | None:
         return self._slot
@@ -2387,7 +2388,7 @@ def test_capable_network_slot_configures_before_sending_input(tmp_path, monkeypa
         def supports_net_policy(self, p):
             return p.exit_driver == "tor"
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             events.append("network")
             return {"uplink": "mailtor", "enforced": True}
 
@@ -2412,7 +2413,7 @@ def test_network_activation_failure_sends_no_input(tmp_path, monkeypatch):
         def supports_net_policy(self, p):
             return True
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             raise RuntimeError("exit wiring failed")
 
     store = InMemoryJobStore()
@@ -2445,7 +2446,7 @@ def test_an_egress_job_the_warm_runtime_cannot_network_bypasses_the_slot(tmp_pat
             claims.append(1)
             return super().claim(timeout_s=timeout_s)
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             raise AssertionError("never configured")
 
     store = InMemoryJobStore()
@@ -2468,7 +2469,7 @@ def test_an_offline_job_on_a_networked_pool_never_opens_the_network(tmp_path):
         def supports_net_policy(self, p):
             return True
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             events.append("network")
             return {}
 
@@ -2498,7 +2499,7 @@ def test_network_setup_failure_is_attributed(tmp_path, monkeypatch, exc, fault):
         def supports_net_policy(self, p):
             return True
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             if exc == "guest":
                 from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
 
@@ -2536,7 +2537,7 @@ def test_a_pre_go_network_failure_requeues_and_is_no_worker_fault(tmp_path, monk
         def supports_net_policy(self, p):
             return True
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             kind, _, detail = exc.partition(":")
             if kind == "jail":
                 raise JailError(detail, "uplink mailtor: the gateway netns was replaced")
@@ -2576,7 +2577,7 @@ def test_an_egress_job_claims_through_the_networked_claim(tmp_path, monkeypatch)
             seen.append(("networked", personality.name))
             return super().claim(timeout_s=timeout_s)
 
-        def configure_network(self, slot, p):
+        def configure_network(self, slot, p, route=None):
             return {"uplink": "mailtor"}
 
     store = InMemoryJobStore()
