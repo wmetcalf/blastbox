@@ -148,3 +148,14 @@ def test_configure_network_carries_the_helpers_m9_evidence_to_the_receipt(tmp_pa
     assert attest.net_up_record(evidence) == {"uplink": UPLINK, "gen": 555,
                                               "blackholes_sha256": digest,
                                               "allow": ["10.20.0.0/16"]}
+
+
+def test_the_verifiers_uplink_grammar_is_the_helpers():
+    """client.verify keeps the helper's UPLINK_NAME_RE literal (it never imports the host stack).
+    If the helper's grammar ever changes, the verifier must change with it, or genuine receipts
+    get refused."""
+    from blastbox.client import verify as v
+
+    assert v._UPLINK_NAME.pattern == h.UPLINK_NAME_RE.pattern
+    up = h.Uplink(name="mail-tor-2", netns=UPNS, exit="tor")   # the helper accepts it ...
+    assert v._UPLINK_NAME.fullmatch(up.name)                    # ... and so does the verifier
