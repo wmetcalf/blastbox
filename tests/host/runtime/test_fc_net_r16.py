@@ -2,12 +2,16 @@
 node-status ordering, and the per-generation network map."""
 from __future__ import annotations
 
+import threading
+from types import SimpleNamespace
+
 import pytest
 
 from blastbox.host import preflight as pf
 from blastbox.host.preflight import Status
-from blastbox.host.runtime.fc_guest_net import WarmRoute
+from blastbox.host.runtime.fc_guest_net import NetAdmission, WarmRoute
 from blastbox.host.runtime.fc_jail import JailError
+from blastbox.host.runtime.fc_snapshot_runtime import SnapshotSlotRuntime as R
 
 from ..test_fc_net_preflight import _MAP, _net_host, _uplink_map
 from ..test_fc_net_r13 import _HELLO, _node_env, _node_status
@@ -201,3 +205,60 @@ def test_admitted_uplink_names_a_missing_exit_ahead_of_a_pending_identity():
     assert "declares no exit" in why and "pending" not in why
     info["uplinks"][UPLINK]["exit"] = "tor"
     assert "pending" in admitted_uplink(UPLINK, info)[2]
+
+
+# --- final gate 3 follow-up: a NIC-less slot of an old offline base is never probed ----------
+class _MaintainStub:
+    _jailed = True
+    _cfg = SimpleNamespace(fc_net_uplink=UPLINK)
+    NET_PROBE_FAILURES = R.NET_PROBE_FAILURES
+    NET_BASE_RECYCLES = R.NET_BASE_RECYCLES
+    _net_probe_backoff_s = R._net_probe_backoff_s
+    _net_uplink = R._net_uplink
+    _maintain_net = R._maintain_net
+    _probe_net = R._probe_net
+    _gateway_stale = R._gateway_stale
+
+    def __init__(self):
+        self._admission = NetAdmission(UPLINK, "tor", "")     # readmitted networked
+        self._lock = threading.Lock()
+        self.t = 0.0
+        self.rec: dict = {}
+        self.inc: set = set()
+        self.h: dict = {}
+
+    def current_gen(self, u):
+        return None
+
+    def current_exit(self, u):
+        return None
+
+    def _gen_state(self):
+        return self.rec, self.inc
+
+    def _clock(self):
+        return self.t
+
+    def _get(self, sid):
+        return self.h.get(sid)
+
+
+def test_an_offline_base_slot_is_never_probed_recycled_or_marked(monkeypatch, caplog):
+    """After an offline->networked re-admission the old offline base still serves offline jobs.
+    Its slots have no NIC (and, since AM3, no listener): probing them can only fail, and each
+    failure used to recycle the slot and finally mark the base net-incapable -- a spurious
+    ERROR and metric for a base that was never networked."""
+    from blastbox.host.runtime import fc_guest_net as G
+
+    probes = []
+    monkeypatch.setattr(G, "probe_guest_network",
+                        lambda connect, timeout_s=0.5: probes.append(1) or False)
+    rt = _MaintainStub()
+    for _ in range(8):
+        rt.h["s"] = SimpleNamespace(jail_net=None, network_capable=None, net_evidence=None,
+                                    net_base_gen="offline-base", connect_vsock=lambda t: None)
+        for _ in range(6):
+            rt.t += 1000
+            assert rt._maintain_net(SimpleNamespace(slot_id="s")) is True    # never recycled
+    assert probes == [] and rt.inc == set() and rt.rec == {}
+    assert "net_base_incapable" not in caplog.text

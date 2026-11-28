@@ -345,7 +345,8 @@ class SnapshotSlotRuntime:
                 ready = Path(handle.vsock_uds).exists()  # type: ignore[attr-defined]
             except OSError:
                 ready = False
-        if ready and self._net_uplink() and not getattr(handle, "network_capable", None):
+        if (ready and self._net_uplink() and not getattr(handle, "network_capable", None)
+                and getattr(handle, "jail_net", None) is not None):     # a NIC to probe
             # Learn whether the guest network helper answers, but do NOT gate readiness on it:
             # offline jobs run on any slot; only EGRESS claims need a capable slot
             # (supports_net_policy / configure_network).
@@ -668,6 +669,12 @@ class SnapshotSlotRuntime:
         its gateway generation was replaced)."""
         handle: Any = self._get(slot.slot_id)
         if handle is None or not self._net_uplink():
+            return True
+        if getattr(handle, "jail_net", None) is None:
+            # A slot of an OLD OFFLINE base, kept serving offline jobs after an offline->
+            # networked re-admission (AG3): it has no NIC (and no listener, AM3), so a probe
+            # can only fail. Never probed, recycled or counted against its base -- the egress
+            # claim already excludes it (_handle_net_usable).
             return True
         if self._gateway_stale(handle):
             return False          # its veth went with the old gateway: recycle, no blame (S4)
