@@ -1108,7 +1108,10 @@ symlinks, owner root or the dispatcher, not group/other-writable, ≤ 4 KiB). Ev
 omit `net_filters` and log `no filter report from netd`. netd reports only for a worker
 whose netns, when it installed the guard, had **no route out** (`ip route get` to a public v4 and
 v6 address exits 2 with "unreachable") and **pristine OUTPUT chains** (`iptables -S OUTPUT` and
-`ip6tables -S OUTPUT` show only the policy line); any other answer withholds the report: a worker an older netd (or a
+`ip6tables -S OUTPUT` show only the policy line). On a host without IPv6 egress (the v6 probe
+is unreachable, or `ipv6.disable=1` answers "Address family not supported by protocol") an
+ip6tables with no filter table counts as pristine, so v4-only hosts still report. Any other
+answer withholds the report, and netd logs why: a worker an older netd (or a
 previous netd process) already wired, picked up again by a reconcile replay after an
 upgrade or restart, had egress before these filters existed, so it gets no report. The report
 is written through directory fds opened without following symlinks. netd and the dispatcher must share

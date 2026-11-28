@@ -188,7 +188,8 @@ class CaptureDaemon:
         # would sit behind an older `-p tcp -j ACCEPT`, or postdate egress. Anything this cannot
         # prove (a probe error, no probe seam) withholds the report: fail closed. The guard
         # itself is installed either way.
-        report_ok = want_report and self._pristine_unrouted(pid)
+        report_blocker = self._report_blocker(pid) if want_report else ""
+        report_ok = want_report and not report_blocker
         # Optional per-personality egress-hardening knobs (web-only port allowlist + RFC1918/metadata
         # block), carried via labels. A no-op for workers that didn't opt in.
         allowed_ports, block_internal = egress_filter_from_inspect(inspect)
@@ -221,9 +222,8 @@ class CaptureDaemon:
         # it ran against a netd that does exactly that; only then may its receipt sign the
         # filters. Best-effort: a missing report only makes the receipt omit them.
         if want_report and not report_ok:
-            _log.warning("netd: %s already had a route out before this netd guarded it (a "
-                         "reconcile replay?); no filter report, its receipt will not attest the "
-                         "destination filters", container_id[:12])
+            _log.warning("netd: no filter report for %s (%s); its receipt will not attest the "
+                         "destination filters", container_id[:12], report_blocker)
         if report_ok and isinstance(labels, Mapping):
             if not write_filter_report(self.job_root, labels):
                 _log.warning("netd: could not write the filter report for %s; its receipt will "
@@ -232,29 +232,39 @@ class CaptureDaemon:
         _log.info("netd: leak guard installed (non-TCP DROP v4+v6, udp_dns=%s) for %s",
                   allow_udp_dns, container_id[:12])
 
-    def _pristine_unrouted(self, pid: int) -> bool:
-        """True only when the worker netns provably has (a) no route out, v4 and v6 -- `ip route
-        get` exits 2 with iproute2's "unreachable" on stderr, nothing else counts -- and (b)
-        pristine OUTPUT chains, v4 and v6: `iptables -S OUTPUT` / `ip6tables -S OUTPUT` list only
-        the policy line, so no earlier guard is ahead of the one about to be installed. Any
-        other answer, any exception, or no probe seam is False."""
+    def _report_blocker(self, pid: int) -> str:
+        """Why this netd may NOT report filters for the worker netns ('' = it may).
+
+        It may only when the netns provably (a) has no route out -- v4: `ip route get` exits 2
+        with iproute2's "unreachable"; v6: the same, or a definite "address family not
+        supported" (a host booted with ipv6.disable=1) -- and (b) has pristine OUTPUT chains:
+        `iptables -S OUTPUT` / `ip6tables -S OUTPUT` list only the policy line, so no earlier
+        guard sits ahead of the one about to be installed. With v6 egress proven absent, an
+        ip6tables with no filter table (a v4-only host: "table does not exist" / "can't
+        initialize") cannot hold an older rule either, so it counts as pristine -- the same
+        tolerance the v6 guard itself has (_install_v6_guard). Any other answer, any exception,
+        or no probe seam blocks the report."""
         probe = self.nsenter_output_fn
         if probe is None:
-            return False
+            return "no netns probe seam"
         try:
-            for cmd in (["ip", "route", "get", _V4_PROBE_ADDR],
-                        ["ip", "-6", "route", "get", _V6_PROBE_ADDR]):
-                rc, _out, err = probe(pid, cmd)
-                if rc != 2 or "unreachable" not in err.lower():
-                    return False
+            rc, _out, err = probe(pid, ["ip", "route", "get", _V4_PROBE_ADDR])
+            if not _route_unreachable(rc, err):
+                return f"v4 route probe did not prove no route out (rc {rc})"
+            rc, _out, err = probe(pid, ["ip", "-6", "route", "get", _V6_PROBE_ADDR])
+            if not (_route_unreachable(rc, err) or _af_unsupported(rc, err)):
+                return f"v6 route probe did not prove no route out (rc {rc})"
             for tool in ("iptables", "ip6tables"):
-                rc, out, _err = probe(pid, [tool, "-S", "OUTPUT"])
+                rc, out, err = probe(pid, [tool, "-S", "OUTPUT"])
+                if tool == "ip6tables" and rc != 0 and _no_filter_table(err):
+                    continue                    # no v6 egress (above) and no v6 table: moot
                 lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                 if rc != 0 or len(lines) != 1 or not lines[0].startswith("-P OUTPUT "):
-                    return False
-        except Exception:  # noqa: BLE001 - unprovable is "not pristine": no report
-            return False
-        return True
+                    return (f"{tool} OUTPUT is not pristine (an earlier guard?)" if rc == 0
+                            else f"{tool} OUTPUT could not be listed (rc {rc})")
+        except Exception as exc:  # noqa: BLE001 - unprovable is "not pristine": no report
+            return f"netns probe failed: {exc}"
+        return ""
 
     def _install_v6_guard(self, pid: int, container_id: str) -> bool:
         """Install the ip6tables leak guard. Returns True if v6 is safely covered (rules applied, OR
@@ -718,6 +728,24 @@ def _nsenter_run(pid: int, argv: list[str]) -> int:  # pragma: no cover - I/O
         ["nsenter", "-t", str(pid), "-n", *argv],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ).returncode
+
+
+def _route_unreachable(rc: int, err: str) -> bool:
+    """iproute2's `ip route get` with no route: exit 2, "Network is unreachable" (or "unreachable")."""
+    return rc == 2 and "unreachable" in err.lower()
+
+
+def _af_unsupported(rc: int, err: str) -> bool:
+    """iproute2 on a host without AF_INET6 (ipv6.disable=1): exit 2, "RTNETLINK answers: Address
+    family not supported by protocol" (EAFNOSUPPORT)."""
+    return rc == 2 and "address family not supported by protocol" in err.lower()
+
+
+def _no_filter_table(err: str) -> bool:
+    """ip6tables with no filter table / module: "can't initialize ip6tables table `filter':
+    Table does not exist"."""
+    low = err.lower()
+    return "table does not exist" in low or "can't initialize" in low
 
 
 def _nsenter_output(pid: int, argv: list[str]) -> "tuple[int, str, str]":  # pragma: no cover

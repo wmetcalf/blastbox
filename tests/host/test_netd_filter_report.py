@@ -38,8 +38,14 @@ class FakeNetns:
     the policy line and every appended rule. The default route netd adds creates a v4 route."""
 
     def __init__(self, *, v4_route=False, v6_route=False, out4=(), out6=(), probe_rc=None,
-                 probe_raises=False, fail_guard=False):
+                 probe_raises=False, fail_guard=False, v6_disabled=False, ip6t_missing=False,
+                 s_override=None, v6_route_answer=None):
         self.v4_route, self.v6_route = v4_route, v6_route
+        # A host booted with ipv6.disable=1 (no AF_INET6), and one without the ip6tables module
+        # or filter table (a v4-only host): iproute2 / iptables' exact answers.
+        self.v6_disabled, self.ip6t_missing = v6_disabled, ip6t_missing
+        self.s_override = s_override or {}            # tool -> (rc, stdout, stderr) for -S
+        self.v6_route_answer = v6_route_answer        # (rc, stderr) override for ip -6 route get
         self.chains = {"iptables": list(out4), "ip6tables": list(out6)}
         self.probe_rc, self.probe_raises, self.fail_guard = probe_rc, probe_raises, fail_guard
 
@@ -53,6 +59,8 @@ class FakeNetns:
         if cmd[:1] in (["iptables"], ["ip6tables"]) and "-A" in cmd:
             if self.fail_guard and cmd[0] == "iptables":
                 return 1
+            if cmd[0] == "ip6tables" and self.ip6t_missing:
+                return 3
             self.chains[cmd[0]].append(" ".join(cmd[1:]))
         return 0
 
@@ -61,11 +69,22 @@ class FakeNetns:
             raise OSError("nsenter exploded")
         if self.probe_rc is not None:
             return self.probe_rc, "", "nsenter: failed"
+        if cmd[:4] == ["ip", "-6", "route", "get"] and self.v6_route_answer is not None:
+            rc, err = self.v6_route_answer
+            return rc, "", err
+        if cmd[:4] == ["ip", "-6", "route", "get"] and self.v6_disabled:
+            return 2, "", "RTNETLINK answers: Address family not supported by protocol\n"
         if cmd[:3] == ["ip", "route", "get"] or cmd[:4] == ["ip", "-6", "route", "get"]:
             up = self.v4_route if cmd[1] == "route" else self.v6_route
             return (0, "1.1.1.1 via 172.30.0.1 dev eth0\n", "") if up else (
                 2, "", "RTNETLINK answers: Network is unreachable\n")
         if cmd[:1] in (["iptables"], ["ip6tables"]) and cmd[1:] == ["-S", "OUTPUT"]:
+            if cmd[0] in self.s_override:
+                return self.s_override[cmd[0]]
+            if cmd[0] == "ip6tables" and self.ip6t_missing:
+                return 3, "", ("ip6tables v1.8.10 (legacy): can't initialize ip6tables table "
+                               "`filter': Table does not exist (do you need to insmod?)\n"
+                               "Perhaps ip6tables or your kernel needs to be upgraded.\n")
             return 0, "-P OUTPUT ACCEPT\n" + "".join(r + "\n" for r in self.chains[cmd[0]]), ""
         return 127, "", "unknown probe"
 
@@ -300,3 +319,47 @@ def test_a_failed_write_or_rename_leaves_no_temp_file(tmp_path, monkeypatch, fai
     assert netwire.write_filter_report(str(tmp_path), labels) is False
     monkeypatch.undo()
     assert sorted(p.name for p in (tmp_path / "W1" / "netd").iterdir()) == []
+
+
+@pytest.mark.parametrize("netns", [
+    FakeNetns(ip6t_missing=True),                 # v4-only host: no ip6tables filter table
+    FakeNetns(v6_disabled=True, ip6t_missing=True),   # ipv6.disable=1: no AF_INET6 at all
+    FakeNetns(v6_disabled=True),                  # ... with ip6tables still answering
+], ids=["v4-only", "ipv6-disabled", "ipv6-disabled-ip6t-answers"])
+def test_a_fresh_start_on_a_host_without_v6_still_reports(tmp_path, netns):
+    """No v6 egress is PROVEN (unreachable, or the address family is not supported), so an
+    ip6tables that has no filter table is not an unknown chain: it cannot hold an older rule."""
+    d = _daemon(tmp_path, _inspect(), netns=netns)
+    d.handle_start("c1")
+    assert "c1" in d.leakguarded and "c1" in d.wired
+    assert netwire.read_filter_report(str(tmp_path), "W1", NONCE) is True
+
+
+@pytest.mark.parametrize("netns", [
+    # the v6 table is missing but a v6 route EXISTS: never moot
+    FakeNetns(ip6t_missing=True, v6_route=True),
+    # a v6 answer that proves nothing
+    FakeNetns(ip6t_missing=True, v6_route_answer=(2, "Error: something else\n")),
+    FakeNetns(ip6t_missing=True, v6_route_answer=(1, "Address family not supported by protocol\n")),
+    # the v6 TABLE answer must be a real "no table" error, not any failure
+    FakeNetns(s_override={"ip6tables": (3, "", "ip6tables: Permission denied\n")}),
+    FakeNetns(s_override={"ip6tables": (0, "", "")}),
+    # the OUTPUT check's own clauses: an rc error with a policy-looking listing, a lone rule
+    FakeNetns(s_override={"iptables": (1, "-P OUTPUT ACCEPT\n", "iptables: error\n")}),
+    FakeNetns(s_override={"iptables": (0, "-A OUTPUT -p tcp -j ACCEPT\n", "")}),
+    FakeNetns(s_override={"ip6tables": (1, "-P OUTPUT ACCEPT\n", "error\n")}),
+    FakeNetns(s_override={"ip6tables": (0, "-A OUTPUT -j DROP\n", "")}),
+], ids=["v6-route-table-missing", "v6-odd-text", "v6-af-wrong-rc", "ip6t-permission",
+        "ip6t-empty", "v4-rc1-policy", "v4-lone-rule", "v6-rc1-policy", "v6-lone-rule"])
+def test_anything_else_about_v6_or_the_chains_withholds_the_report(tmp_path, netns):
+    d = _daemon(tmp_path, _inspect(), netns=netns)
+    d.handle_start("c1")
+    assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
+
+
+def test_the_withheld_report_names_the_actual_reason(tmp_path, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING):
+        _daemon(tmp_path, _inspect(), netns=FakeNetns(out4=OLD_GUARD)).handle_start("c1")
+    msg = " ".join(r.getMessage() for r in caplog.records if "filter report" in r.getMessage())
+    assert "iptables OUTPUT" in msg and "route out" not in msg, msg
