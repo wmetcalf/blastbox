@@ -1106,7 +1106,9 @@ the run's non-empty `net_filters` only on a report for that nonce (read without 
 symlinks, owner root or the dispatcher, not group/other-writable, ≤ 4 KiB). Every older netd
 (0.1.52 and before; v0.1.16 even ignores the filter labels) writes none, so its runs' receipts
 omit `net_filters` and log `no filter report from netd`. netd reports only for a worker
-whose netns had **no route out** when it installed the guard: a worker an older netd (or a
+whose netns, when it installed the guard, had **no route out** (`ip route get` to a public v4 and
+v6 address exits 2 with "unreachable") and **pristine OUTPUT chains** (`iptables -S OUTPUT` and
+`ip6tables -S OUTPUT` show only the policy line); any other answer withholds the report: a worker an older netd (or a
 previous netd process) already wired, picked up again by a reconcile replay after an
 upgrade or restart, had egress before these filters existed, so it gets no report. The report
 is written through directory fds opened without following symlinks. netd and the dispatcher must share

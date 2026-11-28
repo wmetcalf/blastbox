@@ -329,7 +329,7 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fds: list[int] = []
     try:
-        fds.append(os.open(job_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
+        fds.append(os.open(job_root, dir_flags))      # the job root itself: no symlink either
         for name in (job_id, "netd"):
             try:
                 os.mkdir(name, 0o755, dir_fd=fds[-1])
@@ -341,11 +341,19 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o644, dir_fd=dfd)
         try:
-            os.write(fd, body)
-            os.fchmod(fd, 0o644)
-        finally:
-            os.close(fd)
-        os.replace(tmp, FILTER_REPORT_NAME, src_dir_fd=dfd, dst_dir_fd=dfd)
+            try:
+                os.write(fd, body)
+                os.fchmod(fd, 0o644)
+            finally:
+                os.close(fd)
+            os.replace(tmp, FILTER_REPORT_NAME, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except OSError:
+            # Never leave a half-written temp behind (by dir fd: the same directory).
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
     except OSError:
         return False
     finally:

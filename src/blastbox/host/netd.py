@@ -121,6 +121,9 @@ class CaptureDaemon:
     host_run_fn: Callable[[list[str]], int] | None = None  # run argv in the host netns → rc
     nsenter_spawn_fn: Callable[[int, list[str]], Any] | None = None  # long-lived in worker netns
     nsenter_run_fn: Callable[[int, list[str]], int] | None = None    # run cmd in netns → rc
+    # run a short PROBE in the worker netns → (rc, stdout, stderr); the RC4 filter-report
+    # preconditions need the output (iptables -S, ip route get's stderr). None: never report.
+    nsenter_output_fn: Callable[[int, list[str]], "tuple[int, str, str]"] | None = None
     keylog_copy_fn: Callable[[str, str], Any] = shutil.copyfile       # src,dst keylog snapshot seam
     sleep_fn: Callable[[float], None] = time.sleep
     # Lists currently-running worker container ids (for startup/post-reconnect reconciliation). If
@@ -179,12 +182,13 @@ class CaptureDaemon:
         config = inspect.get("Config")
         labels = config.get("Labels") if isinstance(config, Mapping) else None
         want_report = isinstance(labels, Mapping) and netwire_filter_report_requested(labels)
-        # RC4 (reconcile): report only for a netns THIS netd guards while it has no route out.
-        # A reconcile replay (a fresh netd over a worker an older netd -- or this netd's previous
-        # process -- already guarded and wired) finds a route: that worker had egress before any
-        # filter appended now, so its receipt must not attest them. A probe error counts as a
-        # route (no report: fail closed).
-        report_ok = want_report and not self._has_route_out(pid)
+        # RC4 (reconcile): report only for a netns THIS netd is the first to guard, before any
+        # route out exists. A reconcile replay (a fresh netd over a worker an older netd -- or
+        # this netd's previous process -- already guarded, wired, or both) must not: its filters
+        # would sit behind an older `-p tcp -j ACCEPT`, or postdate egress. Anything this cannot
+        # prove (a probe error, no probe seam) withholds the report: fail closed. The guard
+        # itself is installed either way.
+        report_ok = want_report and self._pristine_unrouted(pid)
         # Optional per-personality egress-hardening knobs (web-only port allowlist + RFC1918/metadata
         # block), carried via labels. A no-op for workers that didn't opt in.
         allowed_ports, block_internal = egress_filter_from_inspect(inspect)
@@ -228,16 +232,29 @@ class CaptureDaemon:
         _log.info("netd: leak guard installed (non-TCP DROP v4+v6, udp_dns=%s) for %s",
                   allow_udp_dns, container_id[:12])
 
-    def _has_route_out(self, pid: int) -> bool:
-        """Whether the worker's netns can already route to a public v4 or v6 address (True on any
-        probe error). An internal bridge has no route out until netd wires one."""
-        if self.nsenter_run_fn is None:
-            return True
+    def _pristine_unrouted(self, pid: int) -> bool:
+        """True only when the worker netns provably has (a) no route out, v4 and v6 -- `ip route
+        get` exits 2 with iproute2's "unreachable" on stderr, nothing else counts -- and (b)
+        pristine OUTPUT chains, v4 and v6: `iptables -S OUTPUT` / `ip6tables -S OUTPUT` list only
+        the policy line, so no earlier guard is ahead of the one about to be installed. Any
+        other answer, any exception, or no probe seam is False."""
+        probe = self.nsenter_output_fn
+        if probe is None:
+            return False
         try:
-            return (self.nsenter_run_fn(pid, ["ip", "route", "get", _V4_PROBE_ADDR]) == 0
-                    or self.nsenter_run_fn(pid, ["ip", "-6", "route", "get", _V6_PROBE_ADDR]) == 0)
-        except Exception:  # noqa: BLE001 - unknown is "has a route": no report
-            return True
+            for cmd in (["ip", "route", "get", _V4_PROBE_ADDR],
+                        ["ip", "-6", "route", "get", _V6_PROBE_ADDR]):
+                rc, _out, err = probe(pid, cmd)
+                if rc != 2 or "unreachable" not in err.lower():
+                    return False
+            for tool in ("iptables", "ip6tables"):
+                rc, out, _err = probe(pid, [tool, "-S", "OUTPUT"])
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                if rc != 0 or len(lines) != 1 or not lines[0].startswith("-P OUTPUT "):
+                    return False
+        except Exception:  # noqa: BLE001 - unprovable is "not pristine": no report
+            return False
+        return True
 
     def _install_v6_guard(self, pid: int, container_id: str) -> bool:
         """Install the ip6tables leak guard. Returns True if v6 is safely covered (rules applied, OR
@@ -703,6 +720,15 @@ def _nsenter_run(pid: int, argv: list[str]) -> int:  # pragma: no cover - I/O
     ).returncode
 
 
+def _nsenter_output(pid: int, argv: list[str]) -> "tuple[int, str, str]":  # pragma: no cover
+    # Run a short PROBE in the worker's netns; return (rc, stdout, stderr), bounded.
+    proc = subprocess.run(
+        ["nsenter", "-t", str(pid), "-n", *argv],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+    )
+    return proc.returncode, proc.stdout[:65536], proc.stderr[:65536]
+
+
 def _host_run(argv: list[str]) -> int:  # pragma: no cover - I/O
     # Run a short command (iptables) in the HOST netns — netd already runs there as root.
     return subprocess.run(
@@ -789,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - entry poin
         # --socks-proxy) AND the leak guard (which only needs nsenter, not any global exit).
         nsenter_spawn_fn=_nsenter_spawn,
         nsenter_run_fn=_nsenter_run,
+        nsenter_output_fn=_nsenter_output,
         list_running_fn=_docker_list_workers,
     )
     _log.info(

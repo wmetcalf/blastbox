@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
+
 from blastbox.host import netwire
 from blastbox.host.netd import CaptureDaemon
 
@@ -30,26 +32,57 @@ def _inspect(job_id="W1", nonce=NONCE, ports="443", block="1"):
             "NetworkSettings": {"Networks": {"bb-vpn": {"IPAddress": "172.30.0.5"}}}}
 
 
+class FakeNetns:
+    """A worker netns: separate v4/v6 routes out, v4/v6 OUTPUT chains. `ip route get` answers
+    like iproute2 (rc 2 + "Network is unreachable" without a route), `iptables -S OUTPUT` lists
+    the policy line and every appended rule. The default route netd adds creates a v4 route."""
+
+    def __init__(self, *, v4_route=False, v6_route=False, out4=(), out6=(), probe_rc=None,
+                 probe_raises=False, fail_guard=False):
+        self.v4_route, self.v6_route = v4_route, v6_route
+        self.chains = {"iptables": list(out4), "ip6tables": list(out6)}
+        self.probe_rc, self.probe_raises, self.fail_guard = probe_rc, probe_raises, fail_guard
+
+    def run(self, pid, cmd):
+        if cmd[:3] == ["ip", "route", "get"]:
+            return 0 if self.v4_route else 2
+        if cmd[:4] == ["ip", "-6", "route", "get"]:
+            return 0 if self.v6_route else 2
+        if cmd[:3] in (["ip", "route", "replace"], ["ip", "route", "add"]) and "default" in cmd:
+            self.v4_route = True
+        if cmd[:1] in (["iptables"], ["ip6tables"]) and "-A" in cmd:
+            if self.fail_guard and cmd[0] == "iptables":
+                return 1
+            self.chains[cmd[0]].append(" ".join(cmd[1:]))
+        return 0
+
+    def output(self, pid, cmd):
+        if self.probe_raises:
+            raise OSError("nsenter exploded")
+        if self.probe_rc is not None:
+            return self.probe_rc, "", "nsenter: failed"
+        if cmd[:3] == ["ip", "route", "get"] or cmd[:4] == ["ip", "-6", "route", "get"]:
+            up = self.v4_route if cmd[1] == "route" else self.v6_route
+            return (0, "1.1.1.1 via 172.30.0.1 dev eth0\n", "") if up else (
+                2, "", "RTNETLINK answers: Network is unreachable\n")
+        if cmd[:1] in (["iptables"], ["ip6tables"]) and cmd[1:] == ["-S", "OUTPUT"]:
+            return 0, "-P OUTPUT ACCEPT\n" + "".join(r + "\n" for r in self.chains[cmd[0]]), ""
+        return 127, "", "unknown probe"
+
+
 def _daemon(tmp_path, inspect, *, fail_guard=False, seen=None, wired_already=False,
-            running=None):
-    """A fake worker netns: `ip route get <addr>` answers from whether a route out exists yet
-    (an internal bridge has none until netd wires one); the default route netd adds creates it."""
-    netns = {"route_out": wired_already}
+            running=None, netns=None, no_output_seam=False):
+    ns = netns or FakeNetns(v4_route=wired_already, fail_guard=fail_guard)
 
     def run(pid, cmd):
         if seen is not None:
             seen.append((list(cmd), os.path.exists(
                 netwire.filter_report_path(str(tmp_path), "W1"))))
-        if cmd[:3] == ["ip", "route", "get"] or cmd[:4] == ["ip", "-6", "route", "get"]:
-            return 0 if netns["route_out"] else 2
-        if cmd[:3] in (["ip", "route", "replace"], ["ip", "route", "add"]) and "default" in cmd:
-            netns["route_out"] = True
-        if fail_guard and cmd[:1] == ["iptables"]:
-            return 1
-        return 0
+        return ns.run(pid, cmd)
     return CaptureDaemon(job_root=str(tmp_path), inspect_fn=lambda cid: inspect,
                          network_iface_fn=lambda: {}, spawn_fn=lambda *a, **k: None,
                          vpn_gateway_ip="172.30.0.1", nsenter_run_fn=run,
+                         nsenter_output_fn=None if no_output_seam else ns.output,
                          sleep_fn=lambda s: None,
                          list_running_fn=(lambda: list(running)) if running else None)
 
@@ -200,3 +233,70 @@ def test_the_writer_never_follows_a_symlinked_job_or_netd_dir(tmp_path):
     (root / "W1" / "netd").unlink()
     assert netwire.write_filter_report(str(root), labels) is True
     assert netwire.read_filter_report(str(root), "W1", NONCE) is True
+
+
+# A v0.1.16 guard as an older netd left it (dns mode): accept tcp, then drop non-tcp.
+OLD_GUARD = ["-A OUTPUT -o lo -j ACCEPT", "-A OUTPUT -p tcp -j ACCEPT",
+             "-A OUTPUT ! -p tcp -j DROP"]
+
+
+@pytest.mark.parametrize("netns", [
+    # guarded by an older netd, never wired (crash, failed route, wire unconfigured)
+    FakeNetns(out4=OLD_GUARD),
+    FakeNetns(out6=["-A OUTPUT -j DROP"]),
+    FakeNetns(v4_route=True),                     # wired: a v4 route out
+    FakeNetns(v6_route=True),                     # a v6-only route out
+    FakeNetns(probe_rc=1),                        # nsenter itself failed
+    FakeNetns(probe_rc=126),                      # ip not executable
+    FakeNetns(probe_rc=127),                      # ip not found
+    FakeNetns(probe_raises=True),                 # the probe raised
+], ids=["old-guard-v4", "old-guard-v6", "v4-route", "v6-route", "rc1", "rc126", "rc127",
+        "raises"])
+def test_a_replay_over_anything_but_a_pristine_unrouted_netns_never_reports(tmp_path, netns):
+    """Report only when THIS netd guards a netns that has no route out (v4 or v6) and pristine
+    OUTPUT chains (v4 and v6). Anything else -- someone else's guard, a route, an unanswerable
+    probe -- means its filters may sit behind an older ACCEPT or postdate egress: no report.
+    The guard itself is still installed."""
+    d = _daemon(tmp_path, _inspect(), netns=netns, running=["c1"])
+    d._reconcile()
+    assert "c1" in d.leakguarded                  # still guarded
+    assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
+
+
+def test_no_output_seam_means_no_report(tmp_path):
+    d = _daemon(tmp_path, _inspect(), no_output_seam=True)
+    d.handle_start("c1")
+    assert "c1" in d.leakguarded
+    assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
+
+
+def test_rc2_without_unreachable_on_stderr_is_not_proof_of_no_route(tmp_path):
+    class Odd(FakeNetns):
+        def output(self, pid, cmd):
+            if cmd[:3] == ["ip", "route", "get"]:
+                return 2, "", "Error: something else\n"
+            return super().output(pid, cmd)
+    d = _daemon(tmp_path, _inspect(), netns=Odd())
+    d.handle_start("c1")
+    assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
+
+
+def test_the_writer_never_follows_a_symlinked_job_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "root").symlink_to(real)
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    assert netwire.write_filter_report(str(tmp_path / "root"), labels) is False
+    assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize("fail", ["write", "replace"])
+def test_a_failed_write_or_rename_leaves_no_temp_file(tmp_path, monkeypatch, fail):
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(netwire.os, fail, boom)
+    assert netwire.write_filter_report(str(tmp_path), labels) is False
+    monkeypatch.undo()
+    assert sorted(p.name for p in (tmp_path / "W1" / "netd").iterdir()) == []
