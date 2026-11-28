@@ -251,10 +251,14 @@ the confinement tier's enforcement change will ([HOST-PREP.md](HOST-PREP.md#conf
 Older verifiers refuse unknown fields, so verifiers must be upgraded before that ships.
 
 Verifiers accept, and `VerifiedReceipt.network` exposes (`filters`, `net_up`), two optional
-network records, and dispatchers sign them. **Upgrade order:** verifiers that accept them
-shipped first; do not deploy signing dispatchers until every verifier — every
-`blastbox.client.verify` consumer *and Loadout* — runs a release that accepts them, because
-older verifiers refuse the unknown fields and reject the whole receipt. Like the flags, each
+network records, and dispatchers sign them. **Release requirement (two-phase hold):** no
+published release accepts these fields yet — blastbox v0.1.50–v0.1.52 and `main` all refuse them.
+The signing dispatchers must NOT be released until a blastbox release containing the verifier
+change is published **and deployed to every receipt consumer**: every `blastbox.client.verify`
+user (`blastbox attest verify`, SDK callers) *and Loadout* (its own accept change). A verifier at
+0.1.52 or earlier rejects the whole receipt —
+`ReceiptMalformed: receipt v1 carries unknown field(s) net_filters[, net_up]` — so every signed
+fact on it, not just the new record, becomes unverifiable. Like the flags, each
 appears only beside `net_policy_effective`, and each is an object of exactly these keys:
 
 - `net_filters: {egress_ports, block_internal}` — the destination filters the dispatcher
@@ -1112,7 +1116,8 @@ sit0, ip6tnl0, gre0, ... present in every netns when ipip/sit/gre are loaded and
 `net.core.fb_tunnels_only_for_init_net=0` -- are tolerated only while down and unaddressed but
 for an IPv6 link-local), **no route out** (every route in every table,
 `ip -j -4|-6 route show table all`, is local/broadcast/anycast/multicast or link/host scope
-without a gateway, and on `lo` or `eth0`; a v6 route inside fe80::/10 counts as on-link), **only the stock policy
+without a gateway, and on `lo` or `eth0`; a gateway-less, non-default v6 unicast route on `eth0` -- e.g. an `--internal --ipv6` bridge's
+prefix, which iproute2 prints without a scope -- counts as on-link), **only the stock policy
 rules** (`ip -j rule show`: 0 local, 32766 main, 32767 default), and **pristine OUTPUT chains**
 (`iptables -S OUTPUT` and `ip6tables -S OUTPUT` show only the policy line). On a host without
 IPv6 (the v6 route listing answers "Operation not supported" / "Address family not supported by

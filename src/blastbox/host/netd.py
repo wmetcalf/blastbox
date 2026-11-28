@@ -14,7 +14,6 @@ start/die handlers. The handlers take injected seams (``inspect_fn`` / ``network
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import os
@@ -239,7 +238,8 @@ class CaptureDaemon:
         It may only when the netns provably has
           (a) no route out: every route in EVERY table (`ip -j -4|-6 route show table all`) is
               local/broadcast/anycast/multicast, or link/host scope with no gateway, via or
-              nexthop (a v6 route to fe80::/10 counts as link scope: it cannot leave the link);
+              nexthop (iproute2 prints no v6 scope: a gateway-less, non-default v6 unicast route on
+              lo/eth0 is the bridge's own on-link prefix);
               any default route, any gatewayed route, any universe-scope unicast route
               blocks it -- a specific or split route anywhere is a route out, not just one to a
               sampled address;
@@ -790,7 +790,6 @@ _LOCAL_ROUTE_TYPES = frozenset({"local", "broadcast", "anycast", "multicast"})
 _STOCK_RULES = {"-4": {(0, "local"), (32766, "main"), (32767, "default")},
                 "-6": {(0, "local"), (32766, "main"), (32767, "default")}}
 _REQUIRED_RULES = {(0, "local"), (32766, "main")}
-_V6_LINK_LOCAL = ipaddress.IPv6Network("fe80::/10")
 #: The only interfaces a worker netns on an --internal bridge has before netd wires it.
 _NETNS_IFACES = frozenset({"lo", "eth0"})
 #: The kernel's per-netns FALLBACK tunnel devices (ipip, sit, ip6_tunnel, gre, ip6_gre, vti).
@@ -828,14 +827,10 @@ def _route_stays_local(route: "dict[str, Any]", fam: str) -> bool:
         return False
     if route.get("scope") in ("link", "host"):
         return True
-    if fam == "-6":
-        # ip prints no scope for v6; a route inside fe80::/10 cannot leave the link.
-        try:
-            net = ipaddress.ip_network(str(dst), strict=False)
-        except (ValueError, TypeError):
-            return False
-        return isinstance(net, ipaddress.IPv6Network) and net.subnet_of(_V6_LINK_LOCAL)
-    return False
+    # iproute2 prints no scope for v6 routes: a gateway-less, non-default unicast route on
+    # lo/eth0 (checked above) is the bridge's own on-link prefix -- fe80::/64, or the ULA/global
+    # prefix of an `--internal --ipv6` bridge (gateway_mode_ipv6=isolated) -- not a route out.
+    return fam == "-6"
 
 
 def _route_desc(route: "dict[str, Any]") -> str:

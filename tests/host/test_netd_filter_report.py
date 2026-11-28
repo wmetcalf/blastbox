@@ -480,7 +480,19 @@ ROUTE_PROSECUTION = {
                                            "table": "100", "dev": "eth0", "flags": []}]),
     "v6-specific": dict(extra_v6=[{"dst": "2001:db8::/32", "gateway": "fe80::1", "dev": "eth0",
                                    "flags": []}]),
-    "v6-global-onlink": dict(extra_v6=[{"dst": "2001:db8:1::/64", "dev": "eth0", "flags": []}]),
+    # a v6 default straight out of eth0 (no gateway): a route out, as for v4
+    "v6-default-dev-eth0": dict(extra_v6=[{"dst": "default", "dev": "eth0", "metric": 1024,
+                                           "flags": [], "pref": "medium"}]),
+    "v6-zero-dev-eth0": dict(extra_v6=[{"dst": "::/0", "dev": "eth0", "flags": []}]),
+    # a nexthop-object route (nhid) is a gatewayed route
+    "v4-nhid": dict(extra_v4=[{"dst": "10.9.0.0/16", "dev": "eth0", "scope": "link", "nhid": 5,
+                               "flags": []}]),
+    "v6-nhid": dict(extra_v6=[{"dst": "2001:db8::/64", "dev": "eth0", "nhid": 5, "flags": []}]),
+    # a non-unicast type that is not purely local (throw falls through to the next table)
+    "v4-throw": dict(extra_v4=[{"type": "throw", "dst": "10.9.0.0/16", "dev": "eth0",
+                                "scope": "link", "flags": []}]),
+    "v6-unreachable-type": dict(extra_v6=[{"type": "unreachable", "dst": "2001:db8::/32",
+                                           "dev": "eth0", "flags": []}]),
     # a gateway-less default straight out of a device (a tun/VPN interface): link scope, still out
     "v4-default-dev-link": dict(extra_v4=[{"dst": "default", "dev": "tun0", "scope": "link",
                                            "flags": []}]),
@@ -708,4 +720,46 @@ def test_a_stock_netns_with_down_fallback_tunnels_reports(tmp_path):
         "sit0-global-v6", "tunl0x", "wg0-down", "addr-probe-rc1", "addr-probe-garbage"])
 def test_anything_but_a_down_unaddressed_fallback_device_withholds_the_report(tmp_path, kw):
     d = _daemon(tmp_path, _inspect(), netns=FakeNetns(**kw))
+    assert d._report_blocker(4242) != ""
+
+
+
+# Docker 29 `--internal --ipv6` (gateway_mode_ipv6=isolated) worker netns, as iproute2 prints it:
+# v6 routes carry NO "scope", so the bridge's on-link ULA prefix has only dev eth0 and no gateway.
+DOCKER_INTERNAL_V6 = [
+    {"dst": "fd5e:9a4c:1f2b::/64", "dev": "eth0", "protocol": "kernel", "metric": 256,
+     "flags": [], "pref": "medium"},
+    {"dst": "fe80::/64", "dev": "eth0", "protocol": "kernel", "metric": 256, "flags": [],
+     "pref": "medium"},
+    {"type": "local", "dst": "::1", "table": "local", "dev": "lo", "protocol": "kernel",
+     "metric": 0, "flags": [], "pref": "medium"},
+    {"type": "local", "dst": "fd5e:9a4c:1f2b::2", "table": "local", "dev": "eth0",
+     "protocol": "kernel", "metric": 0, "flags": [], "pref": "medium"},
+    {"type": "local", "dst": "fe80::42:acff:fe1e:2", "table": "local", "dev": "eth0",
+     "protocol": "kernel", "metric": 0, "flags": [], "pref": "medium"},
+    {"type": "multicast", "dst": "ff00::/8", "table": "local", "dev": "eth0",
+     "protocol": "kernel", "metric": 256, "flags": [], "pref": "medium"},
+]
+
+
+def test_a_docker_internal_ipv6_bridge_netns_reports(tmp_path):
+    """The on-link ULA route of an --internal --ipv6 bridge (no scope printed for v6, no
+    gateway, dev eth0) is not a route out; the worker must still get its report."""
+    netns = FakeNetns(json_override={
+        ("ip", "-j", "-6", "route", "show", "table", "all"): (
+            0, json.dumps(DOCKER_INTERNAL_V6), "")})
+    d = _daemon(tmp_path, _inspect(), netns=netns)
+    assert d._report_blocker(4242) == ""
+    d.handle_start("c1")
+    assert netwire.read_filter_report(str(tmp_path), "W1", NONCE) is True
+
+
+def test_a_fallback_tunnels_addr_answer_must_name_that_device(tmp_path):
+    """The addr probe for tunl0 must answer FOR tunl0: an entry for any other device (an
+    unaddressed one here) proves nothing about tunl0."""
+    netns = FakeNetns(extra_links=[_fb("tunl0")], json_override={
+        ("ip", "-j", "addr", "show", "dev", "tunl0"): (
+            0, json.dumps([{"ifindex": 1, "ifname": "lo", "flags": ["LOOPBACK"],
+                            "addr_info": []}]), "")})
+    d = _daemon(tmp_path, _inspect(), netns=netns)
     assert d._report_blocker(4242) != ""
