@@ -488,6 +488,11 @@ class VerifiedReceipt:
     signed: Mapping[str, object] = field(repr=False, compare=False, hash=False)
     #: Host-LSM confinement record; ``None`` when the receipt carries none.
     confinement: AttestedConfinement | None = None
+    #: The credential-less pull node that ran the job (the node-finalizer signs these for a
+    #: ``worker_tier: node-agent`` result); ``None`` on every other receipt.
+    node_id: str | None = None
+    #: sha256 (lowercase hex) of that node's verifying certificate (DER) at upload time.
+    node_cert_sha256: str | None = None
 
     @property
     def network_attested(self) -> bool:
@@ -529,6 +534,9 @@ class VerifiedReceipt:
                     "allow": list(net.net_up.allow)}}),
             },
             # Only when signed, so a receipt without it renders exactly as before.
+            **({} if self.node_id is None else {"node_id": self.node_id}),
+            **({} if self.node_cert_sha256 is None
+               else {"node_cert_sha256": self.node_cert_sha256}),
             **({} if self.confinement is None else {"confinement": {
                 "mode": self.confinement.mode, "available": self.confinement.available,
                 "applied": self.confinement.applied}}),
@@ -617,6 +625,8 @@ _NET_FILTERS_KEYS = frozenset({"egress_ports", "block_internal"})
 _NET_UP_KEYS = frozenset({"uplink", "gen", "blackholes_sha256", "allow"})
 #: The uplink generation is a kernel netns id or cookie: an unsigned 64-bit integer.
 _MAX_GEN = (1 << 64) - 1
+#: Optional: the node-finalizer signs them on a node-agent receipt, each only when it has it.
+_NODE_FIELDS = ("node_id", "node_cert_sha256")
 #: Optional, accepted ahead of the dispatchers that will sign it (none does yet).
 _CONFINEMENT_KEYS = frozenset({"mode", "available", "applied"})
 
@@ -639,7 +649,8 @@ def _check_doc(doc: Mapping[str, object]) -> dict[str, object]:
     for k in doc:
         if not isinstance(k, str):
             raise ReceiptMalformed(f"receipt field name {_shown(k)} is not a string")
-    unknown = set(doc) - set(_REQUIRED_FIELDS) - set(_NET_FIELDS) - {"confinement"}
+    unknown = (set(doc) - set(_REQUIRED_FIELDS) - set(_NET_FIELDS) - set(_NODE_FIELDS)
+               - {"confinement"})
     if unknown:
         raise ReceiptMalformed(
             f"receipt v{VERSION} carries unknown field(s) "
@@ -676,6 +687,11 @@ def _check_doc(doc: Mapping[str, object]) -> dict[str, object]:
         stray = [n for n in _NET_FIELDS if n in doc]
         if stray:
             raise ReceiptMalformed(f"receipt carries {stray[0]} without net_policy_effective")
+    if "node_id" in doc and (not isinstance(doc["node_id"], str) or not doc["node_id"]):
+        raise ReceiptMalformed("receipt field node_id is not a non-empty string")
+    if "node_cert_sha256" in doc and not (isinstance(doc["node_cert_sha256"], str)
+                                          and _HEX64.fullmatch(doc["node_cert_sha256"])):
+        raise ReceiptMalformed("receipt field node_cert_sha256 is not 64 lowercase hex digits")
     if "confinement" in doc:
         conf = doc["confinement"]
         if not isinstance(conf, Mapping) or set(conf) != _CONFINEMENT_KEYS or not all(
@@ -994,6 +1010,9 @@ def verify_receipt(
         issued_at_ms=_int("issued_at_ms"),
         network=network,
         confinement=_confinement(doc),
+        node_id=None if doc.get("node_id") is None else str(doc["node_id"]),
+        node_cert_sha256=(None if doc.get("node_cert_sha256") is None
+                          else str(doc["node_cert_sha256"])),
         input_bound=want_input is not None,
         metadata_bound=want_metadata is not None,
         # Nested values copied (deeply: net_filters and net_up hold lists), so the view is not

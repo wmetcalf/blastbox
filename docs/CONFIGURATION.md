@@ -239,6 +239,11 @@ network-style cascade — all run by `VmJobDispatcher`) omits the posture: its e
 declaration, not something the dispatcher enforces. Timestamps are integer epoch milliseconds;
 the signed JSON contains no floats.
 
+A node-agent receipt (the node-finalizer's, `worker_tier: node-agent`) also signs `node_id` (a non-empty string)
+and `node_cert_sha256` (64 lowercase hex: the sha256 of the uploading node's verifying certificate);
+verifiers accept and expose them as `VerifiedReceipt.node_id` / `.node_cert_sha256`. Verifiers before this
+release refused them as unknown fields, so they could not verify any node-agent receipt.
+
 Verifiers accept, and `VerifiedReceipt.confinement` exposes, an optional
 `confinement: {mode, available, applied}` record (`BLASTBOX_CONFINEMENT`, the host LSM the
 sandbox's host processes are confined with, the one applied). Dispatchers do not sign it yet;
