@@ -410,7 +410,8 @@ class AttestedConfinement:
 @dataclass(frozen=True)
 class AttestedNetFilters:
     """The destination filters the signing dispatcher ENFORCED for the run (``net_filters``).
-    Accepted ahead of time: current dispatchers do not sign it yet. An empty ``egress_ports``
+    Accepted ahead of the signers: dispatchers sign it from the EMIT release onward (the cold
+    path only on its netd's filter report). An empty ``egress_ports``
     and a false ``block_internal`` means no destination filter applied -- a warm run signs it
     (filtered personalities never run warm), and so does a run with exit none/drop (nothing to
     filter). That is NOT the same as the record being absent (not attested)."""
@@ -427,7 +428,8 @@ class AttestedNetFilters:
 class AttestedNetUp:
     """The jail helper's ``net_up`` evidence for a networked warm restore (``net_up``): what was
     installed in the jail's network namespace when its path to the uplink opened. Accepted ahead
-    of time: current dispatchers do not sign it yet."""
+    of the signers: dispatchers sign it from the EMIT release onward, for a networked warm
+    Firecracker restore whose helper reports the evidence."""
 
     #: The operator-defined uplink name the jail was routed to ([a-z][a-z0-9-]{0,15}, the jail
     #: helper's grammar; anything else is refused).
@@ -622,8 +624,8 @@ _REQUIRED_FIELDS: dict[str, type | tuple[type, ...]] = {
     "started_at_ms": int, "finished_at_ms": int, "issued_at_ms": int,
 }
 #: Present only where the signer enforced the posture, and then together. ``net_filters`` and
-#: ``net_up`` are optional, accepted ahead of the dispatchers that will sign them (none does yet),
-#: and -- like the flags -- only ever beside ``net_policy_effective``.
+#: ``net_up`` are optional, accepted ahead of the dispatchers that sign them (from the EMIT
+#: release onward), and -- like the flags -- only ever beside ``net_policy_effective``.
 _NET_FIELDS = ("net_policy_effective", "net_exit", "net_downgraded", "net_inspect",
                "net_filters", "net_up")
 _NET_FILTERS_KEYS = frozenset({"egress_ports", "block_internal"})
