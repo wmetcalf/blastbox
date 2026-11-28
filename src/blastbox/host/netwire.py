@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -326,22 +327,33 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
     # netd is root: never follow a symlinked <job_id> or netd dir out of the job root. Each
     # component is opened O_DIRECTORY|O_NOFOLLOW relative to its parent's fd, and the temp
     # file and the rename happen inside the final directory fd.
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fds: list[int] = []
     try:
-        fds.append(os.open(job_root, dir_flags))      # the job root itself: no symlink either
+        fds.append(os.open(job_root, _DIR_FLAGS))     # the job root itself: no symlink either
         for name in (job_id, "netd"):
             try:
                 os.mkdir(name, 0o755, dir_fd=fds[-1])
             except FileExistsError:
                 pass
-            fds.append(os.open(name, dir_flags, dir_fd=fds[-1]))
+            fds.append(os.open(name, _DIR_FLAGS, dir_fd=fds[-1]))
         dfd = fds[-1]
-        tmp = f"{FILTER_REPORT_NAME}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o644, dir_fd=dfd)
+        # A RANDOM temp name, created O_EXCL: netd is root, and a link planted at a predictable
+        # name would make it truncate and overwrite the link's target. Bounded retries.
+        tmp, fd = "", -1
+        for _ in range(_TEMP_TRIES):
+            tmp = f"{FILTER_REPORT_NAME}.{secrets.token_hex(16)}.tmp"
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+                break
+            except FileExistsError:
+                continue
+        if fd < 0:
+            return False
         try:
             try:
+                if os.fstat(fd).st_nlink != 1:   # never anything but the file just created
+                    raise OSError("filter report temp file has another link")
                 os.write(fd, body)
                 os.fchmod(fd, 0o644)
             finally:
@@ -362,6 +374,10 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
     return True
 
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_TEMP_TRIES = 8
+
+
 def read_filter_report(job_root: str, job_id: str, nonce: str) -> bool:
     """Dispatcher side: True only when a well-formed report for THIS attempt's ``nonce`` carries
     FILTER_REPORT_CAPABILITY. Read without following a symlink, a regular file at most
@@ -369,11 +385,20 @@ def read_filter_report(job_root: str, job_id: str, nonce: str) -> bool:
     Anything else is False (the receipt omits net_filters)."""
     if not _report_id_ok(job_id) or not _report_id_ok(nonce):
         return False
+    # Walk job_root -> job_id -> netd -> filters.json, never following a symlink at any step
+    # (the same discipline as the writer): a symlinked job or netd dir is not netd's report.
+    dirs: list[int] = []
     try:
-        fd = os.open(filter_report_path(job_root, job_id),
-                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        dirs.append(os.open(job_root, _DIR_FLAGS))
+        for name in (job_id, "netd"):
+            dirs.append(os.open(name, _DIR_FLAGS, dir_fd=dirs[-1]))
+        fd = os.open(FILTER_REPORT_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | os.O_CLOEXEC, dir_fd=dirs[-1])
     except OSError:
         return False
+    finally:
+        for dfd in reversed(dirs):
+            os.close(dfd)
     try:
         st = os.fstat(fd)
         if (not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022

@@ -463,6 +463,12 @@ ROUTE_PROSECUTION = {
     "v6-specific": dict(extra_v6=[{"dst": "2001:db8::/32", "gateway": "fe80::1", "dev": "eth0",
                                    "flags": []}]),
     "v6-global-onlink": dict(extra_v6=[{"dst": "2001:db8:1::/64", "dev": "eth0", "flags": []}]),
+    # a gateway-less default straight out of a device (a tun/VPN interface): link scope, still out
+    "v4-default-dev-link": dict(extra_v4=[{"dst": "default", "dev": "tun0", "scope": "link",
+                                           "flags": []}]),
+    "v4-zero-slash-zero-dev": dict(extra_v4=[{"dst": "0.0.0.0/0", "dev": "tun0",
+                                              "scope": "link", "flags": []}]),
+    "v6-default-dev": dict(extra_v6=[{"dst": "default", "dev": "tun0", "flags": []}]),
     "v4-extra-rule": dict(rules4=RULES_V4 + [{"priority": 100, "src": "all", "table": "100"}]),
     "v4-rule-selector": dict(rules4=[{"priority": 0, "src": "all", "table": "local"},
                                      {"priority": 32766, "src": "10.0.0.0", "srclen": 8,
@@ -499,3 +505,75 @@ def test_an_unparseable_or_failed_listing_withholds_the_report(tmp_path, cmd, an
 def test_a_stock_internal_bridge_netns_reports(tmp_path):
     d = _daemon(tmp_path, _inspect(), netns=FakeNetns())
     assert d._report_blocker(4242) == ""
+
+
+# --------------------------------------------- prosecutor: the writer's temp file and the reader
+def test_a_planted_hardlink_at_the_temp_name_is_never_written_through(tmp_path):
+    """netd is root: a link planted at a predictable temp name would let it truncate and
+    overwrite the link's target. The temp name is random and opened O_EXCL, so a planted link
+    at the old <pid> name is never touched."""
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    netd_dir = tmp_path / "W1" / "netd"
+    netd_dir.mkdir(parents=True)
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("precious")
+    os.link(sentinel, netd_dir / f"{netwire.FILTER_REPORT_NAME}.{os.getpid()}.tmp")
+    assert netwire.write_filter_report(str(tmp_path), labels) is True
+    assert sentinel.read_text() == "precious"
+    assert netwire.read_filter_report(str(tmp_path), "W1", NONCE) is True
+
+
+def test_the_temp_name_retries_on_a_collision_and_gives_up_bounded(tmp_path, monkeypatch):
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    names = iter(["aa", "aa", "bb"])
+    monkeypatch.setattr(netwire.secrets, "token_hex", lambda n=16: next(names))
+    (tmp_path / "W1" / "netd").mkdir(parents=True)
+    (tmp_path / "W1" / "netd" / f"{netwire.FILTER_REPORT_NAME}.aa.tmp").write_text("x")
+    assert netwire.write_filter_report(str(tmp_path), labels) is True       # aa, aa, then bb
+    monkeypatch.setattr(netwire.secrets, "token_hex", lambda n=16: "aa")
+    assert netwire.write_filter_report(str(tmp_path), labels) is False      # always taken
+    assert (tmp_path / "W1" / "netd" / f"{netwire.FILTER_REPORT_NAME}.aa.tmp").read_text() == "x"
+
+
+def test_a_temp_file_with_another_link_is_refused(tmp_path, monkeypatch):
+    """Belt and braces: the opened temp file must have exactly one link."""
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        st = real_fstat(fd)
+        return os.stat_result((st.st_mode, st.st_ino, st.st_dev, 2, *tuple(st)[4:]))
+    monkeypatch.setattr(netwire.os, "fstat", fstat)
+    assert netwire.write_filter_report(str(tmp_path), labels) is False
+    monkeypatch.undo()
+    assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
+    assert list((tmp_path / "W1" / "netd").iterdir()) == []
+
+
+@pytest.mark.parametrize("where", ["job", "netd"])
+def test_the_reader_never_follows_a_symlinked_job_or_netd_dir(tmp_path, where):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    assert netwire.write_filter_report(str(tmp_path / "outside_root"), labels) is False
+    # a genuine report living OUTSIDE the job root
+    (outside / "netd").mkdir(parents=True)
+    assert netwire.write_filter_report(str(tmp_path), {**labels, "blastbox.job_id": "src"})
+    os.replace(tmp_path / "src" / "netd" / netwire.FILTER_REPORT_NAME,
+               outside / "netd" / netwire.FILTER_REPORT_NAME)
+    if where == "job":
+        (root / "W1").symlink_to(outside)
+    else:
+        (root / "W1").mkdir()
+        (root / "W1" / "netd").symlink_to(outside / "netd")
+    assert netwire.read_filter_report(str(root), "W1", NONCE) is False
+
+
+def test_the_reader_never_follows_a_symlinked_job_root(tmp_path):
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    real = tmp_path / "real"
+    real.mkdir()
+    assert netwire.write_filter_report(str(real), labels)
+    (tmp_path / "root").symlink_to(real)
+    assert netwire.read_filter_report(str(tmp_path / "root"), "W1", NONCE) is False
+    assert netwire.read_filter_report(str(real), "W1", NONCE) is True
