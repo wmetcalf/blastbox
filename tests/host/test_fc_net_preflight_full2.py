@@ -43,8 +43,7 @@ def test_a_listed_uplink_with_a_helper_error_is_reported(monkeypatch):
     from tests.host.test_fc_net_preflight import _NEW, _UPLINK_ENV
 
     monkeypatch.setattr(pf, "_runtime_reads_fc_net_uplink", lambda: True)
-    why = ("transient: cannot read the host's addresses: host treats every destination as "
-           "local; networked jails refused")
+    why = "host treats every destination as local; networked jails refused"   # definite (AK1)
     hello = {**_NEW, "identity": "nsid", "uplinks": {"mailtor": {
         "kind": "routed", "exit": "tor", "netns_ino": 555, "netns_id": 9, "error": why}}}
     host = _healthy(env=dict(_UPLINK_ENV))
@@ -52,3 +51,22 @@ def test_a_listed_uplink_with_a_helper_error_is_reported(monkeypatch):
     checks = _by_name(pf.run_preflight(host, ["firecracker"]))
     assert "host treats every destination as local" in checks["fc-jailer"].detail
     assert checks["fc-jailer"].status is Status.FAIL
+
+
+def test_a_stale_transient_helper_error_warns_and_exits_0(monkeypatch):
+    """AK1 (marla round 19): one timed-out host read leaves a transient error in hello; the
+    next spawn re-reads, so it is not a refusal -- WARN, exit 0."""
+    from tests.host.test_fc_net_preflight import _NEW, _UPLINK_ENV
+
+    monkeypatch.setattr(pf, "_runtime_reads_fc_net_uplink", lambda: True)
+    why = "transient: cannot read the host's addresses: timed out after 10 seconds"
+    hello = {**_NEW, "identity": "nsid", "uplinks": {"mailtor": {
+        "kind": "routed", "exit": "tor", "netns_ino": 555, "netns_id": 9, "error": why}}}
+    host = _healthy(env=dict(_UPLINK_ENV))
+    host.jail = (hello, "", "")
+    checks = pf.run_preflight(host, ["firecracker"])
+    c = _by_name(checks)["fc-jailer"]
+    assert c.status is Status.WARN, c.detail
+    assert "next spawn re-reads" in c.detail
+    assert pf.exit_code(checks) == 0, [(x.name, x.detail) for x in checks
+                                        if x.status is Status.FAIL]

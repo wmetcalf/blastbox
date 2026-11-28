@@ -953,6 +953,11 @@ def _check_fc_jailer(host: HostView) -> Check:
                      f"jail helper at {settings.socket_path} cannot serve this networked "
                      f"Firecracker pool: {net_problem}", f"{doc}",
                      {"admitted": True} if down else None)
+    transient = _transient_uplink_notes(info, host.env) if _runtime_reads_fc_net_uplink() else []
+    if transient:
+        return Check("fc-jailer", Status.WARN,
+                     f"jail helper at {settings.socket_path}: {'; '.join(transient)}{net_text}",
+                     doc)
     if not info.get("apparmor"):
         return Check("fc-jailer", Status.WARN,
                      f"jail helper at {settings.socket_path} (firecracker v{raw}) runs WITHOUT "
@@ -961,6 +966,22 @@ def _check_fc_jailer(host: HostView) -> Check:
     return Check("fc-jailer", Status.PASS,
                  f"jail helper at {settings.socket_path}: firecracker v{raw}, per-jail "
                  f"AppArmor{net_text}")
+
+
+def _transient(entry: Mapping[str, object]) -> bool:
+    """AK1: the helper marks a host read that merely failed (a timed-out dump) ``transient:``."""
+    return str(entry.get("error") or "").startswith("transient:")
+
+
+def _transient_uplink_notes(info: Mapping[str, object], env: Mapping[str, str]) -> list[str]:
+    """A WARN note per uplink of this pool whose last host read failed transiently."""
+    raw = info.get("uplinks")
+    if not isinstance(raw, Mapping):
+        return []
+    return [f"uplink {n}: {raw[n].get('error')} (last host read failed transiently; next spawn "
+            "re-reads)" for n in _pool_uplinks(env)
+            if isinstance(raw.get(n), Mapping) and raw[n].get("netns_ino") is not None
+            and _transient(raw[n])]
 
 
 def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple[str, str]:
@@ -1015,8 +1036,10 @@ def _jail_net_offer_branch(info: Mapping[str, object], env: Mapping[str, str]
             f"uplink {n}: {offered[n].get('error') or 'declares no exit'}" for n in wanted
             if "exit" in offered[n] and not offered[n].get("exit")), False
     # AJ1: a LISTED uplink can still refuse every networked spawn -- the helper names why in
-    # ``error`` (a host read that fails closed, e.g. every destination local): down too.
-    down = [n for n in wanted if offered[n].get("netns_ino") is None or offered[n].get("error")]
+    # ``error`` (a host read that fails closed, e.g. every destination local): down too. AK1:
+    # only a DEFINITE error; a transient one is re-read at the next spawn (fc-jailer WARNs).
+    down = [n for n in wanted if offered[n].get("netns_ino") is None
+            or (offered[n].get("error") and not _transient(offered[n]))]
     if down:
         # Z8 (marla full sweep): the helper's own reason (a pool overlap, a failed sweep, a
         # gateway route conflict) when it gave one; the gateway hint only when it did not.
