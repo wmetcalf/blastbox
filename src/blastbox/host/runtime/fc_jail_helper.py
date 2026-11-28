@@ -1724,7 +1724,17 @@ class Helper:
                     dst = ent.get("dst") if isinstance(ent, dict) else None
                     if kind not in ("local", "broadcast") or not isinstance(dst, str):
                         continue
-                    pfx = ipaddress.IPv4Network(dst)
+                    # AI1: iproute2 prints a 0.0.0.0/0 dst as "default" (TPROXY's ``local
+                    # 0.0.0.0/0 dev lo table N``); anything else unparsable still fails closed.
+                    pfx = ipaddress.IPv4Network("0.0.0.0/0" if dst == "default" else dst)
+                    if pfx.prefixlen == 0:
+                        # Blackholing 0/0 would cut all egress, and such a route takes effect
+                        # only under an fwmark rule: skipped, loudly -- never a blackhole and
+                        # never an allow overlap.
+                        _log.warning("fc_jail.host_local_skipped %s %s (table %s): a /0 %s "
+                                     "route is not blackholed", kind, pfx,
+                                     ent.get("table", "main"), kind)
+                        continue
                     if pfx.subnet_of(_LOOPBACK):
                         continue
                     # AH3: only a /32 broadcast is exempt from the overlap rule (its blackhole

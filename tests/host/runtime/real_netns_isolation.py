@@ -60,6 +60,9 @@ HOST_SETUP = [
     ("route", "add", "local", "198.51.99.0/24", "dev", "lo", "table", "main"),
     # AH3: a broadcast route shorter than /32, with an allow inside it.
     ("route", "add", "broadcast", "10.30.128.0/17", "dev", "bbt-h0", "table", "local"),
+    # AI1: TPROXY's catch-all (iproute2 prints dst "default"): skipped, never fatal -- the
+    # 8.8.8.8 control must still route and every host destination above still drop.
+    ("route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", "100"),
 ]
 
 

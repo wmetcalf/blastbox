@@ -217,3 +217,36 @@ def test_only_a_32_broadcast_is_exempt_from_the_overlap_rule(tmp_path, caplog):
         for j in list(e.helper._jails.values()):
             j.proc.kill()
             j.proc.wait(5)
+
+
+# --------------------------------------------------------------------------- marla round 17
+def test_a_default_local_route_is_skipped_never_fatal_never_a_blackhole(tmp_path, caplog):
+    """AI1: TPROXY's ``local 0.0.0.0/0 dev lo table N`` -- iproute2 prints dst "default".
+    Parsed as 0.0.0.0/0, it is SKIPPED with a WARN: blackholing 0/0 would cut all egress, and
+    it only takes effect under an fwmark rule. The rest of the host set still holds."""
+    e = _mk(tmp_path, 9, "172.20.0.0/16")
+    e.fake.host_local = [*HOST_LOCAL,
+                         {"type": "local", "dst": "default", "dev": "lo", "table": "100"},
+                         {"type": "broadcast", "dst": "0.0.0.0/0", "dev": "lo", "table": "101"}]
+    try:
+        with caplog.at_level("WARNING"):
+            assert e.helper.read_host_addresses() is True
+        assert "0.0.0.0/0" not in e.helper._host_blackholes
+        assert "fc_jail.host_local_skipped" in caplog.text
+        jail = _up_jail(e)
+        ns = f"bbfcj-{JID}"
+        assert "0.0.0.0/0" not in jail.net_holes
+        assert _route(e.fake, ns, "8.8.8.8") == "default"
+        assert _route(e.fake, ns, "172.20.0.9") == "via"            # no overlap with 0/0
+        assert _route(e.fake, ns, "192.0.2.77") == "blackhole"      # the rest still drops
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_any_other_unparsable_entry_still_fails_closed(tmp_path):
+    e = _mk(tmp_path, 10)
+    e.fake.host_local = [*HOST_LOCAL, {"type": "local", "dst": "bogus", "dev": "lo"}]
+    assert e.helper.read_host_addresses() is False
+    assert e.helper._host_blackholes == ()
