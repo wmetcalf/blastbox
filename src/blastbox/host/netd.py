@@ -262,7 +262,8 @@ class CaptureDaemon:
             links = _json_list(rc, out)
             if links is None:
                 return f"ip link listing failed or did not parse (rc {rc})"
-            extra = sorted({str(ln["ifname"]) for ln in links} - _NETNS_IFACES)
+            extra = sorted(str(ln["ifname"]) for ln in links if ln["ifname"] not in _NETNS_IFACES
+                           and not self._inert_fallback_tunnel(pid, ln))
             if extra:
                 return f"the netns has interfaces beyond lo/eth0 ({', '.join(extra)[:80]})"
             for fam in ("-4", "-6"):
@@ -292,6 +293,32 @@ class CaptureDaemon:
         except Exception as exc:  # noqa: BLE001 - unprovable is "not pristine": no report
             return f"netns probe failed: {exc}"
         return ""
+
+    def _inert_fallback_tunnel(self, pid: int, link: "Mapping[str, Any]") -> bool:
+        """Whether ``link`` is a kernel FALLBACK tunnel device that cannot carry anything:
+        net.core.fb_tunnels_only_for_init_net defaults to 0, so a host with ipip/sit/gre/
+        ip6_tunnel loaded (Calico loads ipip) puts tunl0, sit0, ... in EVERY netns. Tolerated
+        only when its name is in the fixed fallback set, it is administratively down ("UP" not
+        in flags, operstate not UP) and `ip -j addr show dev X` lists no address but an IPv6
+        link-local one. Routes are restricted to lo/eth0 regardless. Anything else (or a probe
+        that fails or does not parse) is not inert."""
+        name = link.get("ifname")
+        flags = link.get("flags")
+        if name not in _FALLBACK_TUNNELS or not isinstance(flags, list) or "UP" in flags \
+                or str(link.get("operstate", "")).upper() == "UP":
+            return False
+        probe = self.nsenter_output_fn
+        if probe is None:
+            return False
+        rc, out, _err = probe(pid, ["ip", "-j", "addr", "show", "dev", str(name)])
+        entries = _json_list(rc, out)
+        if entries is None or len(entries) != 1 or entries[0].get("ifname") != name:
+            return False
+        addrs = entries[0].get("addr_info", [])
+        if not isinstance(addrs, list):
+            return False
+        return all(isinstance(a, dict) and a.get("family") == "inet6"
+                   and a.get("scope") == "link" for a in addrs)
 
     def _install_v6_guard(self, pid: int, container_id: str) -> bool:
         """Install the ip6tables leak guard. Returns True if v6 is safely covered (rules applied, OR
@@ -766,6 +793,9 @@ _REQUIRED_RULES = {(0, "local"), (32766, "main")}
 _V6_LINK_LOCAL = ipaddress.IPv6Network("fe80::/10")
 #: The only interfaces a worker netns on an --internal bridge has before netd wires it.
 _NETNS_IFACES = frozenset({"lo", "eth0"})
+#: The kernel's per-netns FALLBACK tunnel devices (ipip, sit, ip6_tunnel, gre, ip6_gre, vti).
+_FALLBACK_TUNNELS = frozenset({"tunl0", "sit0", "ip6tnl0", "gre0", "gretap0", "erspan0",
+                               "ip6gre0", "ip6gretap0", "ip6erspan0", "ip_vti0", "ip6_vti0"})
 
 
 def _json_list(rc: int, out: str) -> "list[dict[str, Any]] | None":

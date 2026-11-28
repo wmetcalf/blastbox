@@ -70,7 +70,8 @@ class FakeNetns:
     def __init__(self, *, v4_route=False, v6_route=False, out4=(), out6=(), probe_rc=None,
                  probe_raises=False, fail_guard=False, v6_disabled=False, ip6t_missing=False,
                  s_override=None, v6_route_answer=None, extra_v4=(), extra_v6=(),
-                 rules4=None, rules6=None, json_override=None, extra_links=()):
+                 rules4=None, rules6=None, json_override=None, extra_links=(),
+                 link_addrs=None):
         self.v4_route, self.v6_route = v4_route, v6_route
         self.extra = {"-4": list(extra_v4), "-6": list(extra_v6)}
         self.rules = {"-4": RULES_V4 if rules4 is None else rules4,
@@ -79,6 +80,7 @@ class FakeNetns:
         self.links = [{"ifindex": 1, "ifname": "lo", "flags": ["LOOPBACK", "UP", "LOWER_UP"]},
                       {"ifindex": 2, "ifname": "eth0", "flags": ["BROADCAST", "UP", "LOWER_UP"],
                        "link_index": 7}] + list(extra_links)
+        self.link_addrs = link_addrs or {}            # ifname -> addr_info list
         # A host booted with ipv6.disable=1 (no AF_INET6), and one without the ip6tables module
         # or filter table (a v4-only host): iproute2 / iptables' exact answers.
         self.v6_disabled, self.ip6t_missing = v6_disabled, ip6t_missing
@@ -124,6 +126,11 @@ class FakeNetns:
             return 0, json.dumps(routes), ""
         if cmd == ["ip", "-j", "link", "show"]:
             return 0, json.dumps(self.links), ""
+        if cmd[:5] == ["ip", "-j", "addr", "show", "dev"] and len(cmd) == 6:
+            link = next((ln for ln in self.links if ln["ifname"] == cmd[5]), None)
+            if link is None:
+                return 1, "", f'Device "{cmd[5]}" does not exist.\n'
+            return 0, json.dumps([{**link, "addr_info": self.link_addrs.get(cmd[5], [])}]), ""
         if cmd[:3] in (["ip", "-j", "-4"], ["ip", "-j", "-6"]) and cmd[3:] == ["rule", "show"]:
             return 0, json.dumps(self.rules[cmd[2]]), ""
         if cmd[:1] in (["iptables"], ["ip6tables"]) and cmd[1:] == ["-S", "OUTPUT"]:
@@ -659,3 +666,46 @@ def test_a_pre_existing_0700_netd_dir_is_fixed_up(tmp_path, monkeypatch):
     labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
     assert netwire.write_filter_report(str(tmp_path), labels) is True
     assert (netd.stat().st_mode & 0o777) == 0o755 and netd.stat().st_ino in calls
+
+
+
+# ------------------------------------------ kernel fallback tunnel devices (fb_tunnels default 0)
+def _fb(name, *, up=False, operstate="DOWN"):
+    return {"ifindex": 9, "ifname": name, "flags": ["NOARP", *(["UP"] if up else [])],
+            "operstate": operstate, "link_type": "ipip"}
+
+
+def test_a_stock_netns_with_down_fallback_tunnels_reports(tmp_path):
+    """net.core.fb_tunnels_only_for_init_net defaults to 0: with ipip/sit loaded (Calico, ...)
+    every netns gets tunl0/sit0, administratively down and unaddressed. They carry nothing
+    (routes are restricted to lo/eth0), so they must not disable filter attestation."""
+    netns = FakeNetns(extra_links=[_fb("tunl0"), _fb("sit0"), _fb("ip6tnl0")],
+                      link_addrs={"ip6tnl0": [{"family": "inet6", "local": "fe80::1",
+                                               "prefixlen": 64, "scope": "link"}]})
+    d = _daemon(tmp_path, _inspect(), netns=netns)
+    assert d._report_blocker(4242) == ""
+    d.handle_start("c1")
+    assert netwire.read_filter_report(str(tmp_path), "W1", NONCE) is True
+
+
+@pytest.mark.parametrize("kw", [
+    dict(extra_links=[_fb("tunl0", up=True)]),                           # UP flag
+    dict(extra_links=[_fb("tunl0", operstate="UP")]),                    # operstate UP
+    dict(extra_links=[_fb("tunl0", operstate="UNKNOWN", up=True)]),      # tunnels report UNKNOWN
+    dict(extra_links=[_fb("tunl0")],                                     # an IPv4 address
+         link_addrs={"tunl0": [{"family": "inet", "local": "10.9.0.1", "prefixlen": 32,
+                                "scope": "global"}]}),
+    dict(extra_links=[_fb("sit0")],                                      # a global v6 address
+         link_addrs={"sit0": [{"family": "inet6", "local": "2001:db8::1", "prefixlen": 64,
+                               "scope": "global"}]}),
+    dict(extra_links=[_fb("tunl0x")]),                                   # not a fallback name
+    dict(extra_links=[_fb("wg0")]),                                      # down, but not fallback
+    dict(extra_links=[_fb("tunl0")], json_override={                     # addr probe fails
+        ("ip", "-j", "addr", "show", "dev", "tunl0"): (1, "", "err")}),
+    dict(extra_links=[_fb("tunl0")], json_override={                     # addr probe garbage
+        ("ip", "-j", "addr", "show", "dev", "tunl0"): (0, "nope", "")}),
+], ids=["tunl0-UP-flag", "tunl0-operstate-UP", "tunl0-up-unknown", "tunl0-v4-addr",
+        "sit0-global-v6", "tunl0x", "wg0-down", "addr-probe-rc1", "addr-probe-garbage"])
+def test_anything_but_a_down_unaddressed_fallback_device_withholds_the_report(tmp_path, kw):
+    d = _daemon(tmp_path, _inspect(), netns=FakeNetns(**kw))
+    assert d._report_blocker(4242) != ""
