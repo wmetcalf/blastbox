@@ -2718,6 +2718,7 @@ class Dispatcher:
             FILTER_REPORT_LABEL,
             egress_filter_from_inspect,
             parse_egress_ports,
+            prepare_filter_report_dir,
             read_filter_report,
         )
         filter_report_nonce: "str | None" = None
@@ -3068,6 +3069,13 @@ class Dispatcher:
             # The receipt signs non-empty filters only on that report (read_filter_report).
             filter_report_nonce = uuid.uuid4().hex
             worker_labels[FILTER_REPORT_LABEL] = filter_report_nonce
+            # netd never creates or chowns a directory (its unit has no CAP_CHOWN): this
+            # dispatcher pre-creates <job>/netd/, 0755 and its own, BEFORE the worker starts.
+            # Its terminal purge removes it with the job dir.
+            if not prepare_filter_report_dir(self._job_root / job.job_id):
+                _log.warning("job %s: could not create %s/netd for netd's filter report; the "
+                             "receipt will omit net_filters", job.job_id,
+                             self._job_root / job.job_id)
 
         container_name = f"blastbox-worker-{job.job_id[:12]}"
         argv = build_worker_docker_run_argv(

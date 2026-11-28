@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -148,8 +149,19 @@ class FakeNetns:
         return 127, "", "unknown probe"
 
 
+def _prep(root, job_id="W1"):
+    """What the DISPATCHER does before it starts a nonce-carrying worker: <job>/netd/, 0755,
+    owned by itself. netd never creates or chowns a directory."""
+    job = Path(root) / job_id
+    job.mkdir(parents=True, exist_ok=True)
+    assert netwire.prepare_filter_report_dir(job) is True
+    return job / "netd"
+
+
 def _daemon(tmp_path, inspect, *, fail_guard=False, seen=None, wired_already=False,
-            running=None, netns=None, no_output_seam=False):
+            running=None, netns=None, no_output_seam=False, prep=True):
+    if prep:
+        _prep(tmp_path)
     ns = netns or FakeNetns(v4_route=wired_already, fail_guard=fail_guard)
 
     def run(pid, cmd):
@@ -309,6 +321,7 @@ def test_the_writer_never_follows_a_symlinked_job_or_netd_dir(tmp_path):
     assert netwire.write_filter_report(str(root), labels) is False
     assert list(outside.iterdir()) == []
     (root / "W1" / "netd").unlink()
+    _prep(root)
     assert netwire.write_filter_report(str(root), labels) is True
     assert netwire.read_filter_report(str(root), "W1", NONCE) is True
 
@@ -368,6 +381,7 @@ def test_a_symlinked_job_root_is_trusted_config_and_round_trips(tmp_path, suffix
     (tmp_path / "root").symlink_to(real)
     labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
     root = str(tmp_path / "root") + suffix
+    _prep(real)
     assert netwire.write_filter_report(root, labels) is True
     assert (real / "W1" / "netd" / netwire.FILTER_REPORT_NAME).is_file()
     assert netwire.read_filter_report(root, "W1", NONCE) is True
@@ -380,6 +394,7 @@ def test_a_failed_write_or_rename_leaves_no_temp_file(tmp_path, monkeypatch, fai
 
     def boom(*a, **k):
         raise OSError("disk full")
+    _prep(tmp_path)
     monkeypatch.setattr(netwire.os, fail, boom)
     assert netwire.write_filter_report(str(tmp_path), labels) is False
     monkeypatch.undo()
@@ -559,8 +574,7 @@ def test_a_planted_hardlink_at_the_temp_name_is_never_written_through(tmp_path):
     overwrite the link's target. The temp name is random and opened O_EXCL, so a planted link
     at the old <pid> name is never touched."""
     labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
-    netd_dir = tmp_path / "W1" / "netd"
-    netd_dir.mkdir(parents=True)
+    netd_dir = _prep(tmp_path)
     sentinel = tmp_path / "sentinel"
     sentinel.write_text("precious")
     os.link(sentinel, netd_dir / f"{netwire.FILTER_REPORT_NAME}.{os.getpid()}.tmp")
@@ -573,7 +587,7 @@ def test_the_temp_name_retries_on_a_collision_and_gives_up_bounded(tmp_path, mon
     labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
     names = iter(["aa", "aa", "bb"])
     monkeypatch.setattr(netwire.secrets, "token_hex", lambda n=16: next(names))
-    (tmp_path / "W1" / "netd").mkdir(parents=True)
+    _prep(tmp_path)
     (tmp_path / "W1" / "netd" / f"{netwire.FILTER_REPORT_NAME}.aa.tmp").write_text("x")
     assert netwire.write_filter_report(str(tmp_path), labels) is True       # aa, aa, then bb
     monkeypatch.setattr(netwire.secrets, "token_hex", lambda n=16: "aa")
@@ -589,6 +603,7 @@ def test_a_temp_file_with_another_link_is_refused(tmp_path, monkeypatch):
     def fstat(fd):
         st = real_fstat(fd)
         return os.stat_result((st.st_mode, st.st_ino, st.st_dev, 2, *tuple(st)[4:]))
+    _prep(tmp_path)
     monkeypatch.setattr(netwire.os, "fstat", fstat)
     assert netwire.write_filter_report(str(tmp_path), labels) is False
     monkeypatch.undo()
@@ -604,6 +619,7 @@ def test_the_reader_never_follows_a_symlinked_job_or_netd_dir(tmp_path, where):
     assert netwire.write_filter_report(str(tmp_path / "outside_root"), labels) is False
     # a genuine report living OUTSIDE the job root
     (outside / "netd").mkdir(parents=True)
+    _prep(tmp_path, "src")
     assert netwire.write_filter_report(str(tmp_path), {**labels, "blastbox.job_id": "src"})
     os.replace(tmp_path / "src" / "netd" / netwire.FILTER_REPORT_NAME,
                outside / "netd" / netwire.FILTER_REPORT_NAME)
@@ -632,53 +648,73 @@ def test_below_a_symlinked_job_root_a_link_is_still_refused(tmp_path, where):
     assert netwire.read_filter_report(str(tmp_path / "root"), "W1", NONCE) is False
 
 
-def test_under_umask_0077_the_created_dirs_are_0755_and_owned_by_the_job_dirs_owner(
-        tmp_path, monkeypatch):
-    """The netd unit runs UMask=0077: a root-owned 0700 netd/ dir would lock a non-root
-    dispatcher out of the report and out of cleaning the job dir. netd/ is chowned to the
-    <job_id> dir's owner and chmod 0755; <job_id> likewise (to the job root's owner) only when
-    netd itself created it. The report stays 0644, owned by netd (root)."""
-    calls: list[tuple] = []
-    real_fchown = netwire._fchown
-    monkeypatch.setattr(netwire, "_fchown", lambda fd, uid, gid: (
-        calls.append((os.fstat(fd).st_ino, uid, gid)), real_fchown(fd, uid, gid)))
+# ------------------------- netd never creates or chowns a dir (the packaged unit has no CAP_CHOWN)
+def test_a_missing_netd_dir_means_no_report(tmp_path):
     labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
-    old = os.umask(0o077)
+    (tmp_path / "W1").mkdir()
+    assert netwire.write_filter_report(str(tmp_path), labels) is False
+    assert sorted(p.name for p in (tmp_path / "W1").iterdir()) == []      # created nothing
+    assert netwire.write_filter_report(str(tmp_path / "nope"), labels) is False
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o777])
+def test_a_group_or_other_writable_netd_dir_means_no_report(tmp_path, mode):
+    netd = _prep(tmp_path)
+    os.chmod(netd, mode)
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    assert netwire.write_filter_report(str(tmp_path), labels) is False
+    assert list(netd.iterdir()) == []
+
+
+def test_a_foreign_owned_netd_dir_means_no_report(tmp_path, monkeypatch):
+    """netd/ must be owned by root or by the <job_id> dir's owner (the dispatcher)."""
+    _prep(tmp_path)
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    real_fstat, netd_ino = os.fstat, (tmp_path / "W1" / "netd").stat().st_ino
+
+    def fstat(fd):
+        st = real_fstat(fd)
+        if st.st_ino != netd_ino:
+            return st
+        uid = 4242 if st.st_uid != 4242 else 4243          # neither root nor the job owner
+        return os.stat_result((*tuple(st)[:4], uid, *tuple(st)[5:]))
+    monkeypatch.setattr(netwire.os, "fstat", fstat)
+    assert netwire.write_filter_report(str(tmp_path), labels) is False
+
+
+def test_nothing_calls_chown_so_an_eperm_on_every_chown_changes_nothing(tmp_path, monkeypatch):
+    """The packaged unit (CapabilityBoundingSet without CAP_CHOWN) gets EPERM on any chown."""
+    def eperm(*a, **k):
+        raise PermissionError(1, "Operation not permitted")
+    for name in ("chown", "fchown", "lchown"):
+        monkeypatch.setattr(os, name, eperm)
+    netd = _prep(tmp_path)
+    old = os.umask(0o077)                               # the unit's UMask
     try:
-        (tmp_path / "W1").mkdir()                  # the dispatcher's job dir
+        labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
         assert netwire.write_filter_report(str(tmp_path), labels) is True
-        assert netwire.write_filter_report(str(tmp_path / "fresh"), labels) is False
-        (tmp_path / "fresh").mkdir()
-        assert netwire.write_filter_report(str(tmp_path / "fresh"), labels) is True
     finally:
         os.umask(old)
-    job, netd = tmp_path / "W1", tmp_path / "W1" / "netd"
     assert (netd.stat().st_mode & 0o777) == 0o755
-    assert (netd.stat().st_ino, job.stat().st_uid, job.stat().st_gid) in calls
-    assert not any(c[0] == job.stat().st_ino for c in calls)      # not created by netd
-    fjob, fnetd = tmp_path / "fresh" / "W1", tmp_path / "fresh" / "W1" / "netd"
-    assert (fjob.stat().st_mode & 0o777) == 0o755 and (fnetd.stat().st_mode & 0o777) == 0o755
-    root = (tmp_path / "fresh").stat()
-    assert (fjob.stat().st_ino, root.st_uid, root.st_gid) in calls
     rep = netd / netwire.FILTER_REPORT_NAME
     assert (rep.stat().st_mode & 0o777) == 0o644
     assert netwire.read_filter_report(str(tmp_path), "W1", NONCE) is True
 
 
-def test_a_pre_existing_0700_netd_dir_is_fixed_up(tmp_path, monkeypatch):
-    """An older netd (or an earlier attempt under UMask=0077) left netd/ root-owned 0700:
-    the next report re-owns and re-modes it, so the dispatcher is never locked out."""
-    calls: list[tuple] = []
-    real_fchown = netwire._fchown
-    monkeypatch.setattr(netwire, "_fchown", lambda fd, uid, gid: (
-        calls.append(os.fstat(fd).st_ino), real_fchown(fd, uid, gid)))
-    netd = tmp_path / "W1" / "netd"
-    netd.mkdir(parents=True)
-    os.chmod(netd, 0o700)
-    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
-    assert netwire.write_filter_report(str(tmp_path), labels) is True
-    assert (netd.stat().st_mode & 0o777) == 0o755 and netd.stat().st_ino in calls
-
+def test_the_dispatcher_side_prepare_is_0755_owned_by_the_caller_and_refuses_a_link(tmp_path):
+    job = tmp_path / "J"
+    job.mkdir()
+    old = os.umask(0o077)
+    try:
+        assert netwire.prepare_filter_report_dir(job) is True
+    finally:
+        os.umask(old)
+    st = (job / "netd").stat()
+    assert (st.st_mode & 0o777) == 0o755 and st.st_uid == os.geteuid()
+    assert netwire.prepare_filter_report_dir(job) is True              # idempotent
+    (tmp_path / "K").mkdir()
+    (tmp_path / "K" / "netd").symlink_to(tmp_path)
+    assert netwire.prepare_filter_report_dir(tmp_path / "K") is False
 
 
 # ------------------------------------------ kernel fallback tunnel devices (fb_tunnels default 0)

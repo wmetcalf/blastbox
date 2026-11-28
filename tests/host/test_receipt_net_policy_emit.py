@@ -9,6 +9,8 @@ CLIENT verifier, so nothing signed is something an upgraded verifier refuses."""
 from __future__ import annotations
 
 import json
+import os
+import sys
 import subprocess
 
 import pytest
@@ -28,6 +30,9 @@ from .test_dispatch_warm import FakeWarmPool, _make_slot, _start_fake_worker
 from .test_dispatch_warm import _engine_spec as _warm_engine
 from .test_dispatch_warm import _fake_runtime as _warm_runtime
 from .test_dispatch_warm import _make_valid_output_dir as _warm_out
+
+#: A hook the dispatcher tests set to look at the job dir when docker run is called.
+_AT_DOCKER_RUN = None
 
 NO_FILTER = {"egress_ports": [], "block_internal": False}
 
@@ -67,6 +72,8 @@ def _cold(tmp_path, key, monkeypatch, decl, *, internal=None, healthy=False,  # 
             return subprocess.CompletedProcess(argv, 0, val + "\n", "")
         if argv[:2] == ["docker", "run"]:
             runs.append(list(argv))
+            if _AT_DOCKER_RUN is not None:
+                _AT_DOCKER_RUN(argv, tmp_path / "jobs" / job.job_id)
             # netd handles the start event while the worker runs: a capable netd reports, with
             # its real writer, for the nonce on THIS container; v0.1.16 writes nothing.
             if netd == "capable":
@@ -341,3 +348,32 @@ def test_a_filtered_run_failed_closed_to_no_network_signs_the_empty_record(
     assert _as_enforced(argv) != NO_FILTER          # the labels did ask netd for filters
     assert doc["net_exit"] == "none" and doc["net_downgraded"] is True
     assert doc["net_filters"] == NO_FILTER
+
+
+
+def test_the_dispatcher_creates_netd_dir_before_a_nonce_worker_starts_and_cleanup_removes_it(
+        tmp_path, key, monkeypatch):  # noqa: F811
+    """netd never creates or chowns a directory (the packaged unit has no CAP_CHOWN): the
+    dispatcher pre-creates <job>/netd/ (0755, its own) before the docker run of a filtered,
+    nonce-carrying worker -- and only then -- and its terminal purge removes it again."""
+    seen: dict = {}
+
+    def at_run(argv, job_dir):
+        nd = job_dir / "netd"
+        seen["exists"] = nd.is_dir() and not nd.is_symlink()
+        seen["mode"] = (nd.stat().st_mode & 0o777) if seen["exists"] else None
+        seen["uid"] = nd.stat().st_uid if seen["exists"] else None
+    monkeypatch.setattr(sys.modules[__name__], "_AT_DOCKER_RUN", at_run)
+    doc, argv, job, _ = _cold(tmp_path, key, monkeypatch, _FILTERED,
+                              internal={"bb-vpn": "true"}, healthy=True, netd="capable")
+    assert seen == {"exists": True, "mode": 0o755, "uid": os.geteuid()}
+    assert doc["net_filters"] == {"egress_ports": [80, 443], "block_internal": True}
+    assert not (tmp_path / "jobs" / job.job_id).exists()     # purged, netd/ and report too
+
+
+def test_an_unfiltered_run_gets_no_netd_dir(tmp_path, key, monkeypatch):  # noqa: F811
+    seen: dict = {}
+    monkeypatch.setattr(sys.modules[__name__], "_AT_DOCKER_RUN",
+                        lambda argv, job_dir: seen.update(exists=(job_dir / "netd").exists()))
+    _cold(tmp_path, key, monkeypatch, "exit=inetsim", internal={"bb-fakenet": "true"}, netd="old")
+    assert seen == {"exists": False}

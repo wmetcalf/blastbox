@@ -1126,7 +1126,9 @@ v4-only hosts still report. Any other
 answer withholds the report, and netd logs why: a worker an older netd (or a
 previous netd process) already wired, picked up again by a reconcile replay after an
 upgrade or restart, had egress before these filters existed, so it gets no report. The report
-is written through directory fds opened without following symlinks. netd and the dispatcher must share
+is written through directory fds opened without following symlinks, into a `<job>/netd/` the
+dispatcher created (0755, its own) before the worker started: netd never creates or chowns a
+directory, so it needs no `CAP_CHOWN` (see DEPLOYMENT.md). netd and the dispatcher must share
 `--job-root` / `BLASTBOX_JOB_ROOT`. Upgrade netd with (or before) the dispatcher.
 
 | Var | Default | Notes |

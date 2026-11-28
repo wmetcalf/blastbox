@@ -332,22 +332,15 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
         # The job root is operator config (the dispatcher and capture follow it too): resolved
         # once; only what lies BELOW it must never be a link.
         fds.append(os.open(os.path.realpath(job_root), _DIR_FLAGS))
+        # netd NEVER creates or chowns a directory: the packaged unit has no CAP_CHOWN (and runs
+        # UMask=0077). The DISPATCHER pre-creates <job>/netd/ (prepare_filter_report_dir), 0755
+        # and its own, before it starts a nonce-carrying worker; netd only writes a root-owned
+        # 0644 file into it (CAP_DAC_OVERRIDE), so the dispatcher can always read and clean it.
         for name in (job_id, "netd"):
-            created = False
-            try:
-                os.mkdir(name, 0o755, dir_fd=fds[-1])
-                created = True
-            except FileExistsError:
-                pass
-            fd = os.open(name, _DIR_FLAGS, dir_fd=fds[-1])
-            parent = os.fstat(fds[-1])
-            fds.append(fd)
-            # The netd unit runs UMask=0077: a root-owned 0700 dir would lock a non-root
-            # dispatcher out of the report and out of cleaning its job dir. netd/ always, the job
-            # dir only when netd itself created it: owned like its parent, 0755.
-            if created or name == "netd":
-                _fchown(fd, parent.st_uid, parent.st_gid)
-                os.fchmod(fd, 0o755)
+            fds.append(os.open(name, _DIR_FLAGS, dir_fd=fds[-1]))
+        job_st, netd_st = os.fstat(fds[-2]), os.fstat(fds[-1])
+        if netd_st.st_mode & 0o022 or netd_st.st_uid not in (0, job_st.st_uid):
+            return False        # writable by others, or not the dispatcher's (nor root's)
         dfd = fds[-1]
         # A RANDOM temp name, created O_EXCL: netd is root, and a link planted at a predictable
         # name would make it truncate and overwrite the link's target. Bounded retries.
@@ -387,9 +380,28 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-#: A seam for the ownership fix-up (a non-root test cannot chown to someone else).
-_fchown = os.fchown
 _TEMP_TRIES = 8
+
+
+def prepare_filter_report_dir(job_dir: "os.PathLike[str] | str") -> bool:
+    """Dispatcher side: create ``<job_dir>/netd/`` (0755, owned by this process) for netd's
+    filter report, before the worker that asks for one starts. netd never creates or chowns a
+    directory. Idempotent; refuses a symlink or non-directory there. False on any error (the
+    report then cannot be written and the receipt omits the filters: fail closed)."""
+    path = os.path.join(os.fspath(job_dir), "netd")
+    try:
+        try:
+            os.mkdir(path, 0o755)
+        except FileExistsError:
+            pass
+        fd = os.open(path, _DIR_FLAGS)
+        try:
+            os.fchmod(fd, 0o755)          # the caller's umask never narrows (or widens) it
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    return True
 
 
 def read_filter_report(job_root: str, job_id: str, nonce: str) -> bool:
