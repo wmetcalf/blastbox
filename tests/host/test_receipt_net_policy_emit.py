@@ -323,3 +323,21 @@ def test_each_attempt_gets_its_own_nonce(tmp_path, key, monkeypatch):  # noqa: F
     _, a2, *_ = _cold(tmp_path / "b", key, monkeypatch, _FILTERED, internal={"bb-vpn": "true"},
                       healthy=True)
     assert _labels(a1)[FILTER_REPORT_LABEL] != _labels(a2)[FILTER_REPORT_LABEL]
+
+
+
+def test_a_filtered_run_failed_closed_to_no_network_signs_the_empty_record(
+        tmp_path, key, monkeypatch):  # noqa: F811
+    """Any fail-closed path that turns a FILTERED run's args into --network=none (today only
+    an un-inspectable inspect, which no filtered tier reaches -- so this forces it): the labels
+    still ask netd for filters and a capable netd even reports, but nothing could leave. The
+    receipt signs the applied posture (exit none, downgraded) and the EMPTY record."""
+    import blastbox.host.netapply as netapply
+
+    monkeypatch.setattr(netapply, "docker_network_args", lambda p: ["--network=none"])
+    doc, argv, *_ = _cold(tmp_path, key, monkeypatch, _FILTERED,
+                          internal={"bb-vpn": "true"}, healthy=True, netd="capable")
+    assert "--network=none" in argv
+    assert _as_enforced(argv) != NO_FILTER          # the labels did ask netd for filters
+    assert doc["net_exit"] == "none" and doc["net_downgraded"] is True
+    assert doc["net_filters"] == NO_FILTER

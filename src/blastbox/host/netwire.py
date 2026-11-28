@@ -321,22 +321,36 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
     if not isinstance(job_id, str) or not isinstance(nonce, str) \
             or not _report_id_ok(job_id) or not _report_id_ok(nonce):
         return False
-    path = filter_report_path(job_root, job_id)
     body = json.dumps({"v": 1, "nonce": nonce, "capabilities": [FILTER_REPORT_CAPABILITY]},
                       sort_keys=True).encode()
+    # netd is root: never follow a symlinked <job_id> or netd dir out of the job root. Each
+    # component is opened O_DIRECTORY|O_NOFOLLOW relative to its parent's fd, and the temp
+    # file and the rename happen inside the final directory fd.
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds: list[int] = []
     try:
-        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        fds.append(os.open(job_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
+        for name in (job_id, "netd"):
+            try:
+                os.mkdir(name, 0o755, dir_fd=fds[-1])
+            except FileExistsError:
+                pass
+            fds.append(os.open(name, dir_flags, dir_fd=fds[-1]))
+        dfd = fds[-1]
+        tmp = f"{FILTER_REPORT_NAME}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o644)
+                     0o644, dir_fd=dfd)
         try:
             os.write(fd, body)
             os.fchmod(fd, 0o644)
         finally:
             os.close(fd)
-        os.replace(tmp, path)
+        os.replace(tmp, FILTER_REPORT_NAME, src_dir_fd=dfd, dst_dir_fd=dfd)
     except OSError:
         return False
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
     return True
 
 

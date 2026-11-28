@@ -67,6 +67,8 @@ _SSLKEYS_NAME = "sslkeys.log"
 # the host is v4-only and the failure is harmless; if a v6 route DOES exist, the failure is a real
 # leak path → fail closed. (Cloudflare's public v6 resolver — only used as a routing target.)
 _V6_PROBE_ADDR = "2606:4700:4700::1111"
+#: A public v4 address for the "is there already a route out?" probe (RC4 filter report).
+_V4_PROBE_ADDR = "1.1.1.1"
 
 
 def _terminate(proc: Any) -> None:
@@ -174,6 +176,15 @@ class CaptureDaemon:
         if lg is None:
             return
         pid, allow_udp_dns, drop_non_tcp = lg
+        config = inspect.get("Config")
+        labels = config.get("Labels") if isinstance(config, Mapping) else None
+        want_report = isinstance(labels, Mapping) and netwire_filter_report_requested(labels)
+        # RC4 (reconcile): report only for a netns THIS netd guards while it has no route out.
+        # A reconcile replay (a fresh netd over a worker an older netd -- or this netd's previous
+        # process -- already guarded and wired) finds a route: that worker had egress before any
+        # filter appended now, so its receipt must not attest them. A probe error counts as a
+        # route (no report: fail closed).
+        report_ok = want_report and not self._has_route_out(pid)
         # Optional per-personality egress-hardening knobs (web-only port allowlist + RFC1918/metadata
         # block), carried via labels. A no-op for workers that didn't opt in.
         allowed_ports, block_internal = egress_filter_from_inspect(inspect)
@@ -205,15 +216,28 @@ class CaptureDaemon:
         # route is not wired yet. Tell the dispatcher, for THIS attempt (its nonce label), that
         # it ran against a netd that does exactly that; only then may its receipt sign the
         # filters. Best-effort: a missing report only makes the receipt omit them.
-        config = inspect.get("Config")
-        labels = config.get("Labels") if isinstance(config, Mapping) else None
-        if isinstance(labels, Mapping) and netwire_filter_report_requested(labels):
+        if want_report and not report_ok:
+            _log.warning("netd: %s already had a route out before this netd guarded it (a "
+                         "reconcile replay?); no filter report, its receipt will not attest the "
+                         "destination filters", container_id[:12])
+        if report_ok and isinstance(labels, Mapping):
             if not write_filter_report(self.job_root, labels):
                 _log.warning("netd: could not write the filter report for %s; its receipt will "
                              "not attest the destination filters", container_id[:12])
         self.leakguarded.add(container_id)
         _log.info("netd: leak guard installed (non-TCP DROP v4+v6, udp_dns=%s) for %s",
                   allow_udp_dns, container_id[:12])
+
+    def _has_route_out(self, pid: int) -> bool:
+        """Whether the worker's netns can already route to a public v4 or v6 address (True on any
+        probe error). An internal bridge has no route out until netd wires one."""
+        if self.nsenter_run_fn is None:
+            return True
+        try:
+            return (self.nsenter_run_fn(pid, ["ip", "route", "get", _V4_PROBE_ADDR]) == 0
+                    or self.nsenter_run_fn(pid, ["ip", "-6", "route", "get", _V6_PROBE_ADDR]) == 0)
+        except Exception:  # noqa: BLE001 - unknown is "has a route": no report
+            return True
 
     def _install_v6_guard(self, pid: int, container_id: str) -> bool:
         """Install the ip6tables leak guard. Returns True if v6 is safely covered (rules applied, OR
