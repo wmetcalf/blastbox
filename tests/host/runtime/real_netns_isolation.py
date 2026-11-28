@@ -137,22 +137,24 @@ def main() -> int:
             _run(IP, "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", "local")
         if not helper._read_host_addresses()[0]:
             problems.append("the host read stayed refused after the /0 local route went")
-        # AK2: table default (253) is consulted only after main. With no default route in main
-        # a /0 local there makes every unrouted destination local: refused. Behind a default
-        # unicast route in main it is never reached: the host read (and so the jail) serves.
+        # AL1 (supersedes AK2): a /0 local in table default ALWAYS refuses -- even behind a
+        # listed main default, since a throw route there (or a default the kernel skips) falls
+        # through to table default and the host would deliver the guest's packets locally.
         _run(IP, "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", "default")
         try:
             ok, why, _ = helper._read_host_addresses()
             if ok or h.EVERYTHING_LOCAL not in why:
                 problems.append(f"local 0/0 in table default with no main default served: {why}")
             _run(IP, "route", "add", "default", "dev", "bbt-h0")
+            _run(IP, "route", "add", "throw", "8.0.0.0/8")
             try:
                 ok, why, _ = helper._read_host_addresses()
-                if not ok:
-                    problems.append(f"local 0/0 in table default behind a main default was "
-                                    f"refused: {why}")
+                if ok or h.EVERYTHING_LOCAL not in why:
+                    problems.append("local 0/0 in table default behind a main default with a "
+                                    f"throw route served: ok={ok} {why}")
             finally:
-                _run(IP, "route", "del", "default", "dev", "bbt-h0")
+                _run(IP, "route", "del", "throw", "8.0.0.0/8", check=False)
+                _run(IP, "route", "del", "default", "dev", "bbt-h0", check=False)
         finally:
             _run(IP, "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", "default")
         fwd = _run(IP, "netns", "exec", jns, SYSCTL, "-n", "net.ipv4.ip_forward").stdout.strip()

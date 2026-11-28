@@ -288,36 +288,19 @@ def test_a_default_local_route_in_a_consulted_table_fails_closed(tmp_path, table
 _MAIN_DEFAULT = {"type": "unicast", "dst": "default", "gateway": "10.20.0.1", "dev": "eth0"}
 
 
-@pytest.mark.parametrize("dst_table", [("default", "default"), ("0.0.0.0/0", "253")])
-def test_a_default_table_catch_all_behind_a_main_default_route_is_skipped(tmp_path, caplog,
-                                                                         dst_table):
-    """AK2: table 253 is consulted only after main (rule 32767); with a default unicast route
-    in main no destination ever reaches it, so its /0 local route is skipped, not refused."""
-    dst, table = dst_table
-    e = _mk(tmp_path, 12)
-    e.fake.host_local = [*HOST_LOCAL, _MAIN_DEFAULT,
-                         {"type": "local", "dst": dst, "dev": "lo", "table": table}]
-    try:
-        with caplog.at_level("WARNING"):
-            assert e.helper.read_host_addresses() is True
-        assert "fc_jail.host_local_skipped" in caplog.text
-        jail = _up_jail(e)
-        assert _route(e.fake, f"bbfcj-{JID}", "8.8.8.8") == "default"
-        assert "0.0.0.0/0" not in jail.net_holes
-    finally:
-        for j in list(e.helper._jails.values()):
-            j.proc.kill()
-            j.proc.wait(5)
-
-
-@pytest.mark.parametrize("table", ["local", "255", None, "254"])
-def test_a_main_default_route_never_excuses_local_or_main(tmp_path, table):
+@pytest.mark.parametrize("table", ["local", "255", None, "254", "default", "253"])
+def test_a_main_default_route_never_excuses_a_consulted_table(tmp_path, table):
+    """AL1 (supersedes AK2): a listed main default proves nothing -- a throw route, or a
+    default the kernel skips, falls through to table default -- so every consulted table
+    refuses, with the definite reason."""
     e = _mk(tmp_path, 13)
     ent = {"type": "local", "dst": "default", "dev": "lo"}
     if table is not None:
         ent["table"] = table
-    e.fake.host_local = [*HOST_LOCAL, _MAIN_DEFAULT, ent]
+    e.fake.host_local = [*HOST_LOCAL, _MAIN_DEFAULT,
+                         {"type": "throw", "dst": "8.0.0.0/8"}, ent]
     assert e.helper.read_host_addresses() is False
+    assert e.helper._host_addrs_err == h.EVERYTHING_LOCAL
 
 
 def test_everything_local_is_a_definite_hello_error(tmp_path):

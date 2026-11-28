@@ -515,7 +515,7 @@ NET_ARGV_CONSTANTS = frozenset({
     "-n", "-q", "-w", "-o", "-j", "-4", "netns", "exec", "del", "tuntap", "add", "dev",
     "mode", "tap", "user", "group", "link", "type", "veth", "peer", "name", "addr", "route",
     "via", "onlink", "default", "set", "up", "down", "show", "blackhole", "table", "all",
-    "local", "broadcast", "main", "unicast",
+    "local", "broadcast",
     TAP_NAME, UP_NAME,
 })
 
@@ -1732,14 +1732,12 @@ class Helper:
                     # AI1: iproute2 prints a 0.0.0.0/0 dst as "default" (TPROXY's ``local
                     # 0.0.0.0/0 dev lo table N``); anything else unparsable still fails closed.
                     pfx = ipaddress.IPv4Network("0.0.0.0/0" if dst == "default" else dst)
-                    table = str(ent.get("table", "main"))
-                    if (pfx.prefixlen == 0 and table in _CONSULTED_TABLES
-                            and not (table in ("default", "253") and self._main_has_default())):
+                    if pfx.prefixlen == 0 and str(ent.get("table", "main")) in _CONSULTED_TABLES:
                         # AJ1: in local/main/default (no rule needed) the host delivers EVERY
                         # destination locally, and a jail cannot blackhole 0/0: refuse (this
-                        # op only, re-read at every spawn and net_up -- never latched). AK2:
-                        # default (253) is consulted only AFTER main (rule 32767), so behind a
-                        # default unicast route in main it is never reached: skipped below.
+                        # op only, re-read at every spawn and net_up -- never latched). AL1:
+                        # ALWAYS, table default included -- a listed main default proves
+                        # nothing (a throw route, or a default the kernel skips, falls through).
                         raise ValueError(EVERYTHING_LOCAL)
                     if pfx.prefixlen == 0:
                         # Any other table is consulted only under a policy (fwmark) rule --
@@ -1769,16 +1767,6 @@ class Helper:
             return True, "", host
         finally:
             self._host_read_lock.release()
-
-    def _main_has_default(self) -> bool:
-        """AK2: table main holds a 0.0.0.0/0 unicast route (so table default is never reached).
-        Read under the caller's _host_read_lock; a failure raises and fails the host read."""
-        proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "main", "type",
-                          "unicast"], capture_output=True, check=True, timeout=10)
-        got = json.loads((proc.stdout or b"[]").decode() or "[]")
-        return any(isinstance(r, dict) and r.get("dst") in ("default", "0.0.0.0/0")
-                   and str(r.get("table", "main")) in ("main", "254")
-                   for r in (got if isinstance(got, list) else []))
 
     def _uplink_peers(self, up: Uplink) -> "list[str]":
         proc = self._run([self.cfg.ip, "-n", up.netns, "-o", "link", "show"],
