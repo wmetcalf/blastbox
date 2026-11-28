@@ -34,3 +34,21 @@ def test_fc_jailer_skips_the_networked_offer_when_the_runtime_ignores_it(monkeyp
     checks = _by_name(pf.run_preflight(host, ["firecracker"]))
     assert checks["fc-jailer"].status is not Status.FAIL, checks["fc-jailer"].detail
     assert "cannot serve this networked" not in checks["fc-jailer"].detail
+
+
+def test_a_listed_uplink_with_a_helper_error_is_reported(monkeypatch):
+    """AJ1 (marla round 18): the helper refuses every networked spawn while the host treats
+    every destination as local -- hello still lists the uplink (netns_ino set) with an error;
+    preflight must name it, not report the uplink as usable."""
+    from tests.host.test_fc_net_preflight import _NEW, _UPLINK_ENV
+
+    monkeypatch.setattr(pf, "_runtime_reads_fc_net_uplink", lambda: True)
+    why = ("transient: cannot read the host's addresses: host treats every destination as "
+           "local; networked jails refused")
+    hello = {**_NEW, "identity": "nsid", "uplinks": {"mailtor": {
+        "kind": "routed", "exit": "tor", "netns_ino": 555, "netns_id": 9, "error": why}}}
+    host = _healthy(env=dict(_UPLINK_ENV))
+    host.jail = (hello, "", "")
+    checks = _by_name(pf.run_preflight(host, ["firecracker"]))
+    assert "host treats every destination as local" in checks["fc-jailer"].detail
+    assert checks["fc-jailer"].status is Status.FAIL

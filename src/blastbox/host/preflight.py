@@ -1014,7 +1014,9 @@ def _jail_net_offer_branch(info: Mapping[str, object], env: Mapping[str, str]
         return "", text + "; " + "; ".join(
             f"uplink {n}: {offered[n].get('error') or 'declares no exit'}" for n in wanted
             if "exit" in offered[n] and not offered[n].get("exit")), False
-    down = [n for n in wanted if offered[n].get("netns_ino") is None]
+    # AJ1: a LISTED uplink can still refuse every networked spawn -- the helper names why in
+    # ``error`` (a host read that fails closed, e.g. every destination local): down too.
+    down = [n for n in wanted if offered[n].get("netns_ino") is None or offered[n].get("error")]
     if down:
         # Z8 (marla full sweep): the helper's own reason (a pool overlap, a failed sweep, a
         # gateway route conflict) when it gave one; the gateway hint only when it did not.
