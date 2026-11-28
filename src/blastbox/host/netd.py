@@ -236,8 +236,8 @@ class CaptureDaemon:
         """Why this netd may NOT report filters for the worker netns ('' = it may).
 
         It may only when the netns provably (a) has no route out -- v4: `ip route get` exits 2
-        with iproute2's "unreachable"; v6: the same, or a definite "address family not
-        supported" (a host booted with ipv6.disable=1) -- and (b) has pristine OUTPUT chains:
+        with iproute2's "unreachable"; v6: the same, or a definite "operation not supported" /
+        "address family not supported" (a host booted with ipv6.disable=1) -- and (b) has pristine OUTPUT chains:
         `iptables -S OUTPUT` / `ip6tables -S OUTPUT` list only the policy line, so no earlier
         guard sits ahead of the one about to be installed. With v6 egress proven absent, an
         ip6tables with no filter table (a v4-only host: "table does not exist" / "can't
@@ -252,7 +252,7 @@ class CaptureDaemon:
             if not _route_unreachable(rc, err):
                 return f"v4 route probe did not prove no route out (rc {rc})"
             rc, _out, err = probe(pid, ["ip", "-6", "route", "get", _V6_PROBE_ADDR])
-            if not (_route_unreachable(rc, err) or _af_unsupported(rc, err)):
+            if not (_route_unreachable(rc, err) or _v6_unsupported(rc, err)):
                 return f"v6 route probe did not prove no route out (rc {rc})"
             for tool in ("iptables", "ip6tables"):
                 rc, out, err = probe(pid, [tool, "-S", "OUTPUT"])
@@ -735,10 +735,14 @@ def _route_unreachable(rc: int, err: str) -> bool:
     return rc == 2 and "unreachable" in err.lower()
 
 
-def _af_unsupported(rc: int, err: str) -> bool:
-    """iproute2 on a host without AF_INET6 (ipv6.disable=1): exit 2, "RTNETLINK answers: Address
-    family not supported by protocol" (EAFNOSUPPORT)."""
-    return rc == 2 and "address family not supported by protocol" in err.lower()
+def _v6_unsupported(rc: int, err: str) -> bool:
+    """`ip -6 route get` on a host without IPv6 -- for the v6 probe ONLY. With ipv6.disable=1,
+    inet6_init bails before registering the v6 rtnetlink handlers, so iproute2 exits 2 with
+    "RTNETLINK answers: Operation not supported" (EOPNOTSUPP); "Address family not supported by
+    protocol" (EAFNOSUPPORT) is kept for kernels that answer that way."""
+    low = err.lower()
+    return rc == 2 and ("operation not supported" in low
+                        or "address family not supported by protocol" in low)
 
 
 def _no_filter_table(err: str) -> bool:

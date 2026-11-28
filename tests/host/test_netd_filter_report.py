@@ -73,7 +73,8 @@ class FakeNetns:
             rc, err = self.v6_route_answer
             return rc, "", err
         if cmd[:4] == ["ip", "-6", "route", "get"] and self.v6_disabled:
-            return 2, "", "RTNETLINK answers: Address family not supported by protocol\n"
+            # ipv6.disable=1: inet6_init bails before registering the v6 rtnetlink handlers
+            return 2, "", "RTNETLINK answers: Operation not supported\n"
         if cmd[:3] == ["ip", "route", "get"] or cmd[:4] == ["ip", "-6", "route", "get"]:
             up = self.v4_route if cmd[1] == "route" else self.v6_route
             return (0, "1.1.1.1 via 172.30.0.1 dev eth0\n", "") if up else (
@@ -81,6 +82,10 @@ class FakeNetns:
         if cmd[:1] in (["iptables"], ["ip6tables"]) and cmd[1:] == ["-S", "OUTPUT"]:
             if cmd[0] in self.s_override:
                 return self.s_override[cmd[0]]
+            if cmd[0] == "ip6tables" and self.v6_disabled and self.ip6t_missing:
+                return 3, "", ("ip6tables v1.8.10 (legacy): can't initialize ip6tables table "
+                               "`filter': Address family not supported by protocol\n"
+                               "Perhaps ip6tables or your kernel needs to be upgraded.\n")
             if cmd[0] == "ip6tables" and self.ip6t_missing:
                 return 3, "", ("ip6tables v1.8.10 (legacy): can't initialize ip6tables table "
                                "`filter': Table does not exist (do you need to insmod?)\n"
@@ -363,3 +368,32 @@ def test_the_withheld_report_names_the_actual_reason(tmp_path, caplog):
         _daemon(tmp_path, _inspect(), netns=FakeNetns(out4=OLD_GUARD)).handle_start("c1")
     msg = " ".join(r.getMessage() for r in caplog.records if "filter report" in r.getMessage())
     assert "iptables OUTPUT" in msg and "route out" not in msg, msg
+
+
+@pytest.mark.parametrize("v6_route_err", [
+    "RTNETLINK answers: Operation not supported\n",              # ipv6.disable=1 (EOPNOTSUPP)
+    "RTNETLINK answers: Address family not supported by protocol\n",   # EAFNOSUPPORT
+])
+@pytest.mark.parametrize("ip6t_err", [
+    # each half of _no_filter_table on its own
+    "ip6tables: Table does not exist (do you need to insmod?)\n",
+    "ip6tables v1.8.10 (nf_tables): can't initialize ip6tables table `filter': "
+    "Address family not supported by protocol\n",
+])
+def test_no_v6_and_no_ip6tables_table_reports(tmp_path, v6_route_err, ip6t_err):
+    netns = FakeNetns(ip6t_missing=True, v6_route_answer=(2, v6_route_err),
+                      s_override={"ip6tables": (3, "", ip6t_err)})
+    d = _daemon(tmp_path, _inspect(), netns=netns)
+    d.handle_start("c1")
+    assert netwire.read_filter_report(str(tmp_path), "W1", NONCE) is True
+
+
+def test_operation_not_supported_on_the_v4_probe_withholds_the_report(tmp_path):
+    class V4Odd(FakeNetns):
+        def output(self, pid, cmd):
+            if cmd[:3] == ["ip", "route", "get"]:
+                return 2, "", "RTNETLINK answers: Operation not supported\n"
+            return super().output(pid, cmd)
+    d = _daemon(tmp_path, _inspect(), netns=V4Odd())
+    d.handle_start("c1")
+    assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
