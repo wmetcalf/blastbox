@@ -119,14 +119,15 @@ def admitted_uplink(uplink: str, info: "Mapping[str, Any]"
         return "", "", (f"the jail helper offers no uplink {uplink!r} (it offers "
                         f"{', '.join(sorted(uplinks)) or 'none'}); add --uplink {uplink}="
                         "/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it"), True
+    exit_ = str(entry.get("exit") or "")
     identity = info.get("identity")
     if identity == "inode":
         return "", "", ("the jail helper has only a weak netns identity (kernel lacks NS_GET_ID "
                         "and SO_NETNS_COOKIE, needs >=5.14)"), False
-    if identity == "pending":
+    if identity == "pending" and exit_:
+        # AI2: a definite per-uplink error (no exit= declared, below) outranks a pending one.
         return "", "", ("the jail helper's netns identity is still pending (the next base "
                         "rebuild re-decides)"), False
-    exit_ = str(entry.get("exit") or "")
     if not exit_:
         return "", "", (f"the jail helper declares no exit for uplink {uplink} ("
                         f"{entry.get('error') or 'no exit= declared'})"), False

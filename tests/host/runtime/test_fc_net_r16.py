@@ -171,3 +171,20 @@ def test_publish_then_discard_leaves_no_generation_network(monkeypatch, tmp_path
         backend.discard(launcher.boot_base().checkpoint(tmp_path / f"d{i}"))
     current = launcher.boot_base().checkpoint(tmp_path / "cur")
     assert launcher._gen_net == {current.jail_gen: UPLINK}       # the live one keeps its entry
+
+
+# --- AI2 (round 17): pending keeps the admission for identity ONLY -----------------------------
+@pytest.mark.parametrize("uplinks", [
+    {UPLINK: {"kind": "routed", "exit": "", "netns_ino": None, "error": "no exit= declared"}},
+    {"other": {"kind": "routed", "exit": "tor", "netns_ino": 556}},
+], ids=["exitless", "not-offered"])
+def test_a_pending_identity_never_hides_a_definite_uplink_error(monkeypatch, tmp_path, uplinks):
+    jail = _NetJail(tmp_path)
+    jail.identity = "nsid"
+    jail.hello = lambda: None
+    rt = _select(monkeypatch, tmp_path, jail)
+    assert rt.warm_route(TOR) == WarmRoute(UPLINK, "tor")
+    jail.identity = "pending"
+    jail.uplinks = uplinks                          # restarted helper: the uplink is now disabled
+    assert _boot_nets(rt, jail) == [None]           # rebuilt OFFLINE
+    assert rt.warm_route(TOR) is None
