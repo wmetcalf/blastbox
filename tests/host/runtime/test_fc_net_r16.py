@@ -188,3 +188,16 @@ def test_a_pending_identity_never_hides_a_definite_uplink_error(monkeypatch, tmp
     jail.uplinks = uplinks                          # restarted helper: the uplink is now disabled
     assert _boot_nets(rt, jail) == [None]           # rebuilt OFFLINE
     assert rt.warm_route(TOR) is None
+
+
+def test_admitted_uplink_names_a_missing_exit_ahead_of_a_pending_identity():
+    """AJ2 (round 18): AI2's admitted_uplink half -- the definite per-uplink answer wins."""
+    from blastbox.host.runtime.fc_snapshot_runtime import admitted_uplink
+
+    info = {"supports_net": True, "identity": "pending",
+            "uplinks": {UPLINK: {"kind": "routed", "exit": "", "error": "no exit= declared"}}}
+    admitted, exit_, why, refuse = admitted_uplink(UPLINK, info)
+    assert (admitted, exit_, refuse) == ("", "", False)
+    assert "declares no exit" in why and "pending" not in why
+    info["uplinks"][UPLINK]["exit"] = "tor"
+    assert "pending" in admitted_uplink(UPLINK, info)[2]
