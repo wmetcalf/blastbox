@@ -14,6 +14,7 @@ start/die handlers. The handlers take injected seams (``inspect_fn`` / ``network
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -235,29 +236,46 @@ class CaptureDaemon:
     def _report_blocker(self, pid: int) -> str:
         """Why this netd may NOT report filters for the worker netns ('' = it may).
 
-        It may only when the netns provably (a) has no route out -- v4: `ip route get` exits 2
-        with iproute2's "unreachable"; v6: the same, or a definite "operation not supported" /
-        "address family not supported" (a host booted with ipv6.disable=1) -- and (b) has pristine OUTPUT chains:
-        `iptables -S OUTPUT` / `ip6tables -S OUTPUT` list only the policy line, so no earlier
-        guard sits ahead of the one about to be installed. With v6 egress proven absent, an
-        ip6tables with no filter table (a v4-only host: "table does not exist" / "can't
-        initialize") cannot hold an older rule either, so it counts as pristine -- the same
-        tolerance the v6 guard itself has (_install_v6_guard). Any other answer, any exception,
-        or no probe seam blocks the report."""
+        It may only when the netns provably has
+          (a) no route out: every route in EVERY table (`ip -j -4|-6 route show table all`) is
+              local/broadcast/anycast/multicast, or link/host scope with no gateway, via or
+              nexthop (a v6 route to fe80::/10 counts as link scope: it cannot leave the link);
+              any default route, any gatewayed route, any universe-scope unicast route
+              blocks it -- a specific or split route anywhere is a route out, not just one to a
+              sampled address;
+          (b) only the stock policy rules (`ip -j -4|-6 rule show`: 0 local, 32766 main, and for
+              v4 32767 default), each matching everything -- a policy rule could steer to a
+              table this netd did not read the way it thinks;
+          (c) pristine OUTPUT chains (`iptables -S OUTPUT` / `ip6tables -S OUTPUT` list only the
+              policy line): no earlier guard is ahead of the one about to be installed.
+        A host without IPv6 (the v6 listing answers "operation not supported" or "address family
+        not supported", exit 2) has no v6 egress, so its v6 rules are moot and an ip6tables with
+        no filter table counts as pristine -- the tolerance _install_v6_guard has. Unparseable
+        JSON, any non-zero exit, any exception, or no probe seam blocks the report."""
         probe = self.nsenter_output_fn
         if probe is None:
             return "no netns probe seam"
         try:
-            rc, _out, err = probe(pid, ["ip", "route", "get", _V4_PROBE_ADDR])
-            if not _route_unreachable(rc, err):
-                return f"v4 route probe did not prove no route out (rc {rc})"
-            rc, _out, err = probe(pid, ["ip", "-6", "route", "get", _V6_PROBE_ADDR])
-            if not (_route_unreachable(rc, err) or _v6_unsupported(rc, err)):
-                return f"v6 route probe did not prove no route out (rc {rc})"
+            for fam in ("-4", "-6"):
+                rc, out, err = probe(pid, ["ip", "-j", fam, "route", "show", "table", "all"])
+                if fam == "-6" and _v6_unsupported(rc, err):
+                    continue                    # no IPv6 at all: no v6 route or rule to judge
+                routes = _json_list(rc, out)
+                if routes is None:
+                    return f"ip {fam} route listing failed or did not parse (rc {rc})"
+                bad = next((r for r in routes if not _route_stays_local(r, fam)), None)
+                if bad is not None:
+                    return f"ip {fam} route out exists ({_route_desc(bad)})"
+                rc, out, err = probe(pid, ["ip", "-j", fam, "rule", "show"])
+                rules = _json_list(rc, out)
+                if rules is None:
+                    return f"ip {fam} rule listing failed or did not parse (rc {rc})"
+                if not _stock_rules(rules, fam):
+                    return f"ip {fam} has non-default policy rules"
             for tool in ("iptables", "ip6tables"):
                 rc, out, err = probe(pid, [tool, "-S", "OUTPUT"])
                 if tool == "ip6tables" and rc != 0 and _no_filter_table(err):
-                    continue                    # no v6 egress (above) and no v6 table: moot
+                    continue                    # no v6 route out (above) and no v6 table: moot
                 lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                 if rc != 0 or len(lines) != 1 or not lines[0].startswith("-P OUTPUT "):
                     return (f"{tool} OUTPUT is not pristine (an earlier guard?)" if rc == 0
@@ -730,9 +748,68 @@ def _nsenter_run(pid: int, argv: list[str]) -> int:  # pragma: no cover - I/O
     ).returncode
 
 
-def _route_unreachable(rc: int, err: str) -> bool:
-    """iproute2's `ip route get` with no route: exit 2, "Network is unreachable" (or "unreachable")."""
-    return rc == 2 and "unreachable" in err.lower()
+#: Route types that never carry traffic off the host's own interfaces.
+_LOCAL_ROUTE_TYPES = frozenset({"local", "broadcast", "anycast", "multicast"})
+#: The kernel's stock policy rules, per family: (priority, table), each matching everything.
+_STOCK_RULES = {"-4": {(0, "local"), (32766, "main"), (32767, "default")},
+                "-6": {(0, "local"), (32766, "main"), (32767, "default")}}
+_REQUIRED_RULES = {(0, "local"), (32766, "main")}
+_V6_LINK_LOCAL = ipaddress.IPv6Network("fe80::/10")
+
+
+def _json_list(rc: int, out: str) -> "list[dict[str, Any]] | None":
+    """An `ip -j` listing: exit 0 and a JSON list of objects, else None."""
+    if rc != 0:
+        return None
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(doc, list) or not all(isinstance(x, dict) for x in doc):
+        return None
+    return doc
+
+
+def _route_stays_local(route: "dict[str, Any]", fam: str) -> bool:
+    """Whether one listed route can only deliver on the host or on-link (never a route out)."""
+    if route.get("type") in _LOCAL_ROUTE_TYPES:
+        return True
+    if route.get("type") not in (None, "unicast"):
+        return False                       # blackhole/unreachable/throw/...: not ours to judge
+    if any(k in route for k in ("gateway", "via", "nexthops", "nhid")):
+        return False
+    dst = route.get("dst")
+    if dst in (None, "default") or str(dst).startswith(("0.0.0.0/0", "::/0")):
+        return False
+    if route.get("scope") in ("link", "host"):
+        return True
+    if fam == "-6":
+        # ip prints no scope for v6; a route inside fe80::/10 cannot leave the link.
+        try:
+            net = ipaddress.ip_network(str(dst), strict=False)
+        except (ValueError, TypeError):
+            return False
+        return isinstance(net, ipaddress.IPv6Network) and net.subnet_of(_V6_LINK_LOCAL)
+    return False
+
+
+def _route_desc(route: "dict[str, Any]") -> str:
+    via = route.get("via")
+    via = route.get("gateway") or (via.get("host") if isinstance(via, dict) else via)
+    return f"dst {route.get('dst')!s:.40} via {via!s:.40} table {route.get('table', 'main')!s:.16}"
+
+
+def _stock_rules(rules: "list[dict[str, Any]]", fam: str) -> bool:
+    """Only the stock policy rules, each matching everything (no selector besides src all)."""
+    seen = set()
+    for rule in rules:
+        if set(rule) - {"priority", "src", "table"} or rule.get("src") != "all":
+            return False
+        key = (rule.get("priority"), rule.get("table"))
+        if key not in _STOCK_RULES[fam]:
+            return False
+        seen.add(key)
+    return _REQUIRED_RULES <= seen
 
 
 def _v6_unsupported(rc: int, err: str) -> bool:

@@ -32,20 +32,55 @@ def _inspect(job_id="W1", nonce=NONCE, ports="443", block="1"):
             "NetworkSettings": {"Networks": {"bb-vpn": {"IPAddress": "172.30.0.5"}}}}
 
 
+# What iproute2 lists for a worker on an --internal bridge: the connected subnet (scope link)
+# and the kernel's local table. `ip -j -4 route show table all` / `ip -j -6 ...` / `ip -j rule`.
+BASE_V4 = [
+    {"dst": "172.30.0.0/16", "dev": "eth0", "protocol": "kernel", "scope": "link",
+     "prefsrc": "172.30.0.5", "flags": []},
+    {"type": "local", "dst": "127.0.0.0/8", "table": "local", "dev": "lo", "protocol": "kernel",
+     "scope": "host", "prefsrc": "127.0.0.1", "flags": []},
+    {"type": "local", "dst": "172.30.0.5", "table": "local", "dev": "eth0", "protocol": "kernel",
+     "scope": "host", "prefsrc": "172.30.0.5", "flags": []},
+    {"type": "broadcast", "dst": "172.30.255.255", "table": "local", "dev": "eth0",
+     "protocol": "kernel", "scope": "link", "prefsrc": "172.30.0.5", "flags": []},
+]
+BASE_V6 = [
+    {"dst": "fe80::/64", "dev": "eth0", "protocol": "kernel", "metric": 256, "flags": [],
+     "pref": "medium"},
+    {"type": "local", "dst": "::1", "table": "local", "dev": "lo", "protocol": "kernel",
+     "metric": 0, "flags": [], "pref": "medium"},
+    {"type": "multicast", "dst": "ff00::/8", "table": "local", "dev": "eth0", "protocol": "kernel",
+     "metric": 256, "flags": [], "pref": "medium"},
+]
+RULES_V4 = [{"priority": 0, "src": "all", "table": "local"},
+            {"priority": 32766, "src": "all", "table": "main"},
+            {"priority": 32767, "src": "all", "table": "default"}]
+RULES_V6 = [{"priority": 0, "src": "all", "table": "local"},
+            {"priority": 32766, "src": "all", "table": "main"}]
+DEFAULT_V4 = {"dst": "default", "gateway": "172.30.0.1", "dev": "eth0", "flags": []}
+DEFAULT_V6 = {"dst": "default", "gateway": "fe80::1", "dev": "eth0", "metric": 1024,
+              "flags": [], "pref": "medium"}
+
+
 class FakeNetns:
-    """A worker netns: separate v4/v6 routes out, v4/v6 OUTPUT chains. `ip route get` answers
-    like iproute2 (rc 2 + "Network is unreachable" without a route), `iptables -S OUTPUT` lists
-    the policy line and every appended rule. The default route netd adds creates a v4 route."""
+    """A worker netns: separate v4/v6 route tables and policy rules, v4/v6 OUTPUT chains,
+    answered like iproute2's `ip -j` and `iptables -S`. The default route netd adds when it
+    wires the worker creates a v4 route out."""
 
     def __init__(self, *, v4_route=False, v6_route=False, out4=(), out6=(), probe_rc=None,
                  probe_raises=False, fail_guard=False, v6_disabled=False, ip6t_missing=False,
-                 s_override=None, v6_route_answer=None):
+                 s_override=None, v6_route_answer=None, extra_v4=(), extra_v6=(),
+                 rules4=None, rules6=None, json_override=None):
         self.v4_route, self.v6_route = v4_route, v6_route
+        self.extra = {"-4": list(extra_v4), "-6": list(extra_v6)}
+        self.rules = {"-4": RULES_V4 if rules4 is None else rules4,
+                      "-6": RULES_V6 if rules6 is None else rules6}
+        self.json_override = json_override or {}      # argv tuple -> (rc, stdout, stderr)
         # A host booted with ipv6.disable=1 (no AF_INET6), and one without the ip6tables module
         # or filter table (a v4-only host): iproute2 / iptables' exact answers.
         self.v6_disabled, self.ip6t_missing = v6_disabled, ip6t_missing
         self.s_override = s_override or {}            # tool -> (rc, stdout, stderr) for -S
-        self.v6_route_answer = v6_route_answer        # (rc, stderr) override for ip -6 route get
+        self.v6_route_answer = v6_route_answer        # (rc, stderr) for the v6 route listing
         self.chains = {"iptables": list(out4), "ip6tables": list(out6)}
         self.probe_rc, self.probe_raises, self.fail_guard = probe_rc, probe_raises, fail_guard
 
@@ -69,16 +104,23 @@ class FakeNetns:
             raise OSError("nsenter exploded")
         if self.probe_rc is not None:
             return self.probe_rc, "", "nsenter: failed"
-        if cmd[:4] == ["ip", "-6", "route", "get"] and self.v6_route_answer is not None:
+        if tuple(cmd) in self.json_override:
+            return self.json_override[tuple(cmd)]
+        if cmd[:3] == ["ip", "-j", "-6"] and self.v6_route_answer is not None:
             rc, err = self.v6_route_answer
             return rc, "", err
-        if cmd[:4] == ["ip", "-6", "route", "get"] and self.v6_disabled:
+        if cmd[:3] == ["ip", "-j", "-6"] and self.v6_disabled:
             # ipv6.disable=1: inet6_init bails before registering the v6 rtnetlink handlers
             return 2, "", "RTNETLINK answers: Operation not supported\n"
-        if cmd[:3] == ["ip", "route", "get"] or cmd[:4] == ["ip", "-6", "route", "get"]:
-            up = self.v4_route if cmd[1] == "route" else self.v6_route
-            return (0, "1.1.1.1 via 172.30.0.1 dev eth0\n", "") if up else (
-                2, "", "RTNETLINK answers: Network is unreachable\n")
+        if cmd[:3] in (["ip", "-j", "-4"], ["ip", "-j", "-6"]) and cmd[3:] == [
+                "route", "show", "table", "all"]:
+            fam = cmd[2]
+            routes = list(BASE_V4 if fam == "-4" else BASE_V6) + self.extra[fam]
+            if (self.v4_route if fam == "-4" else self.v6_route):
+                routes.append(DEFAULT_V4 if fam == "-4" else DEFAULT_V6)
+            return 0, json.dumps(routes), ""
+        if cmd[:3] in (["ip", "-j", "-4"], ["ip", "-j", "-6"]) and cmd[3:] == ["rule", "show"]:
+            return 0, json.dumps(self.rules[cmd[2]]), ""
         if cmd[:1] in (["iptables"], ["ip6tables"]) and cmd[1:] == ["-S", "OUTPUT"]:
             if cmd[0] in self.s_override:
                 return self.s_override[cmd[0]]
@@ -294,10 +336,10 @@ def test_no_output_seam_means_no_report(tmp_path):
     assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
 
 
-def test_rc2_without_unreachable_on_stderr_is_not_proof_of_no_route(tmp_path):
+def test_a_failed_v4_route_listing_is_not_proof_of_no_route(tmp_path):
     class Odd(FakeNetns):
         def output(self, pid, cmd):
-            if cmd[:3] == ["ip", "route", "get"]:
+            if cmd[:3] == ["ip", "-j", "-4"]:
                 return 2, "", "Error: something else\n"
             return super().output(pid, cmd)
     d = _daemon(tmp_path, _inspect(), netns=Odd())
@@ -391,9 +433,69 @@ def test_no_v6_and_no_ip6tables_table_reports(tmp_path, v6_route_err, ip6t_err):
 def test_operation_not_supported_on_the_v4_probe_withholds_the_report(tmp_path):
     class V4Odd(FakeNetns):
         def output(self, pid, cmd):
-            if cmd[:3] == ["ip", "route", "get"]:
+            if cmd[:3] == ["ip", "-j", "-4"]:
                 return 2, "", "RTNETLINK answers: Operation not supported\n"
             return super().output(pid, cmd)
     d = _daemon(tmp_path, _inspect(), netns=V4Odd())
     d.handle_start("c1")
     assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
+
+
+
+# ------------------------------------------- prosecutor: routes are ENUMERATED, not sampled
+ROUTE_PROSECUTION = {
+    # a specific route elsewhere (the old single-destination probe missed it)
+    "v4-host-via": dict(extra_v4=[{"dst": "8.8.8.8", "gateway": "172.30.0.1", "dev": "eth0",
+                                   "flags": []}]),
+    # VPN-style split default (0/1 + 128/1) that misses any one probe address
+    "v4-split-default": dict(extra_v4=[
+        {"dst": "0.0.0.0/1", "gateway": "172.30.0.1", "dev": "eth0", "flags": []},
+        {"dst": "128.0.0.0/1", "gateway": "172.30.0.1", "dev": "eth0", "flags": []}]),
+    # a universe-scope unicast route with no gateway (an on-link "route out")
+    "v4-universe-onlink": dict(extra_v4=[{"dst": "10.9.0.0/16", "dev": "eth0", "flags": []}]),
+    "v4-nexthops": dict(extra_v4=[{"dst": "10.9.0.0/16", "scope": "link", "nexthops": [
+        {"gateway": "172.30.0.1", "dev": "eth0"}], "flags": []}]),
+    "v4-scope-link-via": dict(extra_v4=[{"dst": "10.9.0.0/16", "scope": "link",
+                                         "via": {"family": "inet", "host": "172.30.0.1"},
+                                         "dev": "eth0", "flags": []}]),
+    "v4-in-another-table": dict(extra_v4=[{"dst": "default", "gateway": "172.30.0.1",
+                                           "table": "100", "dev": "eth0", "flags": []}]),
+    "v6-specific": dict(extra_v6=[{"dst": "2001:db8::/32", "gateway": "fe80::1", "dev": "eth0",
+                                   "flags": []}]),
+    "v6-global-onlink": dict(extra_v6=[{"dst": "2001:db8:1::/64", "dev": "eth0", "flags": []}]),
+    "v4-extra-rule": dict(rules4=RULES_V4 + [{"priority": 100, "src": "all", "table": "100"}]),
+    "v4-rule-selector": dict(rules4=[{"priority": 0, "src": "all", "table": "local"},
+                                     {"priority": 32766, "src": "10.0.0.0", "srclen": 8,
+                                      "table": "main"},
+                                     {"priority": 32767, "src": "all", "table": "default"}]),
+    "v6-extra-rule": dict(rules6=RULES_V6 + [{"priority": 5, "src": "all", "table": "7"}]),
+    "v4-rules-missing-main": dict(rules4=[{"priority": 0, "src": "all", "table": "local"}]),
+}
+
+
+@pytest.mark.parametrize("kw", list(ROUTE_PROSECUTION.values()), ids=list(ROUTE_PROSECUTION))
+def test_any_route_out_or_policy_rule_withholds_the_report(tmp_path, kw):
+    d = _daemon(tmp_path, _inspect(), netns=FakeNetns(**kw))
+    assert d._report_blocker(4242) != ""
+    d.handle_start("c1")
+    assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
+
+
+@pytest.mark.parametrize("cmd,answer", [
+    (("ip", "-j", "-4", "route", "show", "table", "all"), (0, "not json", "")),
+    (("ip", "-j", "-4", "route", "show", "table", "all"), (0, '{"dst": "x"}', "")),
+    (("ip", "-j", "-4", "route", "show", "table", "all"), (1, "[]", "err")),
+    (("ip", "-j", "-6", "route", "show", "table", "all"), (0, "[{", "")),
+    (("ip", "-j", "-4", "rule", "show"), (0, "garbage", "")),
+    (("ip", "-j", "-4", "rule", "show"), (1, "[]", "err")),
+    (("ip", "-j", "-6", "rule", "show"), (0, "[1]", "")),
+], ids=["v4-routes-not-json", "v4-routes-not-a-list", "v4-routes-rc1", "v6-routes-broken",
+        "v4-rules-garbage", "v4-rules-rc1", "v6-rules-not-objects"])
+def test_an_unparseable_or_failed_listing_withholds_the_report(tmp_path, cmd, answer):
+    d = _daemon(tmp_path, _inspect(), netns=FakeNetns(json_override={cmd: answer}))
+    assert d._report_blocker(4242) != ""
+
+
+def test_a_stock_internal_bridge_netns_reports(tmp_path):
+    d = _daemon(tmp_path, _inspect(), netns=FakeNetns())
+    assert d._report_blocker(4242) == ""
