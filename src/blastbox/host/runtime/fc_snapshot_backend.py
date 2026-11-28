@@ -295,6 +295,9 @@ class FcSnapshotBackend:
             if exc.code != "unknown_gen":     # already gone (helper restart): nothing to do
                 # OSError so SnapshotManager keeps the artifact retired and retries.
                 raise OSError(f"jail helper could not discard {artifact.jail_gen}: {exc}") from exc
+        gen_net = getattr(self._launcher, "_gen_net", None)
+        if isinstance(gen_net, dict):
+            gen_net.pop(artifact.jail_gen, None)   # AH7: nothing restores a discarded generation
         pin = getattr(self, "_pin", None)
         if pin is not None:
             pin.forget(artifact)

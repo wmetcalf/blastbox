@@ -884,6 +884,16 @@ class FcSnapshotLauncher:
         from blastbox.host.runtime.fc_guest_net import NetAdmission
         from blastbox.host.runtime.fc_snapshot_runtime import admitted_uplink
 
+        if (getattr(self._jail, "identity", None) == "pending"
+                and getattr(self._jail, "supports_net", False)
+                and target in (getattr(self._jail, "uplinks", {}) or {})):
+            # AH1: a pending identity is a non-answer (Ruling M), like a failed hello: keep the
+            # current admission. A networked base's restores re-probe lazily, so a transient
+            # pending resolves at the first restore. Definite answers (no net/1, the uplink
+            # gone, inode, no exit=) still move it.
+            _log.warning("fc_snapshot.net_readmit_skipped BLASTBOX_FC_NET_UPLINK=%s: identity "
+                         "pending; keeping the current admission", target)
+            return
         admitted, exit_, why, refuse = admitted_uplink(target, {
             "supports_net": getattr(self._jail, "supports_net", False),
             "identity": getattr(self._jail, "identity", None),

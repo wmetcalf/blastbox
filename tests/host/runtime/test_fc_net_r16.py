@@ -1,0 +1,173 @@
+"""marla round 16 (AH1, AH4, AH5, AH6, AH7) pins for networked admission, preflight and
+node-status ordering, and the per-generation network map."""
+from __future__ import annotations
+
+import pytest
+
+from blastbox.host import preflight as pf
+from blastbox.host.preflight import Status
+from blastbox.host.runtime.fc_guest_net import WarmRoute
+from blastbox.host.runtime.fc_jail import JailError
+
+from ..test_fc_net_preflight import _MAP, _net_host, _uplink_map
+from ..test_fc_net_r13 import _HELLO, _node_env, _node_status
+from ..test_preflight import _by_name
+from .test_fc_net_restore import TOR, UPLINK, _NetJail, _net_launcher, _select
+
+
+# --- AH1: a pending hello at rebuild is a non-answer -----------------------------------------
+def _boot_nets(rt, jail):
+    launcher = rt._manager._backend._launcher
+    n = len(jail.calls)
+    launcher.boot_base().kill()
+    return [c[2].get("net") for c in jail.calls[n:] if c[0] == "spawn"]
+
+
+def test_a_transient_pending_at_rebuild_keeps_the_networked_admission(monkeypatch, tmp_path):
+    jail = _NetJail(tmp_path)
+    jail.identity = "nsid"
+    jail.hello = lambda: None
+    rt = _select(monkeypatch, tmp_path, jail)
+    assert rt.warm_route(TOR) == WarmRoute(UPLINK, "tor")
+    jail.identity = "pending"                       # the restarted helper's probe is indefinite
+    assert _boot_nets(rt, jail) == [UPLINK]         # the base keeps its NIC
+    assert rt.warm_route(TOR) == WarmRoute(UPLINK, "tor")
+
+
+def test_a_pending_hello_at_rebuild_keeps_an_offline_admission_offline(monkeypatch, tmp_path):
+    from blastbox.host.runtime import fc_snapshot_runtime as sr
+
+    monkeypatch.setattr(sr, "_PENDING_HELLO_WAIT_S", 0.0)
+    jail = _NetJail(tmp_path)
+    jail.identity = "pending"
+    jail.hello = lambda: None
+    rt = _select(monkeypatch, tmp_path, jail)
+    assert rt.warm_route(TOR) is None
+    assert _boot_nets(rt, jail) == [None]
+    assert rt.warm_route(TOR) is None
+
+
+# --- AH4: the jailer mem-knob refusal wins over the undeclared-uplink WARN (root) ------------
+_MEM = {"BLASTBOX_SNAPSHOT_MEM_TMPFS": "1", "BLASTBOX_POOL_WARM_SNAPSHOT": "1",
+        "BLASTBOX_POOL_RUNTIME": "firecracker"}
+
+
+def test_root_undeclared_uplink_never_masks_the_mem_knob_refusal():
+    host = _net_host(env=_MEM)
+    host.files[_MAP] = _uplink_map(registry="proxy-only")
+    checks = pf.run_preflight(host, ["firecracker"])
+    c = _by_name(checks)["fc-jailer"]
+    assert c.status is Status.FAIL and "cannot apply under the jailer" in c.detail
+    assert pf.exit_code(checks) == 1
+
+
+def test_root_undeclared_uplink_alone_still_warns():
+    host = _net_host()
+    host.files[_MAP] = _uplink_map(registry="proxy-only")
+    assert _by_name(pf.run_preflight(host, ["firecracker"]))["fc-jailer"].status is Status.WARN
+
+
+# --- AH5: an invalid configuration outranks the capture row -----------------------------------
+@pytest.mark.parametrize("tiers", ["firecracker", "gvisor:4,firecracker:x", ""])
+def test_capture_never_hides_a_refused_pool_config(monkeypatch, tmp_path, capsys, tiers):
+    _node_env(monkeypatch, tmp_path, pool=False)
+    monkeypatch.setenv("BLASTBOX_POOL_RUNTIME", "cascade")
+    monkeypatch.setenv("BLASTBOX_POOL_WARM_SNAPSHOT", "1")
+    monkeypatch.setenv("BLASTBOX_POOL_TIERS", tiers)
+    monkeypatch.setenv("BLASTBOX_NET_CAPTURE", "1")
+    row = _node_status(monkeypatch, tmp_path, capsys, _HELLO)["would_run_warm"]["mailvpn"]
+    assert "the pool configuration is invalid" in row and "BLASTBOX_NET_CAPTURE" not in row
+
+
+def test_capture_never_hides_an_invalid_jailer_knob(monkeypatch, tmp_path, capsys):
+    _node_env(monkeypatch, tmp_path, pool=True)
+    monkeypatch.setenv("BLASTBOX_FC_JAILER", "bogus")
+    monkeypatch.setenv("BLASTBOX_NET_CAPTURE", "1")
+    row = _node_status(monkeypatch, tmp_path, capsys, _HELLO)["would_run_warm"]["mailvpn"]
+    assert "refuses to start" in row and "BLASTBOX_NET_CAPTURE" not in row
+
+
+def test_a_valid_config_with_capture_on_still_says_capture(monkeypatch, tmp_path, capsys):
+    _node_env(monkeypatch, tmp_path, pool=True)
+    monkeypatch.setenv("BLASTBOX_NET_CAPTURE", "1")
+    row = _node_status(monkeypatch, tmp_path, capsys, _HELLO)["would_run_warm"]["mailvpn"]
+    assert row == "cold: BLASTBOX_NET_CAPTURE is on (capture runs only on the cold path)"
+
+
+# --- AH6: a restore uses its generation's BUILT network; the retry re-derives it ------------
+def _spawns(jail, since):
+    return [c[2] for c in jail.calls[since:] if c[0] == "spawn"]
+
+
+def test_an_offline_generation_restores_offline_after_readmission(monkeypatch, tmp_path):
+    from blastbox.host.runtime import fc_snapshot_runtime as sr
+
+    monkeypatch.setattr(sr, "_PENDING_HELLO_WAIT_S", 0.0)
+    jail = _NetJail(tmp_path)
+    jail.identity = "pending"
+    jail.hello = lambda: None
+    rt = _select(monkeypatch, tmp_path, jail)
+    launcher = rt._manager._backend._launcher
+    base = launcher.boot_base()                      # pending -> OFFLINE base
+    art = base.checkpoint(tmp_path / "dest")         # published offline
+    jail.identity = "nsid"                           # latched; a refresh re-admits
+    launcher.boot_base().kill()
+    assert rt._net_uplink() == UPLINK
+    n = len(jail.calls)
+    launcher.restore_in(tmp_path / "slot", jail_gen=art.jail_gen).kill()
+    nets = [k.get("net") for k in _spawns(jail, n)]
+    print("restore net:", nets)
+    assert nets == [None]
+
+
+def test_the_unknown_asset_retry_sends_the_readmitted_network(tmp_path):
+    jail = _NetJail(tmp_path)
+    state = {"hello": 0, "spawn": 0}
+
+    def hello():
+        state["hello"] += 1
+        if state["hello"] == 1:
+            raise JailError("unreachable", "helper restarting")      # keep admission
+        jail.uplinks = {}                                           # restarted w/o the uplink
+    jail.hello = hello
+    real = jail.spawn
+
+    def spawn(jail_id, **kw):
+        state["spawn"] += 1
+        if state["spawn"] == 1:
+            raise JailError("unknown_asset", "helper restarted")
+        return real(jail_id, **kw)
+    jail.spawn = spawn
+    launcher, _ = _net_launcher(tmp_path, jail)
+    from blastbox.host.runtime.fc_guest_net import NetAdmission
+    launcher._admission = NetAdmission(UPLINK, "tor", "")
+    n = len(jail.calls)
+    launcher.boot_base().kill()
+    nets = [k.get("net") for k in _spawns(jail, n)]
+    print("retry spawn net:", nets)
+    assert nets == [None]                            # the retry follows the re-admission
+
+
+# --- AH7: a confirmed discard prunes the generation's network ---------------------------------
+def _fresh_gens(jail):
+    real_publish, seq = jail.publish, iter(range(10**6))
+
+    def publish(jail_id):
+        r = dict(real_publish(jail_id))
+        r["gen"] = f"g{next(seq):032x}"
+        return r
+    jail.publish = publish
+
+
+def test_publish_then_discard_leaves_no_generation_network(monkeypatch, tmp_path):
+    jail = _NetJail(tmp_path)
+    jail.identity = "nsid"
+    jail.hello = lambda: None
+    rt = _select(monkeypatch, tmp_path, jail)
+    backend = rt._manager._backend
+    launcher = backend._launcher
+    _fresh_gens(jail)
+    for i in range(3):
+        backend.discard(launcher.boot_base().checkpoint(tmp_path / f"d{i}"))
+    current = launcher.boot_base().checkpoint(tmp_path / "cur")
+    assert launcher._gen_net == {current.jail_gen: UPLINK}       # the live one keeps its entry

@@ -914,9 +914,10 @@ def _check_fc_jailer(host: HostView) -> Check:
         if code in ("forbidden", "refused") and host.euid == 0:
             missing = (_root_missing_uplinks(host, settings.socket_path)
                        if _runtime_reads_fc_net_uplink() else "")
-            if missing:
+            if missing and not (mem_knobs and _warm_snapshot(host.env)):
                 # AG3: an undeclared uplink starts the tier OFFLINE (the dispatcher's ERROR);
-                # only an invalid BLASTBOX_FC_NET_UPLINK still refuses it.
+                # only an invalid BLASTBOX_FC_NET_UPLINK still refuses it. AH4: the jailer
+                # mem-knob refusal below is checked first, as the dispatcher-uid branch does.
                 return (Check("fc-jailer", Status.WARN, f"{missing}; {_NET_OFFLINE}", doc)
                         if _uplink_list_valid(host.env) else
                         Check("fc-jailer", Status.FAIL, missing, doc))

@@ -1917,15 +1917,17 @@ def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
     cold_why = ""
     try:
         cfg = PoolConfig.from_env()
-        if capture_requested(env):
-            cold_why = CAPTURE_COLD_WHY                 # AG4: the dispatcher's own predicate
-        elif not networked_warm_pool(cfg, env):
+        if not networked_warm_pool(cfg, env):
             cold_why = (f"no networked warm pool on this dispatcher (BLASTBOX_POOL_RUNTIME="
                         f"{cfg.runtime or 'none'}, warm_snapshot={cfg.warm_snapshot})")
         else:
             settings = JailSettings.from_env(env)
             if not settings.enabled:
                 cold_why = "BLASTBOX_FC_JAILER=off: unjailed Firecracker has no networked mode"
+            elif capture_requested(env):
+                # AG4: the dispatcher's own predicate -- the LAST cold reason (AH5), so an
+                # invalid configuration is never hidden behind it.
+                cold_why = CAPTURE_COLD_WHY
     except (ValueError, CascadeMisconfigured) as exc:
         # AE2: the dispatcher with this env refuses to start -- say so, never crash.
         cold_why = f"the pool configuration is invalid ({exc}): this dispatcher refuses to start"

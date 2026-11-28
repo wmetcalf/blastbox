@@ -21,10 +21,11 @@ guest eth0 <lease .2/30>  -> tap0 <lease .1/30>              [jail netns bbfcj-<
   until `net_up`. Policy lives in the gateway image, not in blastbox.
 - **The helper blackholes, in every networked jail,** both lease pools (the other jails), the
   reserved ranges (link-local/metadata, Azure's WireServer 168.63.129.16, loopback, CGNAT,
-  multicast, RFC1918 unless an uplink `allow=`s an exact prefix) and every local and broadcast
-  destination of the host's local routing table (interface addresses, subnet broadcasts, lo
-  prefixes, AnyIP routes), re-read at every spawn and `net_up`. An `allow=` overlapping one of
-  those host destinations is skipped (docs/HOST-PREP.md).
+  multicast, RFC1918 unless an uplink `allow=`s an exact prefix) and every `local` and
+  `broadcast` route in any of the host's routing tables (interface addresses, subnet broadcasts,
+  lo prefixes, AnyIP routes), re-read at every spawn and `net_up`. An `allow=` overlapping one of
+  those host destinations is skipped; only a /32 broadcast inside an allow leaves it routed
+  (docs/HOST-PREP.md).
 - **Order per job:** `spawn(restore, net)` -> snapshot load (tap0 down) -> resume -> `seal` ->
   `net_up` -> the guest helper's acknowledged configuration (vsock 10002) -> GO. `net_up` is
   accepted only after `seal`, once per jail. Offline jobs on a networked pool never open it.
@@ -82,9 +83,10 @@ warm restore (the helper is policy-free), so such a personality runs **cold**, w
 them. A pool therefore needs a personality carrying `fc_uplink=<its uplink>`; preflight `fc-net`
 WARNs when none routes warm, naming each that would not and why. When the helper lacks net/1 or
 the uplink, the tier starts OFFLINE (an ERROR; preflight `fc-jailer` WARNs) and egress runs cold.
-Admission is decided from the startup hello and RE-DECIDED at every base rebuild (a fresh hello;
-a failed one keeps the current admission), so a helper restart -- which forces the rebuild --
-that adds an `exit=`, drops the uplink or latches a pending identity takes effect without a
+Admission is decided from the startup hello and RE-DECIDED at every base rebuild from a fresh
+hello -- but only on a definite answer: a failed hello, or one whose identity is still pending,
+keeps the current admission. So a helper restart -- which forces the rebuild -- that adds an
+`exit=`, drops the uplink or (at a later rebuild) settles a pending identity takes effect without a
 dispatcher restart. A slot with no NIC, or a NIC on another uplink, is never claimed for egress.
 While `BLASTBOX_NET_CAPTURE` is on, every egress job runs **cold** (capture runs only on the
 cold path; `pki node-status` says so and preflight `fc-net` WARNs).
