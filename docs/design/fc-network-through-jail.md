@@ -422,9 +422,11 @@ D3 clock skew       warm jobs stay FAIL-CLOSED when the restore's clock is skewe
                     (deploy/firecracker/README.md)
 D4 pre-GO failures  an egress slot whose network cannot be brought up before any input is sent
                     (incapable slot, net_up refused, bad resolver config) is released unhealthy
-                    and the job requeued, deferred 5 s, 15 s, 45 s; the 4th such failure FAILs
-                    it ("network setup failed before GO"). The count lives on the Job (shared
-                    by every dispatcher). A guest refusing a VALID configuration convicts the
+                    and the job requeued, deferred 5 s, 15 s, 45 s; the 4th such failure in the
+                    job's LIFETIME FAILs it ("network setup failed before GO"), a good
+                    configuration in between not resetting it. The count lives on the Job
+                    (shared by every dispatcher); a node write can never lower it (the claim
+                    route clamps it). A guest refusing a VALID configuration convicts the
                     base at most once per job; a replaced gateway (uplink_replaced) is stale
                     and spends no budget; nothing else is a worker fault (DQ1). claim() hands
                     egress jobs a network-capable slot

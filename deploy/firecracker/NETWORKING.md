@@ -93,7 +93,8 @@ cold path; `pki node-status` says so and preflight `fc-net` WARNs).
 
 A network setup failure before GO (no capable slot, the gateway netns replaced, `net_up`
 refused) sends no input: the job is REQUEUED (deferred 5 s, 15 s, 45 s) and the slot recycled; a
-4th failure FAILs the job ("network setup failed before GO"). A guest refusing a valid
+4th such failure in the job's LIFETIME FAILs it ("network setup failed before GO") -- a good
+configuration in between does not reset the count, on any store. A guest refusing a valid
 configuration convicts the base at most once per job; nothing else (a timeout, the helper, the
 gateway, operator config) does. Personalities the guest would refuse (policy name, exit,
 resolvers -- one shared validator, whitespace-separated `dns=` as on the cold path) never route
