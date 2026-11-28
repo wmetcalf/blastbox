@@ -275,8 +275,9 @@ The fc-netd ledger code stays on its branch and is not landed.
     per-jail `status.net` matcher (none was built); the net/1 advice for unjailed hosts lives in
     preflight `fc-net` ("needs the jail helper with net/1"), not in `would_use`/`blockers_for`.
 - **Preflight `fc-jailer`**: PASS output lists the features and uplinks. A pool configured for
-  networked FC (`BLASTBOX_FC_NET_UPLINK` set) fails if hello lacks `net/1` or does not list that
-  uplink.
+  networked FC (`BLASTBOX_FC_NET_UPLINK` set) WARNs if hello lacks `net/1` or does not list that
+  uplink -- the dispatcher then starts the FC tier offline and egress runs cold (AG3) -- and FAILs
+  an invalid uplink list or a listed uplink with a definite helper error.
 - **Preflight `sandbox-confinement`**: judges both profile variants. The tun-allowing variant
   must still contain every `deny network *`, `deny capability` and `deny mount` line, and a test
   diffs the two rendered profiles, asserting that the only difference is the tun line.
@@ -371,7 +372,9 @@ The fc-netd ledger code stays on its branch and is not landed.
   - Build blastbox from the PR 5 head and deploy the mail stack (email-render, email-convert,
     ics-ics-baby) with `BLASTBOX_FC_JAILER=on`.
   - Add a `mailtor` uplink: tor gateway container netns at `/run/netns/bbgw-mailtor`.
-  - Run `fc_network_dispatch_smoke.py` through the real dispatcher.
+  - Run `scripts/fc_network_dispatch_smoke.py` (8089a918's, ported to the jailed path:
+    `fc_net_uplink`, `BLASTBOX_FC_JAILER=on`) through the real dispatcher, and confirm `eth0`
+    exists at `/init` time on the networked base (AM3).
   - Render a controlled external-image email. Verify the exit IP via Tor, the PNG hash, and
     the Safety Label evidence.
   - Stop the tor gateway and confirm the job fails closed, with no direct, DNS or IPv6 egress.
@@ -396,9 +399,14 @@ The fc-netd ledger code stays on its branch and is not landed.
 ## Decisions after the multi-model review (marla round 1)
 
 ```text
-D1 host addresses   blackholed too: every IPv4 address on the host's interfaces (/32 each,
-                    re-read at every networked spawn and net_up -- DQ2; a failed read refuses
-                    only that op), plus 198.18.0.0/15 and 240.0.0.0/4, next to the pools,
+D1 host addresses   blackholed too: every `local` and `broadcast` route in ANY of the host's
+                    routing tables (interface addresses, subnet broadcasts, lo prefixes, AnyIP;
+                    an allow overlapping one is skipped, only a /32 broadcast inside an allow
+                    leaves it routed), plus 168.63.129.16, re-read at every networked spawn and
+                    net_up -- DQ2; a failed read refuses only that op. A /0 such route in table
+                    local, main or default refuses EVERY networked jail ("host treats every
+                    destination as local"; a /0 in a numbered table, TPROXY, is skipped with a
+                    warning). Plus 198.18.0.0/15 and 240.0.0.0/4, next to the pools,
                     link-local, loopback, 0/8, CGNAT, multicast and RFC1918; the host routes
                     are re-checked against the pools at every networked spawn the same way
 D2 NIC rate limit   NOT in this series -- follow-up: a per-guest Firecracker rx/tx token bucket
@@ -408,9 +416,10 @@ D3 clock skew       warm jobs stay FAIL-CLOSED when the restore's clock is skewe
                     has no root clock service (silent skew is the RedTusk outage class); the
                     rootfs stamp records "clock-sync" and preflight fc-guest FAILs a warm image
                     whose service file or /init is absent, PASSes one whose /init is a known
-                    blastbox init (sha256 in KNOWN_CLOCK_INITS), and WARNs otherwise. Remaining choice for Will: the service cannot be made reachable
-                    without the image's own init (it must run as root before the drop), so a
-                    vendored init must be updated -- or the policy relaxed to log-and-run
+                    blastbox init (sha256 in KNOWN_CLOCK_INITS), and WARNs otherwise. Decided
+                    (marla full3, delegated): fail-closed; the clock service (sync_clock.py,
+                    started by the shipped init) is an engine prerequisite for warm jobs
+                    (deploy/firecracker/README.md)
 D4 pre-GO failures  an egress slot whose network cannot be brought up before any input is sent
                     (incapable slot, net_up refused, bad resolver config) is released unhealthy
                     and the job requeued, deferred 5 s, 15 s, 45 s; the 4th such failure FAILs

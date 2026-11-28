@@ -326,6 +326,7 @@ def _read_tree_file(tree: Path, rel: str, cap: int) -> "bytes | None":
 KNOWN_CLOCK_INITS = frozenset({
     "2b260d9add59bf29a6f184e999836b6286ed061dda9c68c9caf750fb450e1355",
     "a522025fc18ef79b85f13e19ec21e32ef6756ea9565a58ba2e032d213e0f106a",   # + guest network helper
+    "3283d5bcef82afa0a581bbf654dea9d2c7c588acd96d47e65b544f07684f1aa3",   # + helper only with eth0 (AM3/AM4)
 })
 
 

@@ -460,8 +460,10 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
   checks that the uplink's `/run/netns` entry is bound, a live process holds it, a `proxy-only`
   gateway does not forward, and no `bbu*` peer is orphaned. It also READS `iptables-save`,
   `ip6tables-save` and `nft list ruleset` and fails if the host firewall holds any blastbox FC object
-  (`bbu<11 hex>`, fc-netd's `bfc<11 hex>` taps and `BFCN_`/`BFCI_`/`BFCF_`/`BBVM_` chains). Only the pool's `BLASTBOX_FC_NET_UPLINK` gates; personalities naming another uplink are reported as running cold. The `sandbox-confinement` profile check is a self-test of the per-jail profile TEMPLATE in the dispatcher's blastbox package; it does not read the installed helper's loaded profiles (AppArmor exposes them only compiled). `fc-jailer` fails a networked pool whose helper lacks net/1 or
-  does not offer its uplink.
+  (`bbu<11 hex>`, fc-netd's `bfc<11 hex>` taps and `BFCN_`/`BFCI_`/`BFCF_`/`BBVM_` chains). Only the pool's `BLASTBOX_FC_NET_UPLINK` gates; personalities naming another uplink are reported as running cold. The `sandbox-confinement` profile check is a self-test of the per-jail profile TEMPLATE in the dispatcher's blastbox package; it does not read the installed helper's loaded profiles (AppArmor exposes them only compiled). `fc-jailer` WARNs on a networked pool whose helper lacks
+  net/1 or does not offer its uplink ("the FC tier starts offline; egress runs cold"), as the
+  dispatcher starts the tier offline; it FAILs an invalid `BLASTBOX_FC_NET_UPLINK` and a listed
+  uplink the helper reports a definite error for (e.g. "host treats every destination as local").
 
 Removal: `sudo systemctl disable --now blastbox-fc-jail-helper && sudo rm
 /etc/systemd/system/blastbox-fc-jail-helper.service && sudo rm -r /usr/local/libexec/blastbox

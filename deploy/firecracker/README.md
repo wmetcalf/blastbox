@@ -72,3 +72,22 @@ that ships `/opt/blastbox/sync_clock.py`; preflight FAILs a warm image missing e
 custom or hand-edited init is not judged: preflight WARNs. **Editing this `init` means adding its
 digest to `KNOWN_CLOCK_INITS`** (a test fails until you do); keep old digests while images built
 from them may still be deployed.
+
+**Engine prerequisite (D3, decided fail-closed).** An engine image that ships its own `/init`
+must start `/opt/blastbox/sync_clock.py` from it as root before the privilege drop, and COPY the
+file. Otherwise, once its blastbox wheel includes this release, every warm restore skewed by more
+than 1 s is refused (fail-closed). Vendoring `deploy/firecracker/init` byte-identical (its digest
+is in `KNOWN_CLOCK_INITS`) is what makes preflight PASS. Owner actions:
+- **pdf-titan-arum** (a warm snapshot tier), before bumping `blastbox==0.1.17`
+  (`Dockerfile.titanarum-cold-worker`, `-host`) past this release: re-vendor
+  `deploy/firecracker/init` byte-identical and vendor `sync_clock.py`; add
+  `COPY deploy/firecracker/sync_clock.py /opt/blastbox/sync_clock.py` to `Dockerfile.titanarum`;
+  re-vendor `build-rootfs.sh` so the rootfs is stamped (preflight PASS, not WARN). No iproute2:
+  the engine is `network = ["none"]`.
+- **Loadout recovery FC images** (`deploy/recovery/cpu/Dockerfile.fc`), when Loadout's blastbox
+  checkout moves past this release: add
+  `COPY blastbox/deploy/firecracker/sync_clock.py /opt/blastbox/sync_clock.py` and list it in
+  `requires` in `blastbox-images.toml`. Its `sed` on `/init` makes the digest unknown (preflight
+  WARNs); a `/usr/local/bin/python3` wrapper, as in `Dockerfile.redtusk`, keeps `/init`
+  byte-identical.
+- ClippyShot, RedTusk and the mail engines already ship `sync_clock.py`.
