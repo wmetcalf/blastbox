@@ -1106,9 +1106,10 @@ the run's non-empty `net_filters` only on a report for that nonce (read without 
 symlinks, owner root or the dispatcher, not group/other-writable, ≤ 4 KiB). Every older netd
 (0.1.52 and before; v0.1.16 even ignores the filter labels) writes none, so its runs' receipts
 omit `net_filters` and log `no filter report from netd`. netd reports only for a worker
-whose netns, when it installed the guard, had **no route out** (every route in every table,
+whose netns, when it installed the guard, had **only `lo` and `eth0`** (`ip -j link show`; any
+other device means something already wired it), **no route out** (every route in every table,
 `ip -j -4|-6 route show table all`, is local/broadcast/anycast/multicast or link/host scope
-without a gateway; a v6 route inside fe80::/10 counts as on-link), **only the stock policy
+without a gateway, and on `lo` or `eth0`; a v6 route inside fe80::/10 counts as on-link), **only the stock policy
 rules** (`ip -j rule show`: 0 local, 32766 main, 32767 default), and **pristine OUTPUT chains**
 (`iptables -S OUTPUT` and `ip6tables -S OUTPUT` show only the policy line). On a host without
 IPv6 (the v6 route listing answers "Operation not supported" / "Address family not supported by

@@ -256,6 +256,15 @@ class CaptureDaemon:
         if probe is None:
             return "no netns probe seam"
         try:
+            # Only the container's own interfaces. A tun/wg/any other device at guard time
+            # means something already wired this netns: fail closed.
+            rc, out, _err = probe(pid, ["ip", "-j", "link", "show"])
+            links = _json_list(rc, out)
+            if links is None:
+                return f"ip link listing failed or did not parse (rc {rc})"
+            extra = sorted({str(ln["ifname"]) for ln in links} - _NETNS_IFACES)
+            if extra:
+                return f"the netns has interfaces beyond lo/eth0 ({', '.join(extra)[:80]})"
             for fam in ("-4", "-6"):
                 rc, out, err = probe(pid, ["ip", "-j", fam, "route", "show", "table", "all"])
                 if fam == "-6" and _v6_unsupported(rc, err):
@@ -755,6 +764,8 @@ _STOCK_RULES = {"-4": {(0, "local"), (32766, "main"), (32767, "default")},
                 "-6": {(0, "local"), (32766, "main"), (32767, "default")}}
 _REQUIRED_RULES = {(0, "local"), (32766, "main")}
 _V6_LINK_LOCAL = ipaddress.IPv6Network("fe80::/10")
+#: The only interfaces a worker netns on an --internal bridge has before netd wires it.
+_NETNS_IFACES = frozenset({"lo", "eth0"})
 
 
 def _json_list(rc: int, out: str) -> "list[dict[str, Any]] | None":
@@ -771,7 +782,11 @@ def _json_list(rc: int, out: str) -> "list[dict[str, Any]] | None":
 
 
 def _route_stays_local(route: "dict[str, Any]", fam: str) -> bool:
-    """Whether one listed route can only deliver on the host or on-link (never a route out)."""
+    """Whether one listed route can only deliver on the host or on the container's own link
+    (never a route out). Every acceptable route must be on lo or eth0: a link-scope route out of
+    any other device (a tunnel) is a route out."""
+    if route.get("dev") not in _NETNS_IFACES:
+        return False
     if route.get("type") in _LOCAL_ROUTE_TYPES:
         return True
     if route.get("type") not in (None, "unicast"):

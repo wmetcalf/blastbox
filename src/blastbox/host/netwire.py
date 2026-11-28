@@ -329,13 +329,25 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
     # file and the rename happen inside the final directory fd.
     fds: list[int] = []
     try:
-        fds.append(os.open(job_root, _DIR_FLAGS))     # the job root itself: no symlink either
+        # The job root is operator config (the dispatcher and capture follow it too): resolved
+        # once; only what lies BELOW it must never be a link.
+        fds.append(os.open(os.path.realpath(job_root), _DIR_FLAGS))
         for name in (job_id, "netd"):
+            created = False
             try:
                 os.mkdir(name, 0o755, dir_fd=fds[-1])
+                created = True
             except FileExistsError:
                 pass
-            fds.append(os.open(name, _DIR_FLAGS, dir_fd=fds[-1]))
+            fd = os.open(name, _DIR_FLAGS, dir_fd=fds[-1])
+            parent = os.fstat(fds[-1])
+            fds.append(fd)
+            # The netd unit runs UMask=0077: a root-owned 0700 dir would lock a non-root
+            # dispatcher out of the report and out of cleaning its job dir. netd/ always, the job
+            # dir only when netd itself created it: owned like its parent, 0755.
+            if created or name == "netd":
+                _fchown(fd, parent.st_uid, parent.st_gid)
+                os.fchmod(fd, 0o755)
         dfd = fds[-1]
         # A RANDOM temp name, created O_EXCL: netd is root, and a link planted at a predictable
         # name would make it truncate and overwrite the link's target. Bounded retries.
@@ -375,6 +387,8 @@ def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+#: A seam for the ownership fix-up (a non-root test cannot chown to someone else).
+_fchown = os.fchown
 _TEMP_TRIES = 8
 
 
@@ -389,7 +403,7 @@ def read_filter_report(job_root: str, job_id: str, nonce: str) -> bool:
     # (the same discipline as the writer): a symlinked job or netd dir is not netd's report.
     dirs: list[int] = []
     try:
-        dirs.append(os.open(job_root, _DIR_FLAGS))
+        dirs.append(os.open(os.path.realpath(job_root), _DIR_FLAGS))   # trusted config root
         for name in (job_id, "netd"):
             dirs.append(os.open(name, _DIR_FLAGS, dir_fd=dirs[-1]))
         fd = os.open(FILTER_REPORT_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK

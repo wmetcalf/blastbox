@@ -70,12 +70,15 @@ class FakeNetns:
     def __init__(self, *, v4_route=False, v6_route=False, out4=(), out6=(), probe_rc=None,
                  probe_raises=False, fail_guard=False, v6_disabled=False, ip6t_missing=False,
                  s_override=None, v6_route_answer=None, extra_v4=(), extra_v6=(),
-                 rules4=None, rules6=None, json_override=None):
+                 rules4=None, rules6=None, json_override=None, extra_links=()):
         self.v4_route, self.v6_route = v4_route, v6_route
         self.extra = {"-4": list(extra_v4), "-6": list(extra_v6)}
         self.rules = {"-4": RULES_V4 if rules4 is None else rules4,
                       "-6": RULES_V6 if rules6 is None else rules6}
         self.json_override = json_override or {}      # argv tuple -> (rc, stdout, stderr)
+        self.links = [{"ifindex": 1, "ifname": "lo", "flags": ["LOOPBACK", "UP", "LOWER_UP"]},
+                      {"ifindex": 2, "ifname": "eth0", "flags": ["BROADCAST", "UP", "LOWER_UP"],
+                       "link_index": 7}] + list(extra_links)
         # A host booted with ipv6.disable=1 (no AF_INET6), and one without the ip6tables module
         # or filter table (a v4-only host): iproute2 / iptables' exact answers.
         self.v6_disabled, self.ip6t_missing = v6_disabled, ip6t_missing
@@ -119,6 +122,8 @@ class FakeNetns:
             if (self.v4_route if fam == "-4" else self.v6_route):
                 routes.append(DEFAULT_V4 if fam == "-4" else DEFAULT_V6)
             return 0, json.dumps(routes), ""
+        if cmd == ["ip", "-j", "link", "show"]:
+            return 0, json.dumps(self.links), ""
         if cmd[:3] in (["ip", "-j", "-4"], ["ip", "-j", "-6"]) and cmd[3:] == ["rule", "show"]:
             return 0, json.dumps(self.rules[cmd[2]]), ""
         if cmd[:1] in (["iptables"], ["ip6tables"]) and cmd[1:] == ["-S", "OUTPUT"]:
@@ -347,13 +352,19 @@ def test_a_failed_v4_route_listing_is_not_proof_of_no_route(tmp_path):
     assert not os.path.exists(netwire.filter_report_path(str(tmp_path), "W1"))
 
 
-def test_the_writer_never_follows_a_symlinked_job_root(tmp_path):
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_a_symlinked_job_root_is_trusted_config_and_round_trips(tmp_path, suffix):
+    """BLASTBOX_JOB_ROOT is operator config (the dispatcher and capture both follow it): it is
+    resolved once (realpath) on both sides, and only what lies BELOW it must not be a link."""
     real = tmp_path / "real"
     real.mkdir()
     (tmp_path / "root").symlink_to(real)
     labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
-    assert netwire.write_filter_report(str(tmp_path / "root"), labels) is False
-    assert list(real.iterdir()) == []
+    root = str(tmp_path / "root") + suffix
+    assert netwire.write_filter_report(root, labels) is True
+    assert (real / "W1" / "netd" / netwire.FILTER_REPORT_NAME).is_file()
+    assert netwire.read_filter_report(root, "W1", NONCE) is True
+    assert netwire.read_filter_report(str(real), "W1", NONCE) is True
 
 
 @pytest.mark.parametrize("fail", ["write", "replace"])
@@ -469,6 +480,18 @@ ROUTE_PROSECUTION = {
     "v4-zero-slash-zero-dev": dict(extra_v4=[{"dst": "0.0.0.0/0", "dev": "tun0",
                                               "scope": "link", "flags": []}]),
     "v6-default-dev": dict(extra_v6=[{"dst": "default", "dev": "tun0", "flags": []}]),
+    # a link-scope, gateway-less route out of ANOTHER device (a tunnel): not the bridge
+    "v4-link-scope-other-dev": dict(extra_v4=[{"dst": "10.0.0.0/8", "dev": "tun0",
+                                               "scope": "link", "flags": []}]),
+    "v4-default-onlink-eth0": dict(extra_v4=[{"dst": "default", "dev": "eth0", "scope": "link",
+                                              "flags": []}]),
+    "v4-local-other-dev": dict(extra_v4=[{"type": "local", "dst": "10.8.0.2", "table": "local",
+                                          "dev": "wg0", "scope": "host", "flags": []}]),
+    "v6-onlink-other-dev": dict(extra_v6=[{"dst": "fe80::/64", "dev": "wg0", "flags": []}]),
+    "route-without-dev": dict(extra_v4=[{"dst": "10.0.0.0/8", "scope": "link", "flags": []}]),
+    # an interface beyond lo and eth0 at guard time: something already wired this netns
+    "extra-tun-link": dict(extra_links=[{"ifindex": 3, "ifname": "tun0", "flags": ["UP"]}]),
+    "extra-wg-link-down": dict(extra_links=[{"ifindex": 3, "ifname": "wg0", "flags": []}]),
     "v4-extra-rule": dict(rules4=RULES_V4 + [{"priority": 100, "src": "all", "table": "100"}]),
     "v4-rule-selector": dict(rules4=[{"priority": 0, "src": "all", "table": "local"},
                                      {"priority": 32766, "src": "10.0.0.0", "srclen": 8,
@@ -495,8 +518,12 @@ def test_any_route_out_or_policy_rule_withholds_the_report(tmp_path, kw):
     (("ip", "-j", "-4", "rule", "show"), (0, "garbage", "")),
     (("ip", "-j", "-4", "rule", "show"), (1, "[]", "err")),
     (("ip", "-j", "-6", "rule", "show"), (0, "[1]", "")),
+    (("ip", "-j", "link", "show"), (1, "", "err")),
+    (("ip", "-j", "link", "show"), (0, "nope", "")),
+    (("ip", "-j", "link", "show"), (0, '[{"ifindex": 1}]', "")),
 ], ids=["v4-routes-not-json", "v4-routes-not-a-list", "v4-routes-rc1", "v6-routes-broken",
-        "v4-rules-garbage", "v4-rules-rc1", "v6-rules-not-objects"])
+        "v4-rules-garbage", "v4-rules-rc1", "v6-rules-not-objects", "links-rc1",
+        "links-not-json", "links-no-ifname"])
 def test_an_unparseable_or_failed_listing_withholds_the_report(tmp_path, cmd, answer):
     d = _daemon(tmp_path, _inspect(), netns=FakeNetns(json_override={cmd: answer}))
     assert d._report_blocker(4242) != ""
@@ -569,11 +596,66 @@ def test_the_reader_never_follows_a_symlinked_job_or_netd_dir(tmp_path, where):
     assert netwire.read_filter_report(str(root), "W1", NONCE) is False
 
 
-def test_the_reader_never_follows_a_symlinked_job_root(tmp_path):
-    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
-    real = tmp_path / "real"
+@pytest.mark.parametrize("where", ["job", "netd"])
+def test_below_a_symlinked_job_root_a_link_is_still_refused(tmp_path, where):
+    real, outside = tmp_path / "real", tmp_path / "outside"
     real.mkdir()
-    assert netwire.write_filter_report(str(real), labels)
+    (outside / "netd").mkdir(parents=True)
     (tmp_path / "root").symlink_to(real)
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    if where == "job":
+        (real / "W1").symlink_to(outside)
+    else:
+        (real / "W1").mkdir()
+        (real / "W1" / "netd").symlink_to(outside / "netd")
+    assert netwire.write_filter_report(str(tmp_path / "root"), labels) is False
+    assert list((outside / "netd").iterdir()) == []
     assert netwire.read_filter_report(str(tmp_path / "root"), "W1", NONCE) is False
-    assert netwire.read_filter_report(str(real), "W1", NONCE) is True
+
+
+def test_under_umask_0077_the_created_dirs_are_0755_and_owned_by_the_job_dirs_owner(
+        tmp_path, monkeypatch):
+    """The netd unit runs UMask=0077: a root-owned 0700 netd/ dir would lock a non-root
+    dispatcher out of the report and out of cleaning the job dir. netd/ is chowned to the
+    <job_id> dir's owner and chmod 0755; <job_id> likewise (to the job root's owner) only when
+    netd itself created it. The report stays 0644, owned by netd (root)."""
+    calls: list[tuple] = []
+    real_fchown = netwire._fchown
+    monkeypatch.setattr(netwire, "_fchown", lambda fd, uid, gid: (
+        calls.append((os.fstat(fd).st_ino, uid, gid)), real_fchown(fd, uid, gid)))
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    old = os.umask(0o077)
+    try:
+        (tmp_path / "W1").mkdir()                  # the dispatcher's job dir
+        assert netwire.write_filter_report(str(tmp_path), labels) is True
+        assert netwire.write_filter_report(str(tmp_path / "fresh"), labels) is False
+        (tmp_path / "fresh").mkdir()
+        assert netwire.write_filter_report(str(tmp_path / "fresh"), labels) is True
+    finally:
+        os.umask(old)
+    job, netd = tmp_path / "W1", tmp_path / "W1" / "netd"
+    assert (netd.stat().st_mode & 0o777) == 0o755
+    assert (netd.stat().st_ino, job.stat().st_uid, job.stat().st_gid) in calls
+    assert not any(c[0] == job.stat().st_ino for c in calls)      # not created by netd
+    fjob, fnetd = tmp_path / "fresh" / "W1", tmp_path / "fresh" / "W1" / "netd"
+    assert (fjob.stat().st_mode & 0o777) == 0o755 and (fnetd.stat().st_mode & 0o777) == 0o755
+    root = (tmp_path / "fresh").stat()
+    assert (fjob.stat().st_ino, root.st_uid, root.st_gid) in calls
+    rep = netd / netwire.FILTER_REPORT_NAME
+    assert (rep.stat().st_mode & 0o777) == 0o644
+    assert netwire.read_filter_report(str(tmp_path), "W1", NONCE) is True
+
+
+def test_a_pre_existing_0700_netd_dir_is_fixed_up(tmp_path, monkeypatch):
+    """An older netd (or an earlier attempt under UMask=0077) left netd/ root-owned 0700:
+    the next report re-owns and re-modes it, so the dispatcher is never locked out."""
+    calls: list[tuple] = []
+    real_fchown = netwire._fchown
+    monkeypatch.setattr(netwire, "_fchown", lambda fd, uid, gid: (
+        calls.append(os.fstat(fd).st_ino), real_fchown(fd, uid, gid)))
+    netd = tmp_path / "W1" / "netd"
+    netd.mkdir(parents=True)
+    os.chmod(netd, 0o700)
+    labels = {"blastbox.job_id": "W1", netwire.FILTER_REPORT_LABEL: NONCE}
+    assert netwire.write_filter_report(str(tmp_path), labels) is True
+    assert (netd.stat().st_mode & 0o777) == 0o755 and netd.stat().st_ino in calls

@@ -1146,6 +1146,12 @@ Run netd as **the same user (or group) that owns the job tree** (or share a grou
 so the dispatcher can later `rmtree` the root-created `<job>/capture/` — otherwise a non-root
 dispatcher can't remove netd's root-owned capture dir on job retention.
 
+The filter report (`<job>/netd/filters.json`, see CONFIGURATION.md "Minimum netd for attested
+filters") does not need that: netd chowns the `netd/` dir it creates to the job dir's owner and
+chmods it 0755 (the job dir too, only if netd had to create it), so even under the unit's
+`UMask=0077` a non-root dispatcher can read the report and remove the dir. The report itself is
+0644, owned by netd; the dispatcher accepts a report owned by root or by itself.
+
 The unit runs the `blastbox-netd` console script and reads its config from `/etc/blastbox/netd.env`
 (`BLASTBOX_JOB_ROOT` + the `BLASTBOX_NETD_*` knobs; each tier is inert until its gateway/proxy is
 set). netd genuinely needs privilege (docker socket, `nsenter` into worker netns, route/iptables/tun
