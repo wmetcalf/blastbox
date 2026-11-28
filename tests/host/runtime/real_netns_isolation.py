@@ -137,6 +137,24 @@ def main() -> int:
             _run(IP, "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", "local")
         if not helper._read_host_addresses()[0]:
             problems.append("the host read stayed refused after the /0 local route went")
+        # AK2: table default (253) is consulted only after main. With no default route in main
+        # a /0 local there makes every unrouted destination local: refused. Behind a default
+        # unicast route in main it is never reached: the host read (and so the jail) serves.
+        _run(IP, "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", "default")
+        try:
+            ok, why, _ = helper._read_host_addresses()
+            if ok or h.EVERYTHING_LOCAL not in why:
+                problems.append(f"local 0/0 in table default with no main default served: {why}")
+            _run(IP, "route", "add", "default", "dev", "bbt-h0")
+            try:
+                ok, why, _ = helper._read_host_addresses()
+                if not ok:
+                    problems.append(f"local 0/0 in table default behind a main default was "
+                                    f"refused: {why}")
+            finally:
+                _run(IP, "route", "del", "default", "dev", "bbt-h0")
+        finally:
+            _run(IP, "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", "default")
         fwd = _run(IP, "netns", "exec", jns, SYSCTL, "-n", "net.ipv4.ip_forward").stdout.strip()
         if fwd != b"1":
             problems.append(f"ip_forward after net_up is {fwd!r}, not 1")

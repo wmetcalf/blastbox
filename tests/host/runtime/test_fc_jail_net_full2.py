@@ -282,3 +282,64 @@ def test_a_default_local_route_in_a_consulted_table_fails_closed(tmp_path, table
         for j in list(e.helper._jails.values()):
             j.proc.kill()
             j.proc.wait(5)
+
+
+# --------------------------------------------------------------------------- marla round 19
+_MAIN_DEFAULT = {"type": "unicast", "dst": "default", "gateway": "10.20.0.1", "dev": "eth0"}
+
+
+@pytest.mark.parametrize("dst_table", [("default", "default"), ("0.0.0.0/0", "253")])
+def test_a_default_table_catch_all_behind_a_main_default_route_is_skipped(tmp_path, caplog,
+                                                                         dst_table):
+    """AK2: table 253 is consulted only after main (rule 32767); with a default unicast route
+    in main no destination ever reaches it, so its /0 local route is skipped, not refused."""
+    dst, table = dst_table
+    e = _mk(tmp_path, 12)
+    e.fake.host_local = [*HOST_LOCAL, _MAIN_DEFAULT,
+                         {"type": "local", "dst": dst, "dev": "lo", "table": table}]
+    try:
+        with caplog.at_level("WARNING"):
+            assert e.helper.read_host_addresses() is True
+        assert "fc_jail.host_local_skipped" in caplog.text
+        jail = _up_jail(e)
+        assert _route(e.fake, f"bbfcj-{JID}", "8.8.8.8") == "default"
+        assert "0.0.0.0/0" not in jail.net_holes
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+@pytest.mark.parametrize("table", ["local", "255", None, "254"])
+def test_a_main_default_route_never_excuses_local_or_main(tmp_path, table):
+    e = _mk(tmp_path, 13)
+    ent = {"type": "local", "dst": "default", "dev": "lo"}
+    if table is not None:
+        ent["table"] = table
+    e.fake.host_local = [*HOST_LOCAL, _MAIN_DEFAULT, ent]
+    assert e.helper.read_host_addresses() is False
+
+
+def test_everything_local_is_a_definite_hello_error(tmp_path):
+    """AK1: never labelled transient -- preflight judges the uplink down on it."""
+    e = _mk(tmp_path, 14)
+    e.fake.host_local = [*HOST_LOCAL, {"type": "local", "dst": "default", "dev": "lo",
+                                       "table": "local"}]
+    e.helper.read_host_addresses()
+    hello, _ = e.helper.op_hello(e.owner, {"op": "hello"}, [])
+    err = hello["uplinks"][UPLINK]["error"]
+    assert err == _EVERYTHING_LOCAL and not err.startswith("transient:")
+
+
+def test_a_failed_host_read_is_still_a_transient_hello_error(tmp_path):
+    e = _mk(tmp_path, 15)
+    real = e.fake.run
+
+    def run(argv, **kw):
+        if "type" in argv and "-n" not in argv:
+            raise subprocess.TimeoutExpired(argv, 10)
+        return real(argv, **kw)
+    e.helper._run = run
+    e.helper.read_host_addresses()
+    hello, _ = e.helper.op_hello(e.owner, {"op": "hello"}, [])
+    assert hello["uplinks"][UPLINK]["error"].startswith("transient:")
