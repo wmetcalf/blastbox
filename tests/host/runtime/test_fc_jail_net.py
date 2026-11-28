@@ -103,8 +103,9 @@ class FakeNet:
         if a[1:3] == ["-j", "-4"]:
             if "addr" in a:
                 return 0, json.dumps(self.host_addrs).encode()
-            if a[-2:] == ["table", "local"]:
-                return 0, json.dumps(self.host_local).encode()
+            if a[-2] == "type":
+                return 0, json.dumps([e for e in self.host_local
+                                      if e.get("type") == a[-1]]).encode()
             return 0, json.dumps(self.host_routes).encode()
         assert a[1] == "-n", a
         ns, rest = a[2], a[3:]

@@ -495,8 +495,8 @@ SYSCTL_SETTING_RE = re.compile(r"net\.ipv[46]\.(conf\.(all|default|tap0|up0)\.)?
 #: pools: the other jails). Sibling, host and metadata isolation is therefore the helper's
 #: guarantee, whatever the gateway image does: link-local/metadata (and Azure's WireServer,
 #: 168.63.129.16, which is not link-local), loopback, "this network", CGNAT, multicast and
-#: RFC1918 (a gateway's docker bridge reaches host services). Every local and broadcast
-#: destination of the host's local routing table is blackholed too (see _jail_blackholes). The
+#: RFC1918 (a gateway's docker bridge reaches host services). Every ``local`` and ``broadcast``
+#: route in any of the host's routing tables is blackholed too (see _jail_blackholes). The
 #: connected /30 and /31 are more specific, so the jail's own lease still works; an uplink may
 #: route EXACT RFC1918 prefixes to its gateway (--uplink ...,allow=), root config only.
 JAIL_BLACKHOLES = ("169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "100.64.0.0/10",
@@ -510,7 +510,7 @@ NET_ARGV_CONSTANTS = frozenset({
     "-n", "-q", "-w", "-o", "-j", "-4", "netns", "exec", "del", "tuntap", "add", "dev",
     "mode", "tap", "user", "group", "link", "type", "veth", "peer", "name", "addr", "route",
     "via", "onlink", "default", "set", "up", "down", "show", "blackhole", "table", "all",
-    "local",
+    "local", "broadcast",
     TAP_NAME, UP_NAME,
 })
 
@@ -862,7 +862,7 @@ def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]",
         if prefix in out or (prefix in _RFC1918_BLACKHOLES and prefix in allow):
             continue
         out.append(prefix)
-    # Every local and broadcast destination of the host's local routing table (interface
+    # Every ``local`` and ``broadcast`` route in any of the host's routing tables (interface
     # addresses, subnet broadcasts, lo prefixes, AnyIP routes), re-read at startup, spawn and
     # net_up: an allow never overlaps one (effective_allow), so a gateway that NATs out can
     # never hand the guest a host-bound service.
@@ -924,7 +924,7 @@ def net_up_argvs(cfg: "HelperConfig", ns: str, lease: NetLease, *,
 
 
 class HostBroadcast(str):
-    """A ``broadcast`` entry of the host's local table (a /32): blackholed like every host
+    """A /32 ``broadcast`` route of the host (any table): blackholed like every host
     prefix, but an allow that merely CONTAINS it stays routed -- the /32 blackhole exists before
     any allow route and wins by LPM (AG2)."""
 
@@ -1670,7 +1670,7 @@ class Helper:
 
     def read_host_addresses(self) -> bool:
         """The host's own IPv4 destinations -- interface addresses (/32) and every local and
-        broadcast entry of its local routing table -- blackholed in every networked jail. False when
+        broadcast route in any of its routing tables -- blackholed in every networked jail. False when
         they could not be read: the CURRENT op is refused, and the error (``_host_addrs_err``)
         clears on the next good read -- a transient failure never latches (S2)."""
         return self._read_host_addresses()[0]
@@ -1707,12 +1707,17 @@ class Helper:
                         addr = ipaddress.IPv4Address(local)
                         if not addr.is_loopback:
                             found.append(f"{addr}/32")
-                # AG2: what the kernel delivers locally is table local, not the interface list
-                # (subnet broadcasts, a whole lo prefix, AnyIP ``local P dev lo``). Same lock,
+                # AG2/AH2: what the kernel delivers locally is every ``local``/``broadcast``
+                # route in ANY table a policy rule consults (table local, main -- rule 32766 --
+                # or a numbered one), not the interface list. Read by TYPE so the dump is never
+                # the pool check's ``table all`` (each read names its own error, AB-S). Same lock,
                 # same refusal: a failed read publishes nothing.
-                proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "local"],
-                                 capture_output=True, check=True, timeout=10)
-                entries = json.loads((proc.stdout or b"[]").decode() or "[]")
+                entries: list[Any] = []
+                for rtype in ("local", "broadcast"):
+                    proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all",
+                                      "type", rtype], capture_output=True, check=True, timeout=10)
+                    got = json.loads((proc.stdout or b"[]").decode() or "[]")
+                    entries += got if isinstance(got, list) else []
                 bcast: list[str] = []
                 for ent in entries if isinstance(entries, list) else []:
                     kind = ent.get("type") if isinstance(ent, dict) else None
@@ -1722,7 +1727,10 @@ class Helper:
                     pfx = ipaddress.IPv4Network(dst)
                     if pfx.subnet_of(_LOOPBACK):
                         continue
-                    (bcast if kind == "broadcast" else found).append(str(pfx))
+                    # AH3: only a /32 broadcast is exempt from the overlap rule (its blackhole
+                    # beats any allow by LPM); a shorter one is matched like a local prefix.
+                    (bcast if kind == "broadcast" and pfx.prefixlen == 32
+                     else found).append(str(pfx))
             except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
                 why = str(exc) or type(exc).__name__
                 self._host_addrs_err = why

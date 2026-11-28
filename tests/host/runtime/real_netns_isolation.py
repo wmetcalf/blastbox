@@ -38,11 +38,13 @@ MUST_DROP = [("10.250.0.10", "sibling lease"), ("10.251.0.9", "sibling link"),
              ("10.20.1.15", "a host /32 inside an allow's block"),
              ("192.0.2.77", "a lo /24 (all local)"),
              ("198.51.100.7", "an AnyIP local route"),
-             ("10.40.200.1", "an AnyIP local SUPERNET of an allow")]
+             ("10.40.200.1", "an AnyIP local SUPERNET of an allow"),
+             ("198.51.99.5", "a local route in table main (AH2)"),
+             ("10.30.200.10", "an allow inside a /17 broadcast route (AH3)")]
 MUST_ROUTE = "8.8.8.8"         # positive control: the uplink's default route
 #: an allow's own target: routed to the gateway although its block holds a host broadcast
 ALLOW_TARGET = "10.20.200.10"
-ALLOW = ("10.20.128.0/17", "10.40.128.0/17")
+ALLOW = ("10.20.128.0/17", "10.40.128.0/17", "10.30.200.0/24")
 #: (argv) shaping the probe's own netns as the host
 HOST_SETUP = [
     ("link", "set", "lo", "up"),
@@ -54,6 +56,10 @@ HOST_SETUP = [
     ("link", "set", "bbt-h1", "up"),
     ("route", "add", "local", "198.51.100.0/24", "dev", "lo"),
     ("route", "add", "local", "10.40.0.0/16", "dev", "lo"),
+    # AH2: rule 32766 consults main for every packet -- a local route there is local delivery.
+    ("route", "add", "local", "198.51.99.0/24", "dev", "lo", "table", "main"),
+    # AH3: a broadcast route shorter than /32, with an allow inside it.
+    ("route", "add", "broadcast", "10.30.128.0/17", "dev", "bbt-h0", "table", "local"),
 ]
 
 

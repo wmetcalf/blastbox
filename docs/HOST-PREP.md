@@ -407,9 +407,9 @@ forwarding off until the dispatcher's `net_up` (accepted only after `seal`). In 
 adds only the peer's /31 address, brings it up, and adds the route to that jail's /30.
 
 - Before forwarding is turned on, every networked jail netns gets **blackhole routes** for both
-  lease pools (the other jails), every local and broadcast destination of the host's local routing
-  table (`ip -4 route show table local`: interface addresses, subnet broadcasts, lo prefixes, AnyIP
-  routes; 127/8 is blackholed whole), read with the address list at helper start and RE-READ at
+  lease pools (the other jails), every `local` and `broadcast` route in any of the host's routing
+  tables (`ip -4 route show table all type local|broadcast`: interface addresses, subnet broadcasts,
+  lo prefixes, AnyIP routes, in table local, main or a numbered table; 127/8 is blackholed whole), read with the address list at helper start and RE-READ at
   every spawn and net_up, so a DHCP or late docker-bridge address is
   covered for jails that reach net_up after it appears; an unreadable list refuses only that
   spawn/net_up and clears on the next good read; the unit orders the helper after
@@ -417,7 +417,8 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
   198.18/15, 240/4 and RFC1918: sibling,
   host and metadata isolation is the helper's guarantee, not the gateway image's. An uplink whose
   upstream is legitimately RFC1918 names EXACT prefixes with `allow=10.20.0.0/16+192.168.5.0/24`
-  (an allow overlapping a host address or a local-table `local` entry is skipped, with an error
+  (an allow overlapping a host address, a `local` route or a broadcast route shorter than /32 is
+  skipped, with an error
   naming it -- the host blackhole always wins; an allow that merely contains a host subnet
   broadcast stays routed, with that /32 blackholed; root config only; canonicalised; refused if it overlaps a lease pool in any way, or is not inside
   RFC1918); those are routed to its gateway. The pool and non-RFC1918 blackholes are never lifted.

@@ -30,7 +30,7 @@ def _route_reads(net, fail_first=0):
     calls = {"n": 0}
 
     def run(argv, **kw):
-        if "route" in argv and "all" in argv and "-n" not in argv:
+        if "route" in argv and "all" in argv and "-n" not in argv and "type" not in argv:
             calls["n"] += 1
             if calls["n"] <= fail_first:
                 raise subprocess.TimeoutExpired(argv, 10)

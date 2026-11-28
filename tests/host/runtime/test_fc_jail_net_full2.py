@@ -125,7 +125,7 @@ def test_a_failed_local_table_read_refuses_that_op_only(tmp_path):
         fails = {"n": 1}
 
         def run(argv, **kw):
-            if "local" in argv and "-n" not in argv and fails["n"]:
+            if "type" in argv and "-n" not in argv and fails["n"]:
                 fails["n"] -= 1
                 raise subprocess.TimeoutExpired(argv, 10)
             return real(argv, **kw)
@@ -146,12 +146,12 @@ def test_the_local_table_is_read_under_the_host_read_lock(tmp_path):
     real = e.fake.run
 
     def run(argv, **kw):
-        if "local" in argv and "-n" not in argv:
+        if "type" in argv and "-n" not in argv:
             held.append(e.helper._host_read_lock.locked())
         return real(argv, **kw)
     e.helper._run = run
     assert e.helper.read_host_addresses()
-    assert held == [True]
+    assert held == [True, True]                     # both typed reads (AH2)
 
 
 def test_azure_wireserver_is_blackholed_in_every_networked_jail(tmp_path):
@@ -162,6 +162,57 @@ def test_azure_wireserver_is_blackholed_in_every_networked_jail(tmp_path):
         jail = _up_jail(e)
         assert "168.63.129.16/32" in jail.net_holes
         assert _route(e.fake, f"bbfcj-{JID}", "168.63.129.16") == "blackhole"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+# --------------------------------------------------------------------------- marla round 16
+def test_local_routes_in_any_table_are_blackholed(tmp_path):
+    """AH2: rule 32766 consults table main for every packet, so a ``local`` route there (or in
+    a numbered table a fwmark rule consults) is delivered locally too."""
+    e = _mk(tmp_path, 6)
+    e.fake.host_local = [*HOST_LOCAL,
+                         {"type": "local", "dst": "198.51.99.0/24", "dev": "lo"},       # main
+                         {"type": "local", "dst": "203.0.114.0/24", "dev": "lo", "table": "100"}]
+    try:
+        jail = _up_jail(e)
+        assert "198.51.99.0/24" in jail.net_holes and "203.0.114.0/24" in jail.net_holes
+        assert _route(e.fake, f"bbfcj-{JID}", "198.51.99.5") == "blackhole"
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)
+
+
+def test_the_host_routes_are_read_by_type_across_every_table(tmp_path):
+    e = _mk(tmp_path, 7)
+    seen = []
+    real = e.fake.run
+
+    def run(argv, **kw):
+        if "-n" not in argv and "type" in argv:
+            seen.append(argv[-6:])
+        return real(argv, **kw)
+    e.helper._run = run
+    assert e.helper.read_host_addresses()
+    assert seen == [["route", "show", "table", "all", "type", "local"],
+                    ["route", "show", "table", "all", "type", "broadcast"]]
+
+
+def test_only_a_32_broadcast_is_exempt_from_the_overlap_rule(tmp_path, caplog):
+    """AH3: a /32 blackhole beats any allow by LPM; a shorter broadcast entry does not, so an
+    allow inside it would route over its blackhole to the host."""
+    e = _mk(tmp_path, 8, "10.30.200.0/24", "10.20.128.0/17")
+    e.fake.host_local = [*HOST_LOCAL,
+                         {"type": "broadcast", "dst": "10.30.128.0/17", "dev": "eth0"}]
+    try:
+        _up_jail(e)
+        ns = f"bbfcj-{JID}"
+        assert _route(e.fake, ns, "10.30.200.10") == "blackhole"
+        assert "10.30.200.0/24" in caplog.text
+        assert _route(e.fake, ns, "10.20.200.10") == "via"       # a /32 broadcast inside: kept
     finally:
         for j in list(e.helper._jails.values()):
             j.proc.kill()
