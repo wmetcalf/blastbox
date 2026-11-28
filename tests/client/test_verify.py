@@ -886,3 +886,22 @@ def test_a_mapping_nested_past_the_recursion_limit_is_malformed(key, pinned):
     doc["zz"] = _nested(sys.getrecursionlimit() + 100)
     with pytest.raises(v.ReceiptMalformed):
         _verify({"attestation": doc, "signature": "AAAA"}, pinned)
+
+
+@pytest.mark.parametrize("uplink", [
+    "![evidence](https://example.invalid/pixel)",   # markdown a consumer would render
+    "Mailtor", "1mailtor", "-mailtor", "mail_tor", "mail tor", "mailtor\n",
+    "a" * 17,                                        # past the helper's 16-char names
+])
+def test_a_net_up_uplink_outside_the_helpers_name_grammar_is_refused(key, pinned, uplink):
+    """net_up.uplink is the jail helper's uplink NAME, which it only ever takes from its
+    validated --uplink set (UPLINK_NAME_RE, [a-z][a-z0-9-]{0,15}). Anything else is not a
+    name the helper could have reported, so the receipt is malformed."""
+    with pytest.raises(v.ReceiptMalformed, match="net_up.uplink"):
+        _verify(_body(key, _doc(key, net=_NET, net_up={**_NET_UP, "uplink": uplink})), pinned)
+
+
+@pytest.mark.parametrize("uplink", ["m", "mailtor", "mail-tor-2", "a" + "b" * 15])
+def test_a_net_up_uplink_inside_the_grammar_verifies(key, pinned, uplink):
+    r = _verify(_body(key, _doc(key, net=_NET, net_up={**_NET_UP, "uplink": uplink})), pinned)
+    assert r.network is not None and r.network.net_up.uplink == uplink

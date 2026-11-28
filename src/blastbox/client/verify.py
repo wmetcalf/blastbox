@@ -125,6 +125,10 @@ _ERROR_BODY_MAX_BYTES = 4096
 _MAX_TIMESTAMP_MS = (1 << 63) - 1
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+#: The FC jail helper's uplink-name grammar (fc_jail_helper.UPLINK_NAME_RE): the only names its
+#: --uplink config accepts, so the only ones a net_up record can carry. Kept literal here: this
+#: module never imports the host stack.
+_UPLINK_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 _KEY_ID = re.compile(rf"[0-9a-f]{{{KEY_ID_HEX_LEN}}}")
 _B64URL_PADDED = re.compile(r"(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}==|[A-Za-z0-9_-]{3}=)?")
 # `blastbox attest-key` prints "key_id: <hex>" and "alg: ES256" above the PEM.
@@ -425,7 +429,8 @@ class AttestedNetUp:
     installed in the jail's network namespace when its path to the uplink opened. Accepted ahead
     of time: current dispatchers do not sign it yet."""
 
-    #: The operator-defined uplink name the jail was routed to.
+    #: The operator-defined uplink name the jail was routed to ([a-z][a-z0-9-]{0,15}, the jail
+    #: helper's grammar; anything else is refused).
     uplink: str
     #: The uplink gateway's generation (its kernel netns id) at net_up.
     gen: int
@@ -733,8 +738,9 @@ def _check_net_up(value: object) -> None:
     if not isinstance(value, Mapping) or set(value) != _NET_UP_KEYS:
         raise ReceiptMalformed("receipt field net_up must be an object of exactly uplink, gen, "
                                "blackholes_sha256 and allow")
-    if not isinstance(value["uplink"], str) or not value["uplink"]:
-        raise ReceiptMalformed("receipt field net_up.uplink is not a non-empty string")
+    if not isinstance(value["uplink"], str) or not _UPLINK_NAME.fullmatch(value["uplink"]):
+        raise ReceiptMalformed("receipt field net_up.uplink is not an uplink name "
+                               f"({_UPLINK_NAME.pattern})")
     gen = value["gen"]
     if type(gen) is not int or not 0 <= gen <= _MAX_GEN:
         raise ReceiptMalformed("receipt field net_up.gen is not an unsigned 64-bit integer")

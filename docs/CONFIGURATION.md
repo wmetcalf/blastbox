@@ -265,7 +265,8 @@ and each is an object of exactly these keys:
   run with exit `none`/`drop` also signs it (nothing to filter). An absent record is *not
   attested*.
 - `net_up: {uplink, gen, blackholes_sha256, allow}` — the jail helper's `net_up` evidence for a
-  networked warm Firecracker restore: the uplink name, its gateway's generation (the kernel netns
+  networked warm Firecracker restore: the uplink name (`[a-z][a-z0-9-]{0,15}`, the jail helper's
+  grammar; anything else is refused), its gateway's generation (the kernel netns
   id, an unsigned 64-bit int), the sha256 (lowercase hex) of `canonical(sorted(set(prefixes)))` over
   every IPv4 prefix blackholed in the jail's netns (canonical CIDR strings, sorted as strings),
   and the prefixes actually routed to the gateway (canonical IPv4 CIDRs, strictly ascending as
