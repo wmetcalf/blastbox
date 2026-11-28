@@ -125,6 +125,18 @@ def main() -> int:
         if rc != 0 or f"via {lease.uplink_addr} dev {h.UP_NAME}" not in line:
             problems.append(f"the allow's target {ALLOW_TARGET} does not route via the uplink: "
                             f"rc={rc} {line}")
+        # AJ1: a /0 local route in a table consulted without a rule (local here) makes the host
+        # deliver EVERY destination locally: the host read -- and so every networked spawn and
+        # net_up -- fails closed, naming why, and recovers once the route is gone (not latched).
+        _run(IP, "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", "local")
+        try:
+            ok, why, _ = helper._read_host_addresses()
+            if ok or h.EVERYTHING_LOCAL not in why:
+                problems.append(f"local 0.0.0.0/0 in table local was not refused: ok={ok} {why}")
+        finally:
+            _run(IP, "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", "local")
+        if not helper._read_host_addresses()[0]:
+            problems.append("the host read stayed refused after the /0 local route went")
         fwd = _run(IP, "netns", "exec", jns, SYSCTL, "-n", "net.ipv4.ip_forward").stdout.strip()
         if fwd != b"1":
             problems.append(f"ip_forward after net_up is {fwd!r}, not 1")

@@ -4,6 +4,8 @@ from __future__ import annotations
 import ipaddress
 import subprocess
 
+import pytest
+
 
 from blastbox.host.runtime import fc_jail_helper as h
 
@@ -250,3 +252,33 @@ def test_any_other_unparsable_entry_still_fails_closed(tmp_path):
     e.fake.host_local = [*HOST_LOCAL, {"type": "local", "dst": "bogus", "dev": "lo"}]
     assert e.helper.read_host_addresses() is False
     assert e.helper._host_blackholes == ()
+
+
+# --------------------------------------------------------------------------- marla round 18
+_EVERYTHING_LOCAL = "host treats every destination as local; networked jails refused"
+
+
+@pytest.mark.parametrize("table", ["local", "default", None, "254", "255", "253"])
+def test_a_default_local_route_in_a_consulted_table_fails_closed(tmp_path, table):
+    """AJ1: in local/main/default the host delivers EVERY destination locally -- a jail cannot
+    blackhole 0/0, so the host read refuses (never latched), and hello names why."""
+    e = _mk(tmp_path, 11)
+    ent = {"type": "local", "dst": "default", "dev": "lo"}
+    if table is not None:                                   # main entries carry no table key
+        ent["table"] = table
+    e.fake.host_local = [*HOST_LOCAL, ent]
+    try:
+        assert e.helper.read_host_addresses() is False
+        assert e.helper._host_blackholes == ()
+        e.gen()
+        with pytest.raises(h.HelperError) as exc:
+            e.spawn_restore()
+        assert exc.value.code == "uplink_unavailable" and _EVERYTHING_LOCAL in exc.value.detail
+        hello, _ = e.helper.op_hello(e.owner, {"op": "hello"}, [])
+        assert _EVERYTHING_LOCAL in hello["uplinks"][UPLINK]["error"]
+        e.fake.host_local = HOST_LOCAL                      # the route is gone: not latched
+        assert e.helper.read_host_addresses() is True
+    finally:
+        for j in list(e.helper._jails.values()):
+            j.proc.kill()
+            j.proc.wait(5)

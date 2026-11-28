@@ -409,7 +409,10 @@ adds only the peer's /31 address, brings it up, and adds the route to that jail'
 - Before forwarding is turned on, every networked jail netns gets **blackhole routes** for both
   lease pools (the other jails), every `local` and `broadcast` route in any of the host's routing
   tables (`ip -4 route show table all type local|broadcast`: interface addresses, subnet broadcasts,
-  lo prefixes, AnyIP routes, in table local, main or a numbered table; 127/8 is blackholed whole), read with the address list at helper start and RE-READ at
+  lo prefixes, AnyIP routes, in table local, main or a numbered table; 127/8 is blackholed whole;
+  a /0 such route in a numbered table -- TPROXY's, consulted only under an fwmark rule -- is skipped
+  with a warning, while one in local, main or default refuses networked jails: "host treats every
+  destination as local"), read with the address list at helper start and RE-READ at
   every spawn and net_up, so a DHCP or late docker-bridge address is
   covered for jails that reach net_up after it appears; an unreadable list refuses only that
   spawn/net_up and clears on the next good read; the unit orders the helper after

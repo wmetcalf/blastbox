@@ -505,6 +505,11 @@ JAIL_BLACKHOLES = ("169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "100.64.0.0/10"
 _RFC1918_BLACKHOLES = frozenset({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"})
 _RFC1918 = tuple(ipaddress.IPv4Network(n) for n in sorted(_RFC1918_BLACKHOLES))
 _LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
+#: The tables every packet consults without a policy rule: local (255), main (254) and default
+#: (253), by name or number; a ``main`` entry carries no ``table`` key in ``ip -j`` output.
+_CONSULTED_TABLES = frozenset({"local", "main", "default", "255", "254", "253"})
+#: AJ1: why a /0 local or broadcast route in one of them refuses networked jails.
+EVERYTHING_LOCAL = "host treats every destination as local; networked jails refused"
 #: Every literal token a network argv may contain (pinned by a property test).
 NET_ARGV_CONSTANTS = frozenset({
     "-n", "-q", "-w", "-o", "-j", "-4", "netns", "exec", "del", "tuntap", "add", "dev",
@@ -1727,10 +1732,15 @@ class Helper:
                     # AI1: iproute2 prints a 0.0.0.0/0 dst as "default" (TPROXY's ``local
                     # 0.0.0.0/0 dev lo table N``); anything else unparsable still fails closed.
                     pfx = ipaddress.IPv4Network("0.0.0.0/0" if dst == "default" else dst)
+                    if pfx.prefixlen == 0 and str(ent.get("table", "main")) in _CONSULTED_TABLES:
+                        # AJ1: in local/main/default (no rule needed) the host delivers EVERY
+                        # destination locally, and a jail cannot blackhole 0/0: refuse (this
+                        # op only, re-read at every spawn and net_up -- never latched).
+                        raise ValueError(EVERYTHING_LOCAL)
                     if pfx.prefixlen == 0:
-                        # Blackholing 0/0 would cut all egress, and such a route takes effect
-                        # only under an fwmark rule: skipped, loudly -- never a blackhole and
-                        # never an allow overlap.
+                        # Any other table is consulted only under a policy (fwmark) rule --
+                        # TPROXY: blackholing 0/0 would cut all egress, so it is skipped,
+                        # loudly -- never a blackhole and never an allow overlap.
                         _log.warning("fc_jail.host_local_skipped %s %s (table %s): a /0 %s "
                                      "route is not blackholed", kind, pfx,
                                      ent.get("table", "main"), kind)
