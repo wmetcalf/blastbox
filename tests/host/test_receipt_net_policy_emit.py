@@ -18,7 +18,8 @@ from blastbox.host import attest
 from blastbox.host.dispatch import Dispatcher
 from blastbox.host.jobs.base import JobStatus
 from blastbox.host.jobs.memory import InMemoryJobStore
-from blastbox.host.netwire import egress_filter_from_inspect
+from blastbox.host.netwire import (FILTER_REPORT_LABEL, egress_filter_from_inspect,
+                                   write_filter_report)
 
 from .test_attest_dispatch import (_INPUT_SHA, _blobs, _clean_env, _dispatcher,  # noqa: F401
                                    _ENGINE_NAME, _limits, _make_valid_output_dir, _queue,
@@ -48,7 +49,8 @@ def _labels(argv: "list[str]") -> "dict[str, str]":
     return out
 
 
-def _cold(tmp_path, key, monkeypatch, decl, *, internal=None, healthy=False):  # noqa: F811
+def _cold(tmp_path, key, monkeypatch, decl, *, internal=None, healthy=False,  # noqa: F811
+          netd="capable"):
     from blastbox.host.egress import Health
 
     monkeypatch.setenv("BLASTBOX_NETPOLICY_P", decl)
@@ -65,6 +67,13 @@ def _cold(tmp_path, key, monkeypatch, decl, *, internal=None, healthy=False):  #
             return subprocess.CompletedProcess(argv, 0, val + "\n", "")
         if argv[:2] == ["docker", "run"]:
             runs.append(list(argv))
+            # netd handles the start event while the worker runs: a capable netd reports, with
+            # its real writer, for the nonce on THIS container; v0.1.16 writes nothing.
+            if netd == "capable":
+                write_filter_report(str(tmp_path / "jobs"), _labels(argv))
+            elif netd == "stale":
+                write_filter_report(str(tmp_path / "jobs"), {
+                    **_labels(argv), FILTER_REPORT_LABEL: "0" * 32})
             _make_valid_output_dir(out, input_sha256=_INPUT_SHA)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -270,3 +279,47 @@ def test_a_keyless_cold_run_does_no_attestation_work(tmp_path, monkeypatch, capl
     assert store.get(job.job_id).status == JobStatus.DONE, store.get(job.job_id).error
     assert not inspects, inspects
     assert not [r for r in caplog.records if "attestation:" in r.getMessage()]
+
+
+# ------------------------------------------------------------- RC4: the netd capability gate
+_FILTERED = "exit=wireguard,gateway=172.30.9.1,egress_ports=443 80,block_internal=1"
+
+
+def test_an_old_netd_gets_no_signed_filters(tmp_path, key, monkeypatch):  # noqa: F811
+    """v0.1.16 netd reads no filter labels and still wires the vpn route: it writes no report,
+    so the receipt must NOT sign the filters (the posture itself is still signed)."""
+    doc, argv, job, body = _cold(tmp_path, key, monkeypatch, _FILTERED,
+                                 internal={"bb-vpn": "true"}, healthy=True, netd="old")
+    assert doc["net_exit"] == "wireguard" and "net_filters" not in doc
+    assert _labels(argv)[FILTER_REPORT_LABEL]           # it asked; nobody answered
+    r = _client_verify(key, body, job)
+    assert r.network is not None and r.network.filters is None
+
+
+def test_a_report_for_another_attempt_gets_no_signed_filters(tmp_path, key, monkeypatch):  # noqa: F811
+    doc, *_ = _cold(tmp_path, key, monkeypatch, _FILTERED, internal={"bb-vpn": "true"},
+                    healthy=True, netd="stale")
+    assert "net_filters" not in doc
+
+
+def test_a_capable_netd_gets_the_filters_signed(tmp_path, key, monkeypatch):  # noqa: F811
+    doc, argv, *_ = _cold(tmp_path, key, monkeypatch, _FILTERED,
+                          internal={"bb-vpn": "true"}, healthy=True, netd="capable")
+    assert doc["net_filters"] == {"egress_ports": [80, 443], "block_internal": True}
+    assert doc["net_filters"] == _as_enforced(argv)
+
+
+def test_an_unfiltered_run_needs_no_report_and_asks_for_none(tmp_path, key, monkeypatch):  # noqa: F811
+    """The empty record claims netd applied no filter: true of any netd, so no report."""
+    doc, argv, *_ = _cold(tmp_path, key, monkeypatch, "exit=inetsim",
+                          internal={"bb-fakenet": "true"}, netd="old")
+    assert doc["net_filters"] == NO_FILTER
+    assert FILTER_REPORT_LABEL not in _labels(argv)
+
+
+def test_each_attempt_gets_its_own_nonce(tmp_path, key, monkeypatch):  # noqa: F811
+    _, a1, *_ = _cold(tmp_path / "a", key, monkeypatch, _FILTERED, internal={"bb-vpn": "true"},
+                      healthy=True)
+    _, a2, *_ = _cold(tmp_path / "b", key, monkeypatch, _FILTERED, internal={"bb-vpn": "true"},
+                      healthy=True)
+    assert _labels(a1)[FILTER_REPORT_LABEL] != _labels(a2)[FILTER_REPORT_LABEL]

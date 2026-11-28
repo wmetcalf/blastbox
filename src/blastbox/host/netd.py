@@ -31,6 +31,8 @@ from blastbox.host.capture import (
     tcpdump_argv,
 )
 from blastbox.host.netwire import (
+    FILTER_REPORT_LABEL,
+    write_filter_report,
     TUN_DEV,
     egress_filter_from_inspect,
     gateway_route_commands,
@@ -45,6 +47,11 @@ from blastbox.host.netwire import (
 )
 
 _log = logging.getLogger("blastbox.host.netd")
+
+
+def netwire_filter_report_requested(labels: Mapping[str, object]) -> bool:
+    """Whether the dispatcher asked for a filter report (it labels only filtered workers)."""
+    return bool(labels.get(FILTER_REPORT_LABEL))
 
 # How long to wait for tcpdump to flush + exit after SIGTERM before giving up (the pcap is
 # line-buffered via -U, so even a hard miss leaves a usable capture).
@@ -194,6 +201,16 @@ class CaptureDaemon:
         if not self._install_v6_guard(pid, container_id):
             self.leakguard_failed.add(container_id)
             return
+        # RC4 capability gate: the guard -- destination filters included -- is in place and the
+        # route is not wired yet. Tell the dispatcher, for THIS attempt (its nonce label), that
+        # it ran against a netd that does exactly that; only then may its receipt sign the
+        # filters. Best-effort: a missing report only makes the receipt omit them.
+        config = inspect.get("Config")
+        labels = config.get("Labels") if isinstance(config, Mapping) else None
+        if isinstance(labels, Mapping) and netwire_filter_report_requested(labels):
+            if not write_filter_report(self.job_root, labels):
+                _log.warning("netd: could not write the filter report for %s; its receipt will "
+                             "not attest the destination filters", container_id[:12])
         self.leakguarded.add(container_id)
         _log.info("netd: leak guard installed (non-TCP DROP v4+v6, udp_dns=%s) for %s",
                   allow_udp_dns, container_id[:12])

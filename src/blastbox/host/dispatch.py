@@ -45,6 +45,7 @@ from blastbox.host.jobs.retention import (
 import subprocess
 import threading
 import time
+import uuid
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2714,9 +2715,12 @@ class Dispatcher:
         from blastbox.host.netwire import (
             BLOCK_INTERNAL_LABEL,
             EGRESS_PORTS_LABEL,
+            FILTER_REPORT_LABEL,
             egress_filter_from_inspect,
             parse_egress_ports,
+            read_filter_report,
         )
+        filter_report_nonce: "str | None" = None
         personality = resolve_net_policy(
             job_net_policy=job.net_policy,
             engine_default=engine.net_policy,
@@ -3059,6 +3063,11 @@ class Dispatcher:
                     "1", "true", "yes", "on"):
                 worker_labels[BLOCK_INTERNAL_LABEL] = "1"
             worker_labels.setdefault("blastbox.net.leakguard", "allip")
+            # RC4 capability gate: a per-ATTEMPT nonce a capable netd echoes in its filter
+            # report once the guard (filters included) is installed and before it wires egress.
+            # The receipt signs non-empty filters only on that report (read_filter_report).
+            filter_report_nonce = uuid.uuid4().hex
+            worker_labels[FILTER_REPORT_LABEL] = filter_report_nonce
 
         container_name = f"blastbox-worker-{job.job_id[:12]}"
         argv = build_worker_docker_run_argv(
@@ -3215,7 +3224,20 @@ class Dispatcher:
                 else:
                     ports, block = egress_filter_from_inspect(
                         {"Config": {"Labels": worker_labels}})
-                    net_claim["net_filters"] = _attest.net_filters_record(ports, block)
+                    record = _attest.net_filters_record(ports, block)
+                    if record == _attest.net_filters_record((), False):
+                        # "No destination filter applied" is true of every netd.
+                        net_claim["net_filters"] = record
+                    elif filter_report_nonce is not None and read_filter_report(
+                            str(self._job_root), job.job_id, filter_report_nonce):
+                        net_claim["net_filters"] = record
+                    else:
+                        # RC4: no word from a netd that installs the filters before wiring
+                        # (an older netd -- v0.1.16 wires the route without them -- or a lost
+                        # report): the filters are NOT attested. Fail closed: omit them.
+                        _log.warning("attestation: no filter report from netd for job %s; the "
+                                     "receipt omits net_filters (needs a netd with %s)",
+                                     job.job_id, "egress-filters-before-wire/1")
             observation = _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime=runtime.runtime, worker_tier=None,

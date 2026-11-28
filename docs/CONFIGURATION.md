@@ -263,7 +263,10 @@ appears only beside `net_policy_effective`, and each is an object of exactly the
   `false` = no internal filter applied by netd, not reachability: a networked warm FC jail still
   blackholes internal ranges, see `net_up`). The cold path signs what its labels handed netd
   (read back with netd's own parser; netd's leak guard is a precondition of any egress on those
-  tiers); a warm run signs `{"egress_ports": [], "block_internal": false}`, because a
+  tiers) — a non-empty record **only when that run's netd reported** that it installs the
+  filters in the leak guard before wiring egress (the per-job filter report, below); without
+  the report (an older netd, which wires a VPN route without the filters) the record is
+  omitted, i.e. not attested; a warm run signs `{"egress_ports": [], "block_internal": false}`, because a
   personality with a destination filter never runs warm. The empty record means no destination
   filter applied; a run with exit `none`/`drop` (a downgrade included) also signs it (nothing to
   filter). An absent record is *not attested*.
@@ -1092,6 +1095,18 @@ Dispatcher-side knobs (not written to the file):
 ## Network policy / egress overlay (netpolicy)
 
 Egress control has two layers: the **dispatcher** resolves a per-job *personality* (a named egress policy) and picks the worker's Docker `--network`; the privileged **`blastbox-netd`** helper (a host systemd unit, out-of-band from the cap-dropped dispatcher) wires the actual exit — netns TUN + tun2socks, host REDIRECT → tor, a VPN gateway route, or an MITM inspect gateway. Everything is **fail-closed**: unset/malformed knobs leave the worker with **no route out**, and the whole feature is inert until an operator declares a personality.
+
+**Minimum netd for attested filters.** netd is a separate host unit, so a newer dispatcher can
+run beside an older netd. A filtered worker (`egress_ports` / `block_internal`) carries a
+per-attempt nonce label (`blastbox.net.filter-report`); a netd from the **same release as the
+dispatcher** (the first after 0.1.52) — once the leak guard with the filters is installed and
+before it wires the route — writes `<job_root>/<job_id>/netd/filters.json` =
+`{"v": 1, "nonce": …, "capabilities": ["egress-filters-before-wire/1"]}`. The dispatcher signs
+the run's non-empty `net_filters` only on a report for that nonce (read without following
+symlinks, owner root or the dispatcher, not group/other-writable, ≤ 4 KiB). Every older netd
+(0.1.52 and before; v0.1.16 even ignores the filter labels) writes none, so its runs' receipts
+omit `net_filters` and log `no filter report from netd`. netd and the dispatcher must share
+`--job-root` / `BLASTBOX_JOB_ROOT`. Upgrade netd with (or before) the dispatcher.
 
 | Var | Default | Notes |
 |---|---|---|

@@ -19,7 +19,10 @@ netns via ``nsenter``. The proven egress check: before wiring, the netns has no 
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -280,6 +283,92 @@ def leakguard_from_inspect(inspect: Mapping[str, object]) -> tuple[int, bool, bo
 # Both apply to ANY egress tier (they ride the same leak-guard wiring). Proven live on toolz3.
 EGRESS_PORTS_LABEL = "blastbox.net.egress-ports"
 BLOCK_INTERNAL_LABEL = "blastbox.net.block-internal"
+
+# ---------------------------------------------------------------------------------------------
+# netd's per-job FILTER REPORT (the receipt's capability gate, marla RC4 option 1).
+#
+# A cold receipt may sign a non-empty ``net_filters`` only when THE netd that handled this run is
+# one that installs the destination filters inside the leak guard BEFORE it wires egress. netd is
+# a separate host unit, so a newer dispatcher can sit beside an older netd: v0.1.16 reads no
+# filter labels and still wires a vpn route. So the dispatcher puts a per-attempt nonce on a
+# filtered worker (FILTER_REPORT_LABEL); a capable netd, after the guard is installed and before
+# it wires the route, writes ``<job_root>/<job_id>/netd/filters.json`` = {v, nonce,
+# capabilities}. No report, a report for another attempt, or one without the capability: the
+# receipt omits ``net_filters`` (not attested) -- it fails closed. netd >= the release that adds
+# FILTER_REPORT_CAPABILITY is required for filters to be attested.
+FILTER_REPORT_LABEL = "blastbox.net.filter-report"
+FILTER_REPORT_CAPABILITY = "egress-filters-before-wire/1"
+FILTER_REPORT_NAME = "filters.json"
+FILTER_REPORT_MAX_BYTES = 4096
+_REPORT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def _report_id_ok(value: object) -> bool:
+    return isinstance(value, str) and bool(_REPORT_ID_RE.fullmatch(value)) and ".." not in value
+
+
+def filter_report_path(job_root: str, job_id: str) -> str:
+    """Where netd writes, and the dispatcher reads, a job's filter report. ``job_id`` must be
+    checked with :func:`_report_id_ok` before anything is written there."""
+    return f"{job_root.rstrip('/')}/{job_id}/netd/{FILTER_REPORT_NAME}"
+
+
+def write_filter_report(job_root: str, labels: Mapping[str, object]) -> bool:
+    """netd side: report this netd's capability for a worker that asked for one (its nonce
+    label). Atomic (tmp + rename), 0644, never through a symlink. False when nothing was
+    written (no/unsafe nonce or job id, or an I/O error -- the receipt then omits the record)."""
+    job_id, nonce = labels.get("blastbox.job_id"), labels.get(FILTER_REPORT_LABEL)
+    if not isinstance(job_id, str) or not isinstance(nonce, str) \
+            or not _report_id_ok(job_id) or not _report_id_ok(nonce):
+        return False
+    path = filter_report_path(job_root, job_id)
+    body = json.dumps({"v": 1, "nonce": nonce, "capabilities": [FILTER_REPORT_CAPABILITY]},
+                      sort_keys=True).encode()
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o644)
+        try:
+            os.write(fd, body)
+            os.fchmod(fd, 0o644)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
+
+
+def read_filter_report(job_root: str, job_id: str, nonce: str) -> bool:
+    """Dispatcher side: True only when a well-formed report for THIS attempt's ``nonce`` carries
+    FILTER_REPORT_CAPABILITY. Read without following a symlink, a regular file at most
+    FILTER_REPORT_MAX_BYTES, writable by nobody but its owner, owned by root or this process.
+    Anything else is False (the receipt omits net_filters)."""
+    if not _report_id_ok(job_id) or not _report_id_ok(nonce):
+        return False
+    try:
+        fd = os.open(filter_report_path(job_root, job_id),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022
+                or st.st_uid not in (0, os.geteuid()) or st.st_size > FILTER_REPORT_MAX_BYTES):
+            return False
+        raw = os.read(fd, FILTER_REPORT_MAX_BYTES + 1)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return False
+    return (isinstance(doc, dict) and doc.get("v") == 1 and doc.get("nonce") == nonce
+            and isinstance(doc.get("capabilities"), list)
+            and FILTER_REPORT_CAPABILITY in doc["capabilities"])
 
 
 def egress_filter_from_inspect(
