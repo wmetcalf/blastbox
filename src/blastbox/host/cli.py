@@ -856,7 +856,12 @@ def _node_finalizer_cmd(args: argparse.Namespace) -> int:
     # result. Refuse it here too, rather than failing later in the store with a bare ValueError.
     from urllib.parse import urlparse
 
-    if urlparse(os.environ["BLASTBOX_DATABASE_URL"].strip()).scheme.lower() in ("http", "https"):
+    try:
+        _scheme = urlparse(os.environ["BLASTBOX_DATABASE_URL"].strip()).scheme.lower()
+    except ValueError as exc:
+        print(f"error: BLASTBOX_DATABASE_URL is not a valid URL: {exc}", file=sys.stderr)
+        return 1
+    if _scheme in ("http", "https"):
         print("error: BLASTBOX_DATABASE_URL is a control-plane URL (http(s)://), which is for "
               "nodes; node-finalizer needs direct access to the ingress's job store. Set "
               "BLASTBOX_DATABASE_URL to the same database DSN as the ingress (postgresql://, "

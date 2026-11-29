@@ -801,3 +801,12 @@ def test_cli_refuses_a_control_plane_job_store(tmp_path, monkeypatch, capsys, ur
     err = capsys.readouterr().err
     assert "BLASTBOX_DATABASE_URL" in err and "control-plane" in err
     assert not key.exists()
+
+
+def test_cli_refuses_a_malformed_job_store_url_without_a_traceback(tmp_path, monkeypatch, capsys):
+    """The early scheme check must not itself crash on a URL urlparse cannot split."""
+    from blastbox.host import cli
+    monkeypatch.setenv("BLASTBOX_JOB_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "https://[::1")
+    assert cli.main(["node-finalizer", "--once", "--no-receipts"]) == 1
+    assert "BLASTBOX_DATABASE_URL" in capsys.readouterr().err
