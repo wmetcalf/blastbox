@@ -23,7 +23,7 @@ MATRIX="tests/host/test_grants_enforcement_matrix.py tests/host/test_libvirt_iso
 
 # name|file|python-replacement. Each disables ONE arm of the control.
 MUTATIONS=(
-  "the whole gate (refuse always permits)|src/blastbox/host/placement.py|s=s.replace('    def refuse(self, *, engine: str, personality) -> str | None:','    def refuse(self, *, engine: str, personality) -> str | None:\n        return None   # MUTANT',1)"
+  "the whole gate (refuse always permits)|src/blastbox/host/placement.py|s=s.replace('    def refuse(self, *, engine: str, personality, warm_route=None) -> str | None:','    def refuse(self, *, engine: str, personality, warm_route=None) -> str | None:\n        return None   # MUTANT',1)"
   "the engine arm|src/blastbox/host/placement.py|s=s.replace('    if not grants.allows_engine(engine):','    if False:',1)"
   "the tier arm|src/blastbox/host/placement.py|s=s.replace('    if tier is not None and not grants.allows_tier(tier):','    if False:',1)"
   "the credentials arm|src/blastbox/host/placement.py|s=s.replace('    if require_credentials and not grants.credentials:','    if False:',1)"
