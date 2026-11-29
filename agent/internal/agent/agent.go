@@ -300,7 +300,7 @@ func (a *Agent) startup(ctx context.Context) error {
 	} else if promoted {
 		a.Log.Warn("completed an interrupted key+cert swap at startup")
 	}
-	caPEM, err := os.ReadFile(a.Cfg.CAFile)
+	caPEM, err := os.ReadFile(a.Cfg.NodeCA())
 	if err != nil {
 		return err
 	}

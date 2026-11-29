@@ -1809,3 +1809,50 @@ func TestStartupStopsLeftoverRunsBeforeNetworkRecovery(t *testing.T) {
 		t.Fatalf("the engine claimed before the leftover run was stopped (stopped: %v)", stopped)
 	}
 }
+
+// splitEnv is fresh(t) with the node PKI split from the ingress TLS CA: ca_file verifies only the
+// ingress, node_ca_file only the node certificates (and the ingress issues renewals from it).
+func splitEnv(t *testing.T, nb, na time.Time) *env {
+	t.Helper()
+	e := newEnv(t, nb, na)
+	nodePKI := newPKI(t)
+	e.cert = nodePKI.issueNode(t, "node-a", &e.key.PublicKey, nb, na)
+	os.WriteFile(e.cfg.CertFile, e.cert, 0o644)
+	e.cfg.NodeCAFile = filepath.Join(e.dir, "node-ca.pem")
+	os.WriteFile(e.cfg.NodeCAFile, nodePKI.pem, 0o644)
+	e.ca = nodePKI
+	e.in.mu.Lock()
+	e.in.ca = nodePKI
+	e.in.mu.Unlock()
+	return e
+}
+
+func TestNodeCAFileVerifiesTheNodeCertAtStartup(t *testing.T) {
+	e := splitEnv(t, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	h := newHarness(e)
+	h.start(t)
+	eventually(t, "handshake with a node cert from node_ca_file", func() bool {
+		e.in.mu.Lock()
+		defer e.in.mu.Unlock()
+		return len(e.in.sessions) >= 1
+	})
+}
+
+func TestNodeCAFileVerifiesRecoveredAndRenewedCerts(t *testing.T) {
+	e := splitEnv(t, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	nk := mustKey(t)
+	c := e.ca.issueNode(t, "node-a", &nk.PublicKey, time.Now().Add(-time.Minute), time.Now().Add(7*24*time.Hour))
+	writeKey(t, e.cfg.KeyFile+".next", nk)
+	os.WriteFile(e.cfg.CertFile+".next", c, 0o644)
+	if ok, err := RecoverPair(e.cfg, time.Now()); err != nil || !ok {
+		t.Fatalf("a .next pair from node_ca_file must be promoted: %v %v", ok, err)
+	}
+	// renewal: the issued certificate verifies against node_ca_file, not ca_file
+	r := splitEnv(t, time.Now().Add(-29*24*time.Hour), time.Now().Add(24*time.Hour))
+	old := string(r.cert)
+	newHarness(r).start(t)
+	eventually(t, "renewal swap", func() bool {
+		b, _ := os.ReadFile(r.cfg.CertFile)
+		return string(b) != old
+	})
+}

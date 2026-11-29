@@ -356,3 +356,10 @@ def test_transcripts_shape():
     exp = [(s["req"]["method"], s["resp"]["status"]) for s in json.loads(
         (VECTORS / "transcripts" / "session_expiry_mid_upload.json").read_text())]
     assert exp[-4:] == [("PUT", 401), ("GET", 200), ("POST", 200), ("PUT", 202)]
+
+
+def test_generated_text_files_hold_no_nul_bytes():
+    # A bare "\0" in a non-raw generator string once put a literal NUL into README.md.
+    for rel, data in gen.generate().items():
+        if rel.endswith(".md"):
+            assert b"\x00" not in data, f"{rel} holds a NUL byte"
