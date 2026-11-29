@@ -217,6 +217,7 @@ def test_cli_refuses_without_key_unless_no_receipts(tmp_path, monkeypatch, capsy
     from blastbox.host import cli
     monkeypatch.setenv("BLASTBOX_JOB_ROOT", str(tmp_path / "jobs"))
     monkeypatch.delenv("BLASTBOX_ATTEST_KEY", raising=False)
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "sqlite:///unused-refused-before-the-store")
     assert cli.main(["node-finalizer", "--once"]) == 1
     assert "attest key" in capsys.readouterr().err
 
@@ -480,6 +481,7 @@ def test_cli_no_receipts_logs_a_loud_warning(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(node_finalizer, "NodeFinalizer", Fake)
     import blastbox.host.jobs.factory as jf
     monkeypatch.setattr(jf, "build_job_store_from_env", lambda *a, **k: InMemoryJobStore())
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "sqlite:///unused-the-factory-is-stubbed")
     with caplog.at_level("WARNING"):
         assert cli.main(["node-finalizer", "--once", "--no-receipts"]) == 0
     assert Fake.key is None and "--no-receipts" in caplog.text
@@ -665,6 +667,7 @@ def test_cli_accepts_a_float_retention_like_the_ingress(tmp_path, monkeypatch):
     monkeypatch.setattr(node_finalizer, "NodeFinalizer", Fake)
     import blastbox.host.jobs.factory as jf
     monkeypatch.setattr(jf, "build_job_store_from_env", lambda *a, **k: InMemoryJobStore())
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "sqlite:///unused-the-factory-is-stubbed")
     assert cli.main(["node-finalizer", "--once", "--no-receipts"]) == 0
     assert Fake.retention == 3600
 
@@ -737,6 +740,48 @@ def test_cli_refuses_a_blob_target_the_ingress_does_not_share(tmp_path, monkeypa
     monkeypatch.setattr(canary, "check_blob_target_agreement", disagree)
     import blastbox.host.jobs.factory as jf
     monkeypatch.setattr(jf, "build_job_store_from_env", lambda *a, **k: InMemoryJobStore())
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "sqlite:///unused-the-factory-is-stubbed")
     assert cli.main(["node-finalizer", "--once", "--no-receipts"]) == 1
     assert ran == []
     assert "blob target" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("url", [None, "", "   "])
+def test_cli_refuses_an_in_memory_job_store(tmp_path, monkeypatch, capsys, url):
+    """The finalizer is always a separate process from the ingress, so a per-process in-memory
+    store can never hold the jobs it finalises: every result would be sealed as "claim lost"."""
+    from blastbox.host import cli, node_finalizer
+    monkeypatch.setenv("BLASTBOX_JOB_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.delenv("BLASTBOX_ATTEST_KEY", raising=False)
+    if url is None:
+        monkeypatch.delenv("BLASTBOX_DATABASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("BLASTBOX_DATABASE_URL", url)
+    ran = []
+
+    class Fake:
+        def __init__(self, **kw):
+            ran.append(kw["job_store"])
+
+        def run_once(self):
+            return 0
+
+    monkeypatch.setattr(node_finalizer, "NodeFinalizer", Fake)
+    assert cli.main(["node-finalizer", "--once", "--no-receipts"]) == 1
+    assert ran == []
+    err = capsys.readouterr().err
+    assert "BLASTBOX_DATABASE_URL" in err and "ingress" in err
+
+
+def test_cli_refuses_a_missing_job_store_before_creating_an_attest_key(tmp_path, monkeypatch,
+                                                                       capsys):
+    """The refusal comes first: a misconfigured finalizer must not leave a fresh signing key
+    behind that a verifier could later pin."""
+    from blastbox.host import cli
+    key = tmp_path / "keys" / "attest.key"
+    monkeypatch.setenv("BLASTBOX_JOB_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setenv("BLASTBOX_ATTEST_KEY", str(key))
+    monkeypatch.delenv("BLASTBOX_DATABASE_URL", raising=False)
+    assert cli.main(["node-finalizer", "--once"]) == 1
+    assert "BLASTBOX_DATABASE_URL" in capsys.readouterr().err
+    assert not key.exists()

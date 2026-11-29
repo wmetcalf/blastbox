@@ -842,6 +842,15 @@ def _node_finalizer_cmd(args: argparse.Namespace) -> int:
     from blastbox.host.node_finalizer import NodeFinalizer
 
     log = logging.getLogger("blastbox.node_finalizer")
+    # The finalizer is ALWAYS a separate process from the ingress that holds the claims, so the
+    # factory's in-memory fallback can never be right here: it is empty, `get(job_id)` misses,
+    # and every node result is finalised as "failed (claim lost)" -- while the process looks
+    # healthy. Refuse instead of warning, and before the key load, which may CREATE a key.
+    if not (os.environ.get("BLASTBOX_DATABASE_URL") or "").strip():
+        print("error: BLASTBOX_DATABASE_URL is unset; node-finalizer would use a private "
+              "in-memory job store and finalise every node result as 'claim lost'. Set "
+              "BLASTBOX_DATABASE_URL to the same job store as the ingress.", file=sys.stderr)
+        return 1
     key = None if args.no_receipts else _attest.load_attest_key()
     if key is None and not args.no_receipts:
         print("error: no attest key (set BLASTBOX_ATTEST_KEY to a readable key file); the "
