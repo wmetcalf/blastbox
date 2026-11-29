@@ -785,3 +785,19 @@ def test_cli_refuses_a_missing_job_store_before_creating_an_attest_key(tmp_path,
     assert cli.main(["node-finalizer", "--once"]) == 1
     assert "BLASTBOX_DATABASE_URL" in capsys.readouterr().err
     assert not key.exists()
+
+
+@pytest.mark.parametrize("url", ["https://control-plane.example:8443", "HTTP://127.0.0.1:8000"])
+def test_cli_refuses_a_control_plane_job_store(tmp_path, monkeypatch, capsys, url):
+    """A control-plane URL selects the node-side HttpJobStore, which cannot do what the finalizer
+    needs: it reads only jobs THIS process claimed, and the finalizer claims none. Refuse up front, like the in-memory store, before the
+    attest key is loaded, rather than failing later with a bare ValueError."""
+    from blastbox.host import cli
+    key = tmp_path / "keys" / "attest.key"
+    monkeypatch.setenv("BLASTBOX_JOB_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setenv("BLASTBOX_ATTEST_KEY", str(key))
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", url)
+    assert cli.main(["node-finalizer", "--once"]) == 1
+    err = capsys.readouterr().err
+    assert "BLASTBOX_DATABASE_URL" in err and "control-plane" in err
+    assert not key.exists()

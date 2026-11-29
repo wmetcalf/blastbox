@@ -851,6 +851,17 @@ def _node_finalizer_cmd(args: argparse.Namespace) -> int:
               "in-memory job store and finalise every node result as 'claim lost'. Set "
               "BLASTBOX_DATABASE_URL to the same job store as the ingress.", file=sys.stderr)
         return 1
+    # An http(s):// URL selects the NODE-side control-plane store, which reads only jobs this
+    # process itself claimed -- and the finalizer claims none -- so it could never finalise a
+    # result. Refuse it here too, rather than failing later in the store with a bare ValueError.
+    from urllib.parse import urlparse
+
+    if urlparse(os.environ["BLASTBOX_DATABASE_URL"].strip()).scheme.lower() in ("http", "https"):
+        print("error: BLASTBOX_DATABASE_URL is a control-plane URL (http(s)://), which is for "
+              "nodes; node-finalizer needs direct access to the ingress's job store. Set "
+              "BLASTBOX_DATABASE_URL to the same database DSN as the ingress (postgresql://, "
+              "sqlite:// or redis://).", file=sys.stderr)
+        return 1
     key = None if args.no_receipts else _attest.load_attest_key()
     if key is None and not args.no_receipts:
         print("error: no attest key (set BLASTBOX_ATTEST_KEY to a readable key file); the "

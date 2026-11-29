@@ -939,7 +939,8 @@ blastbox node-finalizer [--once] [--interval 1.0] [--no-receipts]
 * **It needs `BLASTBOX_DATABASE_URL`, pointing at the same job store as the ingress.** It is
   always a separate process, so the in-memory fallback would hold none of the ingress's claims
   and every node result would be finalised as `failed (claim lost)`; it refuses to start
-  (exit 1) when the variable is unset or blank.
+  (exit 1) when the variable is unset or blank, or when it is a control-plane `http(s)://` URL
+  (that store is for nodes and reads only jobs its own process claimed).
 * **Shared results volume.** The ingress and the finalizer must see the same spool: mount one
   volume at the same path in both and set `BLASTBOX_NODE_RESULTS_DIR` to it in both (default
   `$BLASTBOX_JOB_ROOT/.node-results`). The ingress writes it; the finalizer reads, finalises,
