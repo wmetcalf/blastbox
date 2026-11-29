@@ -6,9 +6,10 @@ Pull worker agent. Build: `CGO_ENABLED=0 go build ./cmd/blastbox-agent` (Go 1.22
 ## Optional config keys
 
 ```toml
-# CA that node certificates must chain to (the node PKI). Unset = ca_file, which then both
+# CA that node certificates must chain to (the node PKI). Absent = ca_file, which then both
 # verifies the ingress TLS certificate and the node certificates. Set it when the ingress
 # certificate comes from a different CA than the node PKI; ca_file stays the ingress TLS root.
+# A blank value is refused rather than treated as absent.
 node_ca_file = "/var/lib/blastbox-agent/node-ca.crt"
 
 # Seconds without a successful ingress round trip before the agent logs an ERROR.

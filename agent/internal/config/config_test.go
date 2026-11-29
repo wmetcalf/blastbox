@@ -287,4 +287,12 @@ func TestNodeCAFileFallsBackToCAFile(t *testing.T) {
 	if _, err := load(write(t, f, body), "linux"); err == nil || !strings.Contains(err.Error(), "node_ca_file") {
 		t.Fatalf("a missing node_ca_file must be refused, got %v", err)
 	}
+	// An explicitly blank value is a misconfiguration (an empty template variable), not "unset":
+	// it must not silently fall back to the ingress CA.
+	for _, blank := range []string{`""`, `"  "`} {
+		body := strings.Replace(f.toml(good, nsj), "cert_file", "node_ca_file = "+blank+"\ncert_file", 1)
+		if _, err := load(write(t, f, body), "linux"); err == nil || !strings.Contains(err.Error(), "node_ca_file") {
+			t.Fatalf("node_ca_file = %s must be refused, got %v", blank, err)
+		}
+	}
 }

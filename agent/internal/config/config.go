@@ -173,6 +173,11 @@ func load(path, goos string) (*Config, error) {
 		}
 		return nil, fmt.Errorf("config %s: unknown keys: %s", path, strings.Join(keys, ", "))
 	}
+	// An explicitly blank node_ca_file (say, an empty template variable) is not "unset": falling
+	// back to ca_file would verify node certificates against the ingress TLS root unannounced.
+	if md.IsDefined("node_ca_file") && strings.TrimSpace(c.NodeCAFile) == "" {
+		return nil, fmt.Errorf("config %s: node_ca_file is set but blank; remove it to use ca_file", path)
+	}
 	if err := c.validate(goos); err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
