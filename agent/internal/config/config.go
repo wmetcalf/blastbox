@@ -18,14 +18,17 @@ import (
 
 // Config is the agent configuration.
 type Config struct {
-	Ingress  string   `toml:"ingress"`
-	CAFile   string   `toml:"ca_file"`
-	CertFile string   `toml:"cert_file"`
-	KeyFile  string   `toml:"key_file"`
-	StateDir string   `toml:"state_dir"`
-	Claim    bool     `toml:"claim"` // false = shadow: handshake, heartbeat, probes only
-	Engines  []Engine `toml:"engine"`
-	Nsjail   *Nsjail  `toml:"nsjail"`
+	Ingress string `toml:"ingress"`
+	CAFile  string `toml:"ca_file"` // verifies the ingress TLS certificate
+	// NodeCAFile is the node-PKI CA that node certificates must chain to. Optional: unset means
+	// ca_file, for deployments where one CA signs both the ingress and the node certificates.
+	NodeCAFile string   `toml:"node_ca_file"`
+	CertFile   string   `toml:"cert_file"`
+	KeyFile    string   `toml:"key_file"`
+	StateDir   string   `toml:"state_dir"`
+	Claim      bool     `toml:"claim"` // false = shadow: handshake, heartbeat, probes only
+	Engines    []Engine `toml:"engine"`
+	Nsjail     *Nsjail  `toml:"nsjail"`
 	// IngressUnreachableAfterS: seconds without a successful ingress round trip before the agent
 	// logs an ERROR naming the likely cause (default 90, min 15).
 	IngressUnreachableAfterS *int  `toml:"ingress_unreachable_after_s"`
@@ -35,6 +38,14 @@ type Config struct {
 // Sound is the optional connect sound. Off by default.
 type Sound struct {
 	OnConnect string `toml:"on_connect"` // "" (off) or "modem"
+}
+
+// NodeCA is the effective node-PKI CA file: node_ca_file, else ca_file.
+func (c *Config) NodeCA() string {
+	if c.NodeCAFile != "" {
+		return c.NodeCAFile
+	}
+	return c.CAFile
 }
 
 // UnreachableAfter is the effective ingress-unreachable threshold.
@@ -187,6 +198,11 @@ func (c *Config) validate(goos string) error {
 		st, err := os.Stat(f)
 		if err != nil || !st.Mode().IsRegular() {
 			return fmt.Errorf("%s %q is missing or not a regular file", name, f)
+		}
+	}
+	if c.NodeCAFile != "" {
+		if st, err := os.Stat(c.NodeCAFile); err != nil || !st.Mode().IsRegular() {
+			return fmt.Errorf("node_ca_file %q is missing or not a regular file", c.NodeCAFile)
 		}
 	}
 	if err := checkKeyFile(c.KeyFile, fileOwner, os.Getuid()); err != nil {

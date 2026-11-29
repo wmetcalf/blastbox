@@ -259,3 +259,32 @@ func TestUnreachableAfterAndSound(t *testing.T) {
 		t.Fatalf("empty sound: %v", err)
 	}
 }
+
+func TestNodeCAFileFallsBackToCAFile(t *testing.T) {
+	f := newFixture(t)
+	good := eng(`sandbox = "nsjail"` + "\n")
+	nsj := "[nsjail]\npath = \"/usr/local/bin/nsjail\"\nsha256 = \"" + strings.Repeat("c", 64) + "\"\nseccomp_policy = \"/etc/passwd\"\nallow_missing_apparmor = true\n"
+	c, err := load(write(t, f, f.toml(good, nsj)), "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.NodeCA() != f.ca {
+		t.Fatalf("unset node_ca_file must fall back to ca_file, got %q", c.NodeCA())
+	}
+	nodeCA := filepath.Join(f.dir, "node-ca.crt")
+	if err := os.WriteFile(nodeCA, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(f.toml(good, nsj), "cert_file", fmt.Sprintf("node_ca_file = %q\ncert_file", nodeCA), 1)
+	c, err = load(write(t, f, body), "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.NodeCA() != nodeCA || c.CAFile != f.ca {
+		t.Fatalf("node_ca_file not honoured: node=%q ca=%q", c.NodeCA(), c.CAFile)
+	}
+	_ = os.Remove(nodeCA)
+	if _, err := load(write(t, f, body), "linux"); err == nil || !strings.Contains(err.Error(), "node_ca_file") {
+		t.Fatalf("a missing node_ca_file must be refused, got %v", err)
+	}
+}

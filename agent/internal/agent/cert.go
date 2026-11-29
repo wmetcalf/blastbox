@@ -68,15 +68,15 @@ func keyMatches(keyPath string, pub *ecdsa.PublicKey) bool {
 
 // RecoverPair finishes an interrupted key+cert swap. The swap renames key.next -> key and then
 // cert.next -> cert, so a crash between them leaves a mismatched pair; a `.next` cert that
-// verifies against the CA and whose key is the current key or key.next wins and is promoted.
-// It reports whether anything was promoted.
+// verifies against the node CA (node_ca_file, else ca_file) and whose key is the current key or
+// key.next wins and is promoted. It reports whether anything was promoted.
 func RecoverPair(cfg *config.Config, now time.Time) (bool, error) {
 	nextCert := cfg.CertFile + ".next"
 	raw, err := os.ReadFile(nextCert)
 	if err != nil {
 		return false, nil
 	}
-	caPEM, err := os.ReadFile(cfg.CAFile)
+	caPEM, err := os.ReadFile(cfg.NodeCA())
 	if err != nil {
 		return false, err
 	}
@@ -390,7 +390,7 @@ func (r *Renewer) tryInstall(ctx context.Context) (bool, error) {
 	if err != nil || !pub.Equal(&k.PublicKey) {
 		return false, nil // still the old certificate
 	}
-	caPEM, err := os.ReadFile(r.Cfg.CAFile)
+	caPEM, err := os.ReadFile(r.Cfg.NodeCA())
 	if err != nil {
 		return false, err
 	}
