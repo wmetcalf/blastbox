@@ -217,6 +217,7 @@ def test_cli_refuses_without_key_unless_no_receipts(tmp_path, monkeypatch, capsy
     from blastbox.host import cli
     monkeypatch.setenv("BLASTBOX_JOB_ROOT", str(tmp_path / "jobs"))
     monkeypatch.delenv("BLASTBOX_ATTEST_KEY", raising=False)
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "sqlite:///unused-refused-before-the-store")
     assert cli.main(["node-finalizer", "--once"]) == 1
     assert "attest key" in capsys.readouterr().err
 
@@ -770,3 +771,17 @@ def test_cli_refuses_an_in_memory_job_store(tmp_path, monkeypatch, capsys, url):
     assert ran == []
     err = capsys.readouterr().err
     assert "BLASTBOX_DATABASE_URL" in err and "ingress" in err
+
+
+def test_cli_refuses_a_missing_job_store_before_creating_an_attest_key(tmp_path, monkeypatch,
+                                                                       capsys):
+    """The refusal comes first: a misconfigured finalizer must not leave a fresh signing key
+    behind that a verifier could later pin."""
+    from blastbox.host import cli
+    key = tmp_path / "keys" / "attest.key"
+    monkeypatch.setenv("BLASTBOX_JOB_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setenv("BLASTBOX_ATTEST_KEY", str(key))
+    monkeypatch.delenv("BLASTBOX_DATABASE_URL", raising=False)
+    assert cli.main(["node-finalizer", "--once"]) == 1
+    assert "BLASTBOX_DATABASE_URL" in capsys.readouterr().err
+    assert not key.exists()
