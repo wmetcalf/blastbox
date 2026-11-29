@@ -83,10 +83,14 @@ def test_a_conflict_that_appears_after_startup_refuses_the_next_spawn(net):
     assert "overlaps" in net.helper._net_bad
 
 
-def test_the_default_guest_pool_avoids_fc_netds_pool():
+def test_the_default_guest_pool_avoids_fc_netds_pool(monkeypatch):
     """fc-netd (0.1.46+g8089a91) puts 10.250.0.0/16 on host taps."""
+    # --cgroup-parent defaults to auto, which moves THIS process into a new cgroup: never
+    # from a test (CI runners refuse it; a dev box silently accepts it).
+    monkeypatch.setattr(h, 'delegate_own_cgroup', lambda *a: pytest.fail('test delegated its cgroup'))
     args = h.parse_args(["--socket", "/run/x/h.sock", "--socket-group", "0",
-                         "--allow-uid", "10001", "--firecracker", "/fc", "--jailer", "/j"])
+                         "--allow-uid", "10001", "--firecracker", "/fc", "--jailer", "/j",
+                         "--cgroup-parent", "blastbox-test/jails"])
     pool = ipaddress.IPv4Network(args.net_pool)
     assert not pool.overlaps(ipaddress.IPv4Network("10.250.0.0/16"))
     assert not pool.overlaps(ipaddress.IPv4Network(args.link_pool))

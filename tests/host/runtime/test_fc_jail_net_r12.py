@@ -162,10 +162,14 @@ def test_fake_fc_exits_when_its_lifetime_pipe_closes(tmp_path):
 
 
 # --- AD3-S (marla round 13): an ABSENT exit= disables only that uplink ------------------------
-def test_an_absent_exit_parses_and_disables_only_that_uplink():
+def test_an_absent_exit_parses_and_disables_only_that_uplink(monkeypatch):
     assert h.parse_uplink("legacy=/run/netns/bbgw-legacy").exit == ""
+    # --cgroup-parent defaults to auto, which moves THIS process into a new cgroup: never
+    # from a test (CI runners refuse it; a dev box silently accepts it).
+    monkeypatch.setattr(h, 'delegate_own_cgroup', lambda *a: pytest.fail('test delegated its cgroup'))
     args = h.parse_args(["--socket", "/run/x/h.sock", "--socket-group", "0", "--allow-uid",
                          "10001", "--firecracker", "/fc", "--jailer", "/j",
+                         "--cgroup-parent", "blastbox-test/jails",
                          "--uplink", "mailtor=/run/netns/bbgw-mailtor,exit=tor",
                          "--uplink", "legacy=/run/netns/bbgw-legacy"])
     assert [(u.name, u.exit) for u in args.uplinks] == [("mailtor", "tor"), ("legacy", "")]
