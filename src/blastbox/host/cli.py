@@ -848,6 +848,15 @@ def _node_finalizer_cmd(args: argparse.Namespace) -> int:
               "finalizer signs the receipt on every node result. Pass --no-receipts to run "
               "WITHOUT receipts.", file=sys.stderr)
         return 1
+    # The finalizer is ALWAYS a separate process from the ingress that holds the claims, so the
+    # factory's in-memory fallback can never be right here: it is empty, `get(job_id)` misses,
+    # and every node result is finalised as "failed (claim lost)" -- while the process looks
+    # healthy. Refuse instead of warning.
+    if not (os.environ.get("BLASTBOX_DATABASE_URL") or "").strip():
+        print("error: BLASTBOX_DATABASE_URL is unset; node-finalizer would use a private "
+              "in-memory job store and finalise every node result as 'claim lost'. Set "
+              "BLASTBOX_DATABASE_URL to the same job store as the ingress.", file=sys.stderr)
+        return 1
     if args.no_receipts:
         log.warning("node-finalizer running with --no-receipts: results from nodes will be "
                     "marked DONE with NO signed receipt")

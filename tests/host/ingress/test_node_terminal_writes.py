@@ -176,6 +176,7 @@ def test_finalizer_errors_at_startup_when_a_pki_is_present_and_not_finalizer_onl
     monkeypatch.setattr(node_finalizer, "NodeFinalizer", Fake)
     import blastbox.host.jobs.factory as jf
     monkeypatch.setattr(jf, "build_job_store_from_env", lambda *a, **k: InMemoryJobStore())
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "sqlite:///unused-the-factory-is-stubbed")
     with caplog.at_level(logging.WARNING):
         assert cli.main(["node-finalizer", "--once", "--no-receipts"]) == 0
     hits = [r for r in caplog.records if ENV in r.getMessage()]
@@ -201,6 +202,7 @@ def test_finalizer_is_quiet_without_a_pki(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(node_finalizer, "NodeFinalizer", Fake)
     import blastbox.host.jobs.factory as jf
     monkeypatch.setattr(jf, "build_job_store_from_env", lambda *a, **k: InMemoryJobStore())
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "sqlite:///unused-the-factory-is-stubbed")
     with caplog.at_level(logging.WARNING):
         assert cli.main(["node-finalizer", "--once", "--no-receipts"]) == 0
     assert not [r for r in caplog.records if ENV in r.getMessage()]
