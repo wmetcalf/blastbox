@@ -147,6 +147,10 @@ def _probe(prefix: str, stdin: bytes | None) -> dict[str, object]:
 def test_the_probe_is_not_eperm_without_the_filter() -> None:
     """Oracle self-check: without the filter the probe calls are NOT EPERM, so an EPERM under
     the filter is the filter's and not the kernel's privilege check."""
+    # The sandbox conftest simulates Linux in-process; the probe subprocess runs on the real
+    # kernel, and the syscall numbers are Linux's.
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux syscall oracle; host kernel is not Linux")
     if platform.machine() not in ("x86_64", "aarch64"):
         pytest.skip("probe numbers known for x86_64/aarch64 only")
     got = _probe("", None)
