@@ -431,6 +431,7 @@ def test_host_clock_is_corrected_before_guest_receives_document(tmp_path, monkey
     target = time.time() + 21600
     calls = []
     monkeypatch.setattr(fc_warm.time, 'clock_settime', lambda clock, value: calls.append((clock,value)))
+    monkeypatch.setattr(fc_warm.os, 'geteuid', lambda: 0)  # root agent: no clock service
     guest = VsockWarmControl(tmp_path/'in', tmp_path/'out', listener=_FakeListener(guest_end))
     send_frame(host_end, json.dumps({'filename':'sample.bin','host_time':target}).encode())
     send_frame(host_end, b'untrusted')
@@ -469,6 +470,7 @@ def test_host_clock_permission_failure_refuses_job(tmp_path, monkeypatch):
     host_end, guest_end=socket.socketpair()
     def denied(*_):raise PermissionError('clock denied')
     monkeypatch.setattr(fc_warm.time,'clock_settime',denied)
+    monkeypatch.setattr(fc_warm.os,'geteuid',lambda: 0)  # root agent: direct clock_settime
     guest=VsockWarmControl(tmp_path/'in',tmp_path/'out',listener=_FakeListener(guest_end))
     send_frame(host_end,json.dumps({'filename':'sample.bin','host_time':time.time()+21600}).encode())
     send_frame(host_end,b'untrusted')

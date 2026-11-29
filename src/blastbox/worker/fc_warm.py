@@ -57,18 +57,37 @@ _ACCEPT_POLL_S: float = 1.0
 ListenerFactory = Callable[[int], "socket.socket"]
 
 
+# PID 1 starts sync_clock.py in the background with no readiness barrier, and the service
+# binds its socket before listen(): a GO that arrives while it is starting finds no socket, or a
+# socket that refuses connects. Wait for it this long before failing the job.
+_CLOCK_SERVICE_WAIT_S: float = 5.0
+_CLOCK_SERVICE_POLL_S: float = 0.05
+
+
 def _set_host_clock(value: float) -> None:
     """Use PID 1's one-shot clock service when the guest agent is unprivileged."""
     path = "/tmp/blastbox-clock.sock"
-    if Path(path).exists():
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as clock:
-            clock.settimeout(5)
-            clock.connect(path)
-            clock.sendall(struct.pack("!d", value))
-            if clock.recv(16) != b"OK":
-                raise ValueError("guest host clock service refused synchronization")
-    else:
-        time.clock_settime(time.CLOCK_REALTIME, value)
+    deadline = time.monotonic() + _CLOCK_SERVICE_WAIT_S
+    while True:
+        if Path(path).exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as clock:
+                    clock.settimeout(5)
+                    clock.connect(path)
+                    clock.sendall(struct.pack("!d", value))
+                    if clock.recv(16) != b"OK":
+                        raise ValueError("guest host clock service refused synchronization")
+                return
+            except (ConnectionRefusedError, FileNotFoundError):
+                # Bound but not yet listening, or gone between exists() and connect().
+                if time.monotonic() >= deadline:
+                    raise
+        elif os.geteuid() == 0:
+            time.clock_settime(time.CLOCK_REALTIME, value)
+            return
+        elif time.monotonic() >= deadline:
+            raise FileNotFoundError(f"guest clock service {path} did not start")
+        time.sleep(_CLOCK_SERVICE_POLL_S)
 
 
 def _default_vsock_listener(port: int) -> "socket.socket":
