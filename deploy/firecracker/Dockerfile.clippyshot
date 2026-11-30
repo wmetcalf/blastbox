@@ -44,6 +44,7 @@ RUN apt-get update \
 
 # blastbox FC guest agent + init + per-rootfs config.
 COPY deploy/firecracker/run_guest.py /opt/blastbox/run_guest.py
+COPY deploy/firecracker/sync_clock.py /opt/blastbox/sync_clock.py
 COPY deploy/firecracker/engines.py /opt/blastbox/engines.py
 COPY deploy/firecracker/init /init
 COPY deploy/firecracker/guest.clippyshot.env /opt/blastbox/guest.env

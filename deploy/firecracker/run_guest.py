@@ -12,6 +12,7 @@ untrusted document per disposable VM).
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import time
@@ -54,7 +55,15 @@ def main() -> None:
         os.getgid(),
     )
 
-    control = VsockWarmControl(input_dir=INPUT_DIR, output_dir=OUTPUT_DIR)
+    # This file is vendored over whatever blastbox the image installed (RedTusk pins a PyPI
+    # wheel): feature-detect host-held idle slots rather than kill PID 1's agent with a
+    # TypeError on an older wheel (marla full sweep, Z2).
+    if "retire_when_idle" in inspect.signature(VsockWarmControl).parameters:
+        control = VsockWarmControl(input_dir=INPUT_DIR, output_dir=OUTPUT_DIR,
+                                  retire_when_idle=False)
+    else:
+        _log.warning("guest blastbox predates host-held idle slots; it self-retires on idle")
+        control = VsockWarmControl(input_dir=INPUT_DIR, output_dir=OUTPUT_DIR)
     # The warm/snapshot tier sets BLASTBOX_WARM_IDLE_TIMEOUT_S high (the HOST reaps
     # idle slots): a snapshot-restored guest must NOT self-retire while it sits warm
     # in the pool. The cold tier keeps the modest default. (The guest clock can also

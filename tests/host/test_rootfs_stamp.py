@@ -45,7 +45,10 @@ def test_from_json_rejects_non_objects() -> None:
 def test_write_into_tree_then_read_from_dir(tmp_path: Path) -> None:
     written = rfs.write_into_tree(tmp_path, _stamp())
     assert written == tmp_path / rfs.STAMP_PATH
-    assert rfs.read(tmp_path) == _stamp()
+    # The tree's guest features are detected at write time (an empty tree ships none).
+    from dataclasses import replace
+
+    assert rfs.read(tmp_path) == replace(_stamp(), guest_features="-")
 
 
 def test_read_from_dir_says_unstamped_not_missing_file(tmp_path: Path) -> None:

@@ -1131,11 +1131,12 @@ class VsockHostWarmControl:
         # .get() parsing, so BOTH mixed-version directions stay safe: an old guest never sends one
         # (the host just never learns the answer), and a new guest never sends one unsolicited, so
         # an old host is not handed a frame it would mistake for the status.
-        header = json.dumps(
-            {"filename": path.name, "params": dict(spec.params), "ack": True}
-        ).encode("utf-8")
         conn = self._connect(deadline=deadline)
         self._conn = conn
+        header = json.dumps(
+            {"filename": path.name, "params": dict(spec.params), "ack": True,
+             "host_time": time.time()}
+        ).encode("utf-8")
         if deadline is not None:
             conn.settimeout(max(0.0, deadline - time.monotonic()))
         send_frame(conn, header)

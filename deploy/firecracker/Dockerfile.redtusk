@@ -48,6 +48,7 @@ RUN rm -f /usr/local/bin/python3 \
 # blastbox FC guest agent + init + per-rootfs config. The output-disk mountpoint
 # MUST exist at build time (the root fs boots read-only).
 COPY deploy/firecracker/run_guest.py /opt/blastbox/run_guest.py
+COPY deploy/firecracker/sync_clock.py /opt/blastbox/sync_clock.py
 COPY deploy/firecracker/engines.py /opt/blastbox/engines.py
 COPY deploy/firecracker/init /init
 COPY deploy/firecracker/guest.redtusk.env /opt/blastbox/guest.env

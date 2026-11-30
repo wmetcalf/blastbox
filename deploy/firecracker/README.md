@@ -48,3 +48,27 @@ pytest tests/host/runtime/test_firecracker.py::TestFirecrackerLiveBoot::test_liv
 The job round-trip (GO + input + DONE over vsock, output on `/dev/vdb`) is the
 documented follow-on; it reuses this same vsock channel and the slot the agent
 already holds.
+
+### Restored guest wall clocks
+
+The host includes its current UTC epoch in the vsock job header. Before reading
+input bytes, the guest corrects its realtime clock; monotonic job deadlines are
+unchanged. This prevents old snapshots from producing stale report timestamps,
+false future-document-date indicators, or TLS clock errors.
+
+The guest init starts `/opt/blastbox/sync_clock.py` as a one-shot service. Its Unix
+socket is owned by the worker UID with mode 0600. It accepts one bounded binary
+timestamp, sets only CLOCK_REALTIME, acknowledges, removes its socket, and exits.
+The engine remains non-root; no setuid program or process capability is added.
+`run_guest.py` runs over any installed blastbox: an image whose blastbox predates this
+change (e.g. a pinned PyPI wheel) keeps the old idle self-retire and has no clock
+correction. A missing/failed clock service refuses a skewed-clock job before engine
+execution. Older hosts omit the timestamp, so mixed-version deployments cannot claim
+clock correction until both host and guest have been upgraded.
+
+The rootfs stamp records `clock-sync` only for an image whose `/init` is byte-identical to a
+blastbox init (its sha256 is in `KNOWN_CLOCK_INITS`, `src/blastbox/host/rootfs_stamp.py`) and
+that ships `/opt/blastbox/sync_clock.py`; preflight FAILs a warm image missing either file. A
+custom or hand-edited init is not judged: preflight WARNs. **Editing this `init` means adding its
+digest to `KNOWN_CLOCK_INITS`** (a test fails until you do); keep old digests while images built
+from them may still be deployed.

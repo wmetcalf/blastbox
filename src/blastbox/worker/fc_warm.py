@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import socket
+import struct
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -53,6 +55,39 @@ _VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
 _ACCEPT_POLL_S: float = 1.0
 
 ListenerFactory = Callable[[int], "socket.socket"]
+
+
+# PID 1 starts sync_clock.py in the background with no readiness barrier, and the service
+# binds its socket before listen(): a GO that arrives while it is starting finds no socket, or a
+# socket that refuses connects. Wait for it this long before failing the job.
+_CLOCK_SERVICE_WAIT_S: float = 5.0
+_CLOCK_SERVICE_POLL_S: float = 0.05
+
+
+def _set_host_clock(value: float) -> None:
+    """Use PID 1's one-shot clock service when the guest agent is unprivileged."""
+    path = "/tmp/blastbox-clock.sock"
+    deadline = time.monotonic() + _CLOCK_SERVICE_WAIT_S
+    while True:
+        if Path(path).exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as clock:
+                    clock.settimeout(5)
+                    clock.connect(path)
+                    clock.sendall(struct.pack("!d", value))
+                    if clock.recv(16) != b"OK":
+                        raise ValueError("guest host clock service refused synchronization")
+                return
+            except (ConnectionRefusedError, FileNotFoundError):
+                # Bound but not yet listening, or gone between exists() and connect().
+                if time.monotonic() >= deadline:
+                    raise
+        elif os.geteuid() == 0:
+            time.clock_settime(time.CLOCK_REALTIME, value)
+            return
+        elif time.monotonic() >= deadline:
+            raise FileNotFoundError(f"guest clock service {path} did not start")
+        time.sleep(_CLOCK_SERVICE_POLL_S)
 
 
 def _default_vsock_listener(port: int) -> "socket.socket":
@@ -89,12 +124,18 @@ class VsockWarmControl:
         listener: "socket.socket | None" = None,
         listener_factory: ListenerFactory = _default_vsock_listener,
         ready_socket_factory: Callable[[], "socket.socket"] = _default_vsock_factory,
+        retire_when_idle: bool = True,
     ) -> None:
         self._input_dir = Path(input_dir)
         self._output_dir = Path(output_dir)
         self._ready_port = ready_port
         self._max_input = max_input_bytes
         self._ready_factory = ready_socket_factory
+        # Snapshot pools own slot retirement. Their PID 1 remains alive after the
+        # worker returns, so self-retirement otherwise leaves a live VM with no
+        # consumer for its job socket. Keep waiting until the host assigns/reaps it.
+        # The accepted connection still has the bounded read deadline below.
+        self._retire_when_idle = retire_when_idle
         # Bind the job listener NOW — before signal_ready — so a host connect that
         # races just after READY still finds a listener (listen backlog queues it).
         self._listener = listener if listener is not None else listener_factory(job_port)
@@ -125,7 +166,7 @@ class VsockWarmControl:
             except (TimeoutError, socket.timeout):
                 # Per-tick accept timeout (or a restore jump just reset us): only a
                 # genuinely elapsed idle deadline retires the slot.
-                if idle.expired():
+                if self._retire_when_idle and idle.expired():
                     raise WarmTimeout(
                         f"no job arrived within {timeout_s}s idle timeout"
                     ) from None
@@ -144,6 +185,21 @@ class VsockWarmControl:
                 # AttributeError (NOT caught below) — validate the shape so it fails cleanly.
                 raise ValueError("warm job header must be a JSON object")
             header: dict[str, Any] = header_obj
+            # Snapshot clocks can lag hours behind the host. Sync before reading
+            # untrusted input so TLS and document-date checks use current UTC.
+            # This control field is host-generated, never an engine parameter.
+            if "host_time" in header:
+                host_time = header["host_time"]
+                if (type(host_time) not in (int, float)
+                        or not 946684800 <= host_time <= 4102444800 or not math.isfinite(host_time)):
+                    raise ValueError("invalid host clock timestamp")
+                if abs(time.time() - host_time) > 1.0 or Path("/tmp/blastbox-clock.sock").exists():
+                    _set_host_clock(host_time)
+                    _log.info("fc_warm.host_clock synchronized")
+            elif Path("/tmp/blastbox-clock.sock").exists():
+                # An older host cannot correct the clock, but still retire the
+                # one-shot root service before handing bytes to the engine.
+                _set_host_clock(time.time())
             input_bytes = recv_frame(conn, max_len=self._max_input, deadline=deadline)
         except (OSError, ValueError, ConnectionError) as exc:
             try:
