@@ -546,8 +546,9 @@ def _org_binding(ca_cert_pem: bytes, d: Path, org: str) -> str:
     where that org IS this CA: the loadout CA run with ``--org acme`` would otherwise
     refuse -- and so discard -- every acme CSR, because none verifies under it.
     """
-    want = x509.load_pem_x509_certificate(ca_cert_pem).public_bytes(
-        serialization.Encoding.DER)
+    # The KEY, not the certificate bytes: a same-key re-issue of the CA cert (a new
+    # validity window) is the same authority and must still bind.
+    want = _spki(x509.load_pem_x509_certificate(ca_cert_pem).public_key())
     try:
         if org == DEFAULT_ORG:
             raw = _read_capped(Path(d) / "ca.crt", _MAX_ANCHOR_BYTES)
@@ -565,8 +566,8 @@ def _org_binding(ca_cert_pem: bytes, d: Path, org: str) -> str:
     except (OSError, _Unreadable) as exc:
         return f"error: cannot read {d}'s anchor for org {org}: {exc}"
     try:
-        got = x509.load_pem_x509_certificate(raw).public_bytes(serialization.Encoding.DER)
-    except ValueError:
+        got = _spki(x509.load_pem_x509_certificate(raw).public_key())
+    except (ValueError, UnsupportedAlgorithm):
         return f"error: {d}'s anchor for org {org} is not a certificate"
     if got != want:
         return (f"error: {d}'s anchor for org {org} is not this CA; refusing to touch "
@@ -997,7 +998,8 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None,
     :class:`PartialRevoke`; the others are revoked regardless. Certs are matched by verifying them (expired ones too) against ``pki_dir``'s
     CA, never a node dir's own ``ca.crt``. Queued CSRs are deleted from ``org``'s queue
     only: another org's node of the same name is not touched. A dir whose anchor for
-    ``org`` is a DIFFERENT CA is not touched at all and is reported (:class:`PartialRevoke`). Returns the cert files removed.
+    ``org`` is a DIFFERENT CA keeps its queue (reported, :class:`PartialRevoke`), but the
+    certs this CA signed there are still revoked. Returns the cert files removed.
     Raises ValueError for a malformed node id or org, OSError for an unreadable CA.
     """
     if not _PKI_NODE_ID.match(node_id):
@@ -1040,10 +1042,10 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None,
                               "its regular certs were revoked, the links were not followed"))
         binding = _org_binding(anchor.cert_pem, d, org)
         if binding not in (_BOUND, _ABSENT):
-            # This dir trusts a DIFFERENT CA for org: revoking under org here is not ours
-            # to do. Nothing in it is touched; the run reports it (exit non-zero).
-            failed.append((d, binding))
-            continue
+            # This dir trusts a DIFFERENT CA for org (or its anchor is unreadable): its org
+            # queue is not ours, so it is skipped and reported (exit non-zero). Revocation
+            # must never be blockable, though: the certs THIS CA signed are still deleted.
+            failed.append((d, f"queue skipped: {binding}"))
         with_queue[d] = binding == _BOUND
         if not one(d, REVOKE_LOCK_WAIT_S, with_queue[d]):
             unlocked.append(d)

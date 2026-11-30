@@ -1196,3 +1196,30 @@ def test_an_oversized_cert_defers_instead_of_dropping_out_of_the_intersection(tm
     assert outcome.startswith("deferred") and "node-n1.crt" in outcome
     assert "bytes" in outcome and "links are refused" not in outcome   # said as it is
     assert pending(d) == ["n1"]
+
+
+def test_a_garbled_node_dir_ca_crt_never_blocks_revocation(tmp_path):
+    """A mismatched ca.crt skips the queue, but the certs THIS CA signed are still revoked."""
+    ca, ca_dir, i1, _i2 = _split(tmp_path)
+    queue_csr(i1, "n1", make_csr("n1")[0])
+    (i1 / "ca.crt").write_bytes(b"garbage")
+    with pytest.raises(node_renew.PartialRevoke) as exc:
+        node_renew.revoke(ca_dir, "n1", node_dirs=[i1])
+    assert not (i1 / "node-n1.crt").exists()
+    assert any(d == i1 and "queue" in why for d, why in exc.value.failed)
+    assert pending(i1) == ["n1"]                    # the queue part was skipped, reported
+
+
+def test_org_binding_accepts_a_same_key_reissued_ca_crt(tmp_path):
+    import datetime
+    ca, ca_dir, i1, _i2 = _split(tmp_path)
+    old = x509.load_pem_x509_certificate(ca.cert_pem)
+    key = serialization.load_pem_private_key(ca.key_pem, password=None)
+    reissued = (x509.CertificateBuilder().subject_name(old.subject).issuer_name(old.subject)
+                .public_key(old.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(old.not_valid_before_utc)
+                .not_valid_after(old.not_valid_after_utc + datetime.timedelta(days=1))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                .sign(key, hashes.SHA256()))
+    (i1 / "ca.crt").write_bytes(reissued.public_bytes(serialization.Encoding.PEM))
+    assert node_renew._org_binding(ca.cert_pem, i1, pki.DEFAULT_ORG) == node_renew._BOUND
