@@ -260,8 +260,18 @@ class FCConfig:
     fc_vsock_guest_cid: int = 3
     scratch_root: str = "/tmp/blastbox-fc-slots"
     max_extracted_bytes: int = 512 * 1024 * 1024  # 512 MiB
+    #: net/1 (BLASTBOX_FC_NET_UPLINK): the jail helper uplink this pool's snapshot bases boot
+    #: with and every restore uses (a generation is pinned to it). "" = offline (today). Jailed
+    #: only -- unjailed Firecracker has no networked mode (docs/design/fc-network-through-jail.md).
+    fc_net_uplink: str = ""
 
     def __post_init__(self) -> None:
+        if self.fc_net_uplink:
+            from blastbox.host.runtime.fc_jail_helper import UPLINK_NAME_RE
+
+            if not UPLINK_NAME_RE.fullmatch(self.fc_net_uplink):
+                raise ValueError(f"BLASTBOX_FC_NET_UPLINK={self.fc_net_uplink!r}: one uplink "
+                                 f"name ({UPLINK_NAME_RE.pattern}) declared on the jail helper")
         if self.fc_vcpu_count < 1:
             raise ValueError(
                 f"fc_vcpu_count must be >= 1, got {self.fc_vcpu_count}"
@@ -321,6 +331,7 @@ class FCConfig:
             (_ENV_FC_VCPU, "fc_vcpu_count", _get_int),
             (_ENV_FC_MEM_MIB, "fc_mem_mib", _get_int),
             (_ENV_FC_OUTDISK_MIB, "fc_outdisk_mib", _get_int),
+            ("BLASTBOX_FC_NET_UPLINK", "fc_net_uplink", _get_str),
         ]:
             val = coerce(env_key)
             if val is not None:

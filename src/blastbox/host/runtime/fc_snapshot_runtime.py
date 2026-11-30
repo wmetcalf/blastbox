@@ -28,6 +28,12 @@ import threading
 import time
 import uuid
 from pathlib import Path
+
+from blastbox.observability.metrics import (
+    FC_NET_BASE_MARKED_TOTAL,
+    FC_NET_BASE_UNMARKED_TOTAL,
+)
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from blastbox.worker.warm import AckCapability
@@ -91,6 +97,43 @@ def _vsock_ready_check_factory(vsock_path: Path,
     return _wait
 
 
+#: Ruling M: how often (and how far apart) a pending helper identity is re-asked at selection.
+_PENDING_HELLO_TRIES = 5
+_PENDING_HELLO_WAIT_S = 1.0
+
+
+def admitted_uplink(uplink: str, info: "Mapping[str, Any]"
+                    ) -> "tuple[str, str, str, bool]":
+    """AD2-S: ``(uplink, exit, why, refuse_tier)`` for a networked pool on ``uplink`` against a
+    hello-shaped ``info`` (supports_net, identity, uplinks) -- the decisions
+    select_snapshot_runtime makes, shared with ``pki node-status``. Admitted: ``(uplink, exit,
+    "", False)``. Not served networked -- the tier builds OFFLINE either way (AG3) -- with
+    ``("", "", why, False)`` (weak or still-pending identity, no exit= declared) or ``("", "",
+    why, True)`` (no net/1, the uplink not listed: logged at ERROR, the operator must act).
+    Re-decided at every base rebuild."""
+    if not info.get("supports_net"):
+        return "", "", "the jail helper does not offer net/1 (networked jails); upgrade it", True
+    uplinks = info.get("uplinks") or {}
+    entry = uplinks.get(uplink) if isinstance(uplinks, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return "", "", (f"the jail helper offers no uplink {uplink!r} (it offers "
+                        f"{', '.join(sorted(uplinks)) or 'none'}); add --uplink {uplink}="
+                        "/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it"), True
+    exit_ = str(entry.get("exit") or "")
+    identity = info.get("identity")
+    if identity == "inode":
+        return "", "", ("the jail helper has only a weak netns identity (kernel lacks NS_GET_ID "
+                        "and SO_NETNS_COOKIE, needs >=5.14)"), False
+    if identity == "pending" and exit_:
+        # AI2: a definite per-uplink error (no exit= declared, below) outranks a pending one.
+        return "", "", ("the jail helper's netns identity is still pending (the next base "
+                        "rebuild re-decides)"), False
+    if not exit_:
+        return "", "", (f"the jail helper declares no exit for uplink {uplink} ("
+                        f"{entry.get('error') or 'no exit= declared'})"), False
+    return uplink, exit_, "", False
+
+
 class SnapshotSlotRuntime:
     """A :class:`~blastbox.host.pool.SlotRuntime` whose ``spawn`` restores a warm
     snapshot instead of cold-booting.
@@ -113,7 +156,10 @@ class SnapshotSlotRuntime:
         settle_s: float = 1.0,
         ack_capable: "AckCapability | None" = None,
         clock: Callable[[], float] = time.monotonic,
+        jailed: bool = False,
     ) -> None:
+        #: net/1 needs the jail helper (U3): an unjailed pool never answers supports_net_policy.
+        self._jailed = jailed
         # Shared with every VsockHostWarmControl handed out (see host_warm_control) AND with the
         # base-build ready listener, which is the only place the advertisement is visible in
         # snapshot mode -- restored guests never signal readiness again.
@@ -180,6 +226,9 @@ class SnapshotSlotRuntime:
         else:
             self._manager.build()   # a manager without the seam (a test double)
         slot_id = str(uuid.uuid4())
+        # Ruling C: sequenced BEFORE the helper call, so a restore verified on an older gateway
+        # that completes late can never rewind a newer observation.
+        gen_seq = self._next_gen_seq()
         handle = self._manager.restore(slot_id)
         # The epoch of the artifact restore() ACTUALLY PINNED for this slot, read after the fact
         # from the manager. Sampling build_epoch beforehand answered "what is current now", and an
@@ -243,8 +292,20 @@ class SnapshotSlotRuntime:
             raise
 
         with self._lock:
+            # The base generation this slot restored from (probe-failure evidence is per BASE,
+            # S3) -- set BEFORE the handle is published, so no prune sees it without one (K).
+            with contextlib.suppress(Exception):
+                handle.net_base_gen = _ack_gen  # type: ignore[attr-defined]
+            self._last_base = _ack_gen        # ruling N's fallback for a manager w/o build_epoch
             self._handles[slot_id] = handle
             self._restored_at[slot_id] = self._clock()
+        self._prune_base_state(_ack_gen)
+        # The gateway generation the helper verified for THIS spawn is the current one (T2).
+        spawned: Any = getattr(handle, "jail_net", None)
+        if getattr(spawned, "uplink_gen", None) is not None:
+            # AD1-S: (gen, exit) IS the gateway generation -- a re-declared exit is a new one.
+            self._observe_gen(spawned.uplink, gen_seq, spawned.uplink_gen,
+                              str(getattr(spawned, "uplink_exit", "") or ""))
 
         _log.info("snapshot.spawn slot_id=%s workdir=%s", slot_id, slot_workdir)
         return Slot(
@@ -278,11 +339,169 @@ class SnapshotSlotRuntime:
         if callable(present):
             # The FC handle answers for itself: a jailed microVM's socket is only visible to
             # the jail helper.
-            return bool(present())
-        try:
-            return Path(handle.vsock_uds).exists()  # type: ignore[attr-defined]
-        except OSError:
+            ready = bool(present())
+        else:
+            try:
+                ready = Path(handle.vsock_uds).exists()  # type: ignore[attr-defined]
+            except OSError:
+                ready = False
+        if (ready and self._net_uplink() and not getattr(handle, "network_capable", None)
+                and getattr(handle, "jail_net", None) is not None):     # a NIC to probe
+            # Learn whether the guest network helper answers, but do NOT gate readiness on it:
+            # offline jobs run on any slot; only EGRESS claims need a capable slot
+            # (supports_net_policy / configure_network).
+            self._probe_net(handle)
+        return ready
+
+    def _probe_net(self, handle: Any) -> bool:
+        from blastbox.host.runtime.fc_guest_net import probe_guest_network
+
+        connect = getattr(handle, "connect_vsock", None)
+        # None = the jail helper could not be asked: unknown. Re-probed by maintain_idle on a
+        # later maintenance pass (R2); readiness never waits for it.
+        handle.network_capable = probe_guest_network(connect) if callable(connect) else False
+        if handle.network_capable:
+            # ANY success on a base (readiness, configure, maintenance) proves it CAN be
+            # networked: its recycle count resets and its mark lifts (T3).
+            base = getattr(handle, "net_base_gen", None)
+            if base is not None:
+                recycles, incapable = self._gen_state()
+                lifted = False
+                with self._lock:                  # ruling K: every mutation under _lock
+                    recycles.pop(base, None)
+                    if base in incapable:
+                        incapable.discard(base)
+                        FC_NET_BASE_UNMARKED_TOTAL.inc()
+                        lifted = True
+                if lifted:
+                    _log.info("snapshot.net_base_capable_again base_gen=%s", base)
+        return bool(handle.network_capable)
+
+    def slot_net_capable(self, slot: Slot) -> bool:
+        """Cached: this slot's guest network helper answered (used inside claim's scan, so it
+        never does I/O). The probe itself runs on the readiness tick."""
+        handle = self._get(slot.slot_id)
+        return bool(self._net_uplink() and getattr(handle, "network_capable", None)
+                    and getattr(handle, "net_evidence", None) is None
+                    and self._handle_net_usable(handle))
+
+    # ------------------------------------------------------------------
+    # net/1: networked warm restores (docs/design/fc-network-through-jail.md)
+    # ------------------------------------------------------------------
+
+    def _net_uplink(self) -> str:
+        """This pool's uplink when it is networked: jailed, BLASTBOX_FC_NET_UPLINK set (the
+        target) and ADMITTED -- the shared NetAdmission, re-decided at each base rebuild (AG3)."""
+        uplink = str(getattr(self._cfg, "fc_net_uplink", "") or "")
+        adm = self._admission
+        if adm is not None and uplink:
+            uplink = adm.uplink
+        return uplink if uplink and self._jailed else ""
+
+    #: AC-S: the exit the ROOT declared for this pool's uplink (hello, at startup selection);
+    #: "" serves no egress warm. Without a NetAdmission (a hand-built runtime) only.
+    _declared_net_exit: str = ""
+    #: AG3: the networked admission shared with the launcher (select_snapshot_runtime), or None.
+    _admission: Any = None
+
+    def _net_exit(self) -> str:
+        """AD1-S: the exit of the LATEST observation of this pool's uplink (each networked
+        spawn reports it), falling back to the hello-time declaration before any spawn -- so a
+        helper restarted with a re-declared exit re-decides the route, as a restart would."""
+        seen = self.current_exit(self._net_uplink())
+        adm = self._admission
+        declared = adm.exit if adm is not None else self._declared_net_exit
+        return str(seen if seen is not None else (declared or ""))
+
+    def warm_route(self, personality: Any) -> "Any":
+        """AC-S (marla round 12): the STATIC warm route for ``personality`` -- this pool's
+        post-selection uplink and its root-declared exit, when warm_refusal admits it -- or
+        None. No slot liveness: the grants gate and the warm branch read the same answer."""
+        from blastbox.host.runtime.fc_guest_net import route_for
+
+        return route_for(personality, self._net_uplink(), self._net_exit())
+
+    def supports_net_policy(self, personality: Any) -> bool:
+        """Whether an egress job with ``personality`` may take a warm slot here: it has a warm
+        route (warm_route), and at least one live slot whose guest helper answered."""
+        if self.warm_route(personality) is None:
             return False
+        with self._lock:
+            handles = list(self._handles.values())
+        for h in handles:
+            # Capable AND not already activated: a slot running an egress job is no capacity.
+            if (getattr(h, "network_capable", None) and getattr(h, "net_evidence", None) is None
+                    and self._handle_net_usable(h)):
+                try:
+                    if self._proc_alive(h):
+                        return True
+                except Exception:  # noqa: BLE001 - an unreachable helper: not this slot
+                    continue
+        return False
+
+    def configure_network(self, slot: Slot, personality: Any,
+                          route: Any = None) -> "dict[str, Any]":
+        """Open this slot's network and configure its guest, IN ORDER, before any input:
+        the jail was sealed at restore; ``net_up`` opens the jail's path to the uplink
+        (single attempt, helper-side); then the guest helper is told its lease and must
+        acknowledge. Returns the Safety Label evidence. Any failure raises: the dispatcher
+        fails the job and the slot is recycled dirty -- never retried, never sent input."""
+        from blastbox.host.netpolicy import fc_uplink
+        from blastbox.host.runtime.fc_guest_net import configure_guest_network
+
+        from blastbox.host.runtime.fc_guest_net import _resolvers
+
+        _resolvers(personality)     # an invalid resolver config fails BEFORE any net_up (C11)
+        uplink = self._net_uplink()
+        # AD1-S, the enforcement point: the slot's gateway must BE the exit the grants gate
+        # judged (``route``; else the current route). A slot of another exit is stale -- refused
+        # BEFORE net_up with uplink_replaced, so the dispatcher requeues it blame-free.
+        jnet0 = getattr(self._get(slot.slot_id), "jail_net", None)
+        judged = route if route is not None else self.warm_route(personality)
+        slot_exit = str(getattr(jnet0, "uplink_exit", "") or "")
+        if judged is not None and jnet0 is not None and slot_exit != judged.exit:
+            from blastbox.host.runtime.fc_jail import JailError
+
+            raise JailError("uplink_replaced",
+                            f"slot's gateway is exit={slot_exit or 'undeclared'}, the job was "
+                            f"judged for exit={judged.exit}: the slot is stale")
+        if self.warm_route(personality) is None:
+            raise RuntimeError(f"personality {personality.name!r} (uplink "
+                               f"{fc_uplink(personality)!r}) cannot run on this pool's uplink "
+                               f"{uplink or 'none'!r}")
+        handle: Any = self._get(slot.slot_id)
+        if handle is None or not (getattr(handle, "network_capable", None)
+                                  or self._probe_net(handle)):
+            raise RuntimeError("slot lacks a verified guest network helper")
+        if getattr(handle, "net_evidence", None) is not None:
+            raise RuntimeError("network already activated for this slot")
+        jnet = getattr(handle, "jail_net", None)
+        if jnet is None or jnet.uplink != uplink:
+            raise RuntimeError("slot was not restored on this pool's uplink")
+        # Marked BEFORE the attempt: a failure part-way must not be retried on this slot.
+        handle.net_evidence = {}
+        gen_seq = self._next_gen_seq()
+        try:
+            up = handle.proc.net_up()
+        except Exception as exc:
+            if getattr(exc, "code", None) == "uplink_replaced":
+                # A gen mismatch names the current generation: every slot of another one is
+                # stale -- not advertised, recycled by maintain_idle without blame (S4, T2).
+                # Without current_gen (this jail's veth vanished) only THIS slot is retired:
+                # net_evidence={} already makes it one-use, and _current_gen is untouched.
+                current = (getattr(exc, "info", None) or {}).get("current_gen")
+                if current is not None:
+                    self._observe_gen(jnet.uplink, gen_seq, current)
+                _log.warning("snapshot.uplink_replaced uplink=%s gen=%s current=%s: recycling "
+                             "its slots", jnet.uplink, getattr(jnet, "uplink_gen", None), current)
+            raise
+        config = configure_guest_network(handle.connect_vsock, jnet, personality)
+        evidence = {**up, "policy": personality.name, "exit_driver": personality.exit_driver,
+                    "guest_cidr": config["guest_cidr"], "dns": config["dns"]}
+        handle.net_evidence = evidence
+        _log.info("snapshot.net_up slot_id=%s uplink=%s guest=%s policy=%s", slot.slot_id,
+                  evidence.get("uplink"), evidence["guest_cidr"], personality.name)
+        return evidence
 
     def is_alive(self, slot: Slot) -> "bool | None":
         """True iff the restored Firecracker process is still running; None for a jailed slot
@@ -324,6 +543,184 @@ class SnapshotSlotRuntime:
         _log.warning("snapshot.base_invalidated had_artifact=%s -- next spawn rebuilds the base",
                      bool(discarded))
 
+    #: R2: an IDLE networked slot whose guest network helper has not answered is re-probed on
+    #: a later maintenance pass, with backoff; NET_PROBE_FAILURES definite refusals recycle it.
+    NET_PROBE_FAILURES = 3
+    _net_probe_backoff_s = 5.0
+
+    #: S3: after this many probe-failure recycles of ONE base generation with no successful probe,
+    #: the base cannot be networked: its slots stay, serving offline jobs.
+    NET_BASE_RECYCLES = 3
+
+    def net_incapable_generations(self) -> "set[object]":
+        """Base generations marked net-incapable (also counted: blastbox_fc_net_base_*_total)."""
+        return set(self.__dict__.setdefault("_net_incapable", set()))
+
+    def _gen_state(self) -> "tuple[dict[object, int], set[object]]":
+        d = self.__dict__
+        return d.setdefault("_net_base_recycles", {}), d.setdefault("_net_incapable", set())
+
+    def _prune_base_state(self, new_base: object) -> None:
+        """Ruling H (marla round 6): forget the recycle counts and marks of bases no live slot
+        restores from any more (a rotation or invalidation rebuilt them away). A dropped mark
+        counts as unmarked, so marked_total - unmarked_total == marks held now."""
+        recycles, incapable = self._gen_state()
+        forgotten: "list[object]" = []
+        # Ruling N (marla round 8): the CURRENT base -- the epoch the next restore() pins -- is
+        # always live. Read BEFORE _lock: build_epoch takes the manager's _build_lock, and the
+        # two are never nested. A manager without it falls back to the last published base.
+        try:
+            current = getattr(self._manager, "build_epoch", None)
+        except Exception:  # noqa: BLE001 - a manager that cannot say: use the fallback
+            current = None
+        with self._lock:          # ruling K: the scan and the removals under ONE hold
+            if not recycles and not incapable:
+                return
+            live = {getattr(h, "net_base_gen", None) for h in self._handles.values()}
+            if new_base is not None:
+                live.add(new_base)
+            if current is not None:
+                live.add(current)
+            else:
+                live.add(self.__dict__.get("_last_base"))
+            for base in [b for b in list(recycles) if b not in live]:
+                recycles.pop(base, None)
+            for base in [b for b in list(incapable) if b not in live]:
+                if base in incapable:                     # idempotent: count real removals
+                    incapable.discard(base)
+                    FC_NET_BASE_UNMARKED_TOTAL.inc()
+                    forgotten.append(base)
+        for base in forgotten:                            # logged after the lock is released
+            _log.info("snapshot.net_base_forgotten base_gen=%s: no live slot of it", base)
+
+    def _gen_lock(self) -> threading.Lock:
+        return self.__dict__.setdefault("_gen_obs_lock", threading.Lock())  # type: ignore[no-any-return]
+
+    def _next_gen_seq(self) -> int:
+        """A monotonic sequence number, taken BEFORE each helper call that can report a gateway
+        generation (spawn, net_up): observations are ordered by when they STARTED (ruling C).
+
+        Accepted residual (ruling J): start order is not verification order. A restore that
+        started earlier but verified a replacement gateway later loses to a later-started
+        observation of the old one. The bound: it needs a gateway swap inside one restore's
+        pre-verify window, and costs one recycled valid slot plus one blame-free requeue
+        (uplink_replaced is stale: no net_setup_attempts charged); the next observation (the
+        stale slot's own refused net_up) heals it. Only a helper-side stamp could be exact."""
+        with self._gen_lock():
+            seq = int(self.__dict__.get("_gen_seq", 0)) + 1
+            self.__dict__["_gen_seq"] = seq
+        return seq
+
+    def _observe_gen(self, uplink: str, seq: int, gen: object,
+                     exit: "str | None" = None) -> None:
+        """Record ``(gen, exit)`` as ``uplink``'s current gateway generation unless a
+        LATER-started observation is already recorded. ``exit`` None (a refusal names only the
+        gen) keeps the last observed exit. Not a denylist: a generation that becomes current
+        again is current again (T2)."""
+        with self._gen_lock():
+            seen: "dict[str, tuple[int, object, str | None]]" = self.__dict__.setdefault(
+                "_current_gen_map", {})
+            prev = seen.get(uplink)
+            if prev is None or seq > prev[0]:
+                kept = prev[2] if prev is not None else None
+                seen[uplink] = (seq, gen, kept if exit is None else exit)
+
+    def current_exit(self, uplink: str) -> "str | None":
+        """The exit of the latest-STARTED observation of ``uplink`` (AD1-S), or None."""
+        entry = self.__dict__.get("_current_gen_map", {}).get(uplink)
+        return entry[2] if entry is not None else None
+
+    def current_gen(self, uplink: str) -> object:
+        """The gateway generation the helper reported for ``uplink`` in the latest-STARTED
+        observation, or None."""
+        entry = self.__dict__.get("_current_gen_map", {}).get(uplink)
+        return entry[1] if entry is not None else None
+
+    def _gateway_stale(self, handle: Any) -> bool:
+        """Its (gen, exit) is not the current observation's: the gateway was replaced, or
+        re-declared as another exit (AD1-S) -- recycled blame-free (S4/T2)."""
+        jnet = getattr(handle, "jail_net", None)
+        uplink = getattr(jnet, "uplink", "")
+        gen = getattr(jnet, "uplink_gen", None)
+        current = self.current_gen(uplink)
+        if gen is not None and current is not None and current != gen:
+            return True
+        exit_now = self.current_exit(uplink)
+        return exit_now is not None and str(getattr(jnet, "uplink_exit", "") or "") != exit_now
+
+    def _handle_net_usable(self, handle: Any) -> bool:
+        """It has a NIC on this pool's admitted uplink (AG3: once admission can flip at a
+        rebuild, a slot of an old offline base -- no jail_net -- or of another uplink must never
+        be claimed for egress), its gateway generation is the current one, and it is not of a
+        net-incapable base -- unless its OWN probe succeeded: a base mark never hides a verified
+        slot (U4)."""
+        jnet = getattr(handle, "jail_net", None)
+        if jnet is None or getattr(jnet, "uplink", None) != self._net_uplink():
+            return False
+        _, incapable = self._gen_state()
+        base = getattr(handle, "net_base_gen", None)
+        if (base is not None and base in incapable
+                and getattr(handle, "network_capable", None) is not True):
+            return False
+        return not self._gateway_stale(handle)
+
+    def _maintain_net(self, slot: Slot) -> bool:
+        """Re-probe one idle networked slot. False = recycle it (it failed too many probes, or
+        its gateway generation was replaced)."""
+        handle: Any = self._get(slot.slot_id)
+        if handle is None or not self._net_uplink():
+            return True
+        if getattr(handle, "jail_net", None) is None:
+            # A slot of an OLD OFFLINE base, kept serving offline jobs after an offline->
+            # networked re-admission (AG3): it has no NIC (and no listener, AM3), so a probe
+            # can only fail. Never probed, recycled or counted against its base -- the egress
+            # claim already excludes it (_handle_net_usable).
+            return True
+        if self._gateway_stale(handle):
+            return False          # its veth went with the old gateway: recycle, no blame (S4)
+        if (getattr(handle, "network_capable", None)
+                or getattr(handle, "net_evidence", None) is not None):
+            return True
+        recycles, incapable = self._gen_state()
+        base = getattr(handle, "net_base_gen", None)
+        if base is not None and base in incapable:
+            return True           # this base cannot be networked: keep serving offline (S3)
+        now = self._clock()
+        if now < getattr(handle, "net_probe_after", 0.0):
+            return True
+        capable = self._probe_net(handle)
+        if capable:
+            return True                            # _probe_net already cleared the base
+        if handle.network_capable is False:        # a definite answer; None = unknown, retried
+            handle.net_probe_failures = getattr(handle, "net_probe_failures", 0) + 1
+        failures = getattr(handle, "net_probe_failures", 0)
+        if failures >= self.NET_PROBE_FAILURES:
+            if base is None:
+                # A manager without pinned_epoch: no base identity to judge -- per-slot R2
+                # recycling only, never a base mark (T4).
+                _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling",
+                             slot.slot_id, failures)
+                return False
+            with self._lock:                      # ruling K: increment, mark and check together
+                count = recycles.get(base, 0) + 1
+                recycles[base] = count
+                marked = count > self.NET_BASE_RECYCLES
+                if marked and base not in incapable:
+                    FC_NET_BASE_MARKED_TOTAL.inc()
+                    incapable.add(base)
+            if marked:
+                _log.error("snapshot.net_base_incapable base_gen=%s: %d slots of this base never "
+                           "answered the guest network probe; it serves OFFLINE jobs only "
+                           "(egress takes the cold/requeue path) until a probe of it succeeds "
+                           "or it is pruned",
+                           base, count - 1)
+                return True
+            _log.warning("snapshot.net_probe_failed slot_id=%s probes=%d: recycling", slot.slot_id,
+                         failures)
+            return False
+        handle.net_probe_after = now + self._net_probe_backoff_s * (2 ** failures)
+        return True
+
     def maintain_idle(self, slot: Slot, *, budget_s: "float | None" = None) -> bool:
         """Retire an idle slot whose checkpoint is past the snapshot age ceiling.
 
@@ -333,7 +730,9 @@ class SnapshotSlotRuntime:
         from and whether a replacement has been published.
         """
         retire = getattr(self._manager, "slot_should_retire", None)
-        return not (callable(retire) and retire(slot.slot_id))
+        if callable(retire) and retire(slot.slot_id):
+            return False
+        return self._maintain_net(slot)
 
     def take_repaired_tiers(self) -> "list[str]":
         """Swap in a refreshed base and report it once, so the pool advances the generation.
@@ -364,6 +763,10 @@ class SnapshotSlotRuntime:
                 _log.warning(
                     "snapshot.reap_kill_error slot_id=%s: %s", slot.slot_id, exc
                 )
+        if vm_gone:
+            # Ruling K/N (W2, X1): its base may have no live slot now. Only once the VM is
+            # provably gone -- a quarantined slot keeps everything about it, its base's mark too.
+            self._prune_base_state(None)
         # slot.output_dir is <slot_workdir>/out — its parent is the per-slot workdir.
         slot_workdir = Path(slot.output_dir).parent
         if slot_workdir.exists():
@@ -595,6 +998,45 @@ def select_snapshot_runtime(
         _log.warning("%s Snapshot tier unavailable; falling back to cold FC.", msg)
         return None
 
+    uplink = str(getattr(cfg, "fc_net_uplink", "") or "")
+    if uplink and jail is not None and getattr(jail, "identity", None) == "pending":
+        # Ruling M (marla round 7): the helper has no definite identity yet -- ask again a
+        # bounded number of times before deciding.
+        for _ in range(_PENDING_HELLO_TRIES):
+            time.sleep(_PENDING_HELLO_WAIT_S)
+            with contextlib.suppress(Exception):
+                jail.hello()
+            if getattr(jail, "identity", None) != "pending":
+                break
+        if getattr(jail, "identity", None) == "pending":
+            _log.warning("BLASTBOX_FC_NET_UPLINK=%s: the jail helper's netns identity is still "
+                         "pending; this dispatcher runs the FC warm tier OFFLINE (egress cold) "
+                         "-- its next base rebuild re-decides (restart it to re-decide now)",
+                         uplink)
+    admission = None
+    if uplink and jail is not None:
+        from blastbox.host.runtime.fc_guest_net import NetAdmission
+
+        # AD2-S: the SAME admission node-status uses (admitted_uplink). AG3: decided here from
+        # the startup hello, RE-DECIDED by the launcher at every base rebuild; BLASTBOX_FC_NET_
+        # UPLINK stays in cfg as the target.
+        admitted, declared_exit, why, refuse_tier = admitted_uplink(uplink, {
+            "supports_net": getattr(jail, "supports_net", False),
+            "identity": getattr(jail, "identity", None),
+            "uplinks": getattr(jail, "uplinks", {})})
+        admission = NetAdmission(admitted, declared_exit, why)
+        if refuse_tier:
+            # AG3: a networked pool the helper cannot serve (no net/1, the uplink not listed)
+            # builds OFFLINE, never refuses the tier: an offline tier has no warm route, so no
+            # egress job reaches a NIC-less slot. A helper fixed later is admitted at the base
+            # rebuild its restart forces.
+            _log.error("BLASTBOX_FC_NET_UPLINK=%s: %s; the FC warm tier starts OFFLINE (egress "
+                       "runs cold) and re-decides at each base rebuild", uplink, why)
+        elif not admitted:
+            # Ruling B (weak identity), M (still pending), AD3-S (no exit= declared): the tier
+            # builds and serves OFFLINE; egress jobs take the cold path.
+            _log.warning("BLASTBOX_FC_NET_UPLINK=%s: %s; the FC warm tier serves offline jobs "
+                         "only, egress runs cold", uplink, why)
     base_dir = Path(cfg.scratch_root)  # type: ignore[attr-defined]
     if jail is not None and resolve_mem_dir() is not None:
         msg = ("BLASTBOX_SNAPSHOT_MEM_DIR / BLASTBOX_SNAPSHOT_MEM_TMPFS cannot apply under the "
@@ -625,6 +1067,7 @@ def select_snapshot_runtime(
                 p, ack_capable=ack_capable, ack_generation=ack_generation, listener=listener)
         ),
         jail=jail,
+        admission=admission,
         # Lets boot_base stamp the build with the generation current when it STARTED. The
         # launcher owns no capability of its own, so it cannot sample this itself.
         # ack_sampler deliberately LEFT UNSET. SnapshotManager.__init__ binds its own epoch
@@ -638,4 +1081,10 @@ def select_snapshot_runtime(
     # Same knob as the gVisor tier: one shared SnapshotManager, one readiness budget,
     # and neither construction site used to pass one (issue #147).
     manager = SnapshotManager.from_env(base_dir, backend, ack_capable=ack_capable)
-    return SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable)
+    rt = SnapshotSlotRuntime(cfg, manager, settle_s=settle_s, ack_capable=ack_capable,
+                             jailed=jail is not None)
+    if admission is not None:
+        # AC-S: the exit the ROOT declared for the uplink (hello) rides in the shared admission;
+        # the spawn replies then keep it current (AD1-S).
+        rt._admission = admission
+    return rt

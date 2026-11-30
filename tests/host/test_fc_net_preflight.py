@@ -20,8 +20,8 @@ from .test_preflight import FakeHost, _by_name, _healthy, _proc
 JID = "0b4f6d1e-1111-4222-8333-944455556666"
 _OLD = {"protocol": 1, "firecracker": "1.16.0", "apparmor": True, "ready_port": 10000}
 _NEW = {**_OLD, "features": ["net/1"],
-        "uplinks": {"mailtor": {"kind": "routed", "netns_ino": 555},
-                    "registry": {"kind": "proxy-only", "netns_ino": 556}}}
+        "uplinks": {"mailtor": {"kind": "routed", "exit": "tor", "netns_ino": 555},
+                    "registry": {"kind": "proxy-only", "exit": "tor", "netns_ino": 556}}}
 _PERSONALITY = {"BLASTBOX_NETPOLICY_MAIL": "exit=tor,fc_uplink=mailtor"}
 #: A networked POOL: its bases boot with this uplink (what fc-jailer/fc-net gate on).
 _UPLINK_ENV = {**_PERSONALITY, "BLASTBOX_FC_NET_UPLINK": "mailtor"}
@@ -133,16 +133,18 @@ def test_fc_jailer_pass_lists_the_features_and_uplinks():
     assert "registry (proxy-only)" in c.detail
 
 
-@pytest.mark.parametrize("hello,why", [
-    (_OLD, "net/1"),
-    ({**_NEW, "uplinks": {"registry": {"kind": "proxy-only", "netns_ino": 556}}}, "mailtor"),
-    ({**_NEW, "uplinks": {"mailtor": {"kind": "routed", "netns_ino": None}}}, "absent"),
+@pytest.mark.parametrize("hello,why,status", [
+    (_OLD, "net/1", Status.WARN),                     # AG3: the tier starts offline
+    ({**_NEW, "uplinks": {"registry": {"kind": "proxy-only", "netns_ino": 556}}}, "mailtor",
+     Status.WARN),
+    ({**_NEW, "uplinks": {"mailtor": {"kind": "routed", "netns_ino": None}}}, "absent",
+     Status.FAIL),
 ])
-def test_fc_jailer_fails_a_networked_pool_the_helper_cannot_serve(hello, why):
+def test_fc_jailer_judges_a_networked_pool_the_helper_cannot_serve(hello, why, status):
     host = _healthy(env=_UPLINK_ENV)
     host.jail = (hello, "", "")
     c = _by_name(pf.run_preflight(host, ["firecracker"]))["fc-jailer"]
-    assert c.status is Status.FAIL and why in c.detail
+    assert c.status is status and why in c.detail
 
 
 def test_an_offline_pool_is_judged_exactly_as_before_on_an_old_helper():
@@ -258,12 +260,13 @@ def test_a_root_preflight_inspects_gateways_from_the_uplink_map_without_a_hello(
     assert c.status is Status.PASS and "bbgw-mailtor" in c.detail
 
 
-def test_a_root_preflight_fails_an_uplink_the_helper_does_not_declare():
+def test_a_root_preflight_warns_an_uplink_the_helper_does_not_declare():
+    """AG3: the dispatcher starts the tier offline (ERROR) -- reported, not a refusal."""
     host = _net_host()
     host.files[_MAP] = _uplink_map(registry="proxy-only")
     by = _by_name(pf.run_preflight(host, ["firecracker"]))
-    assert by["fc-net"].status is Status.FAIL and "mailtor" in by["fc-net"].detail
-    assert by["fc-jailer"].status is Status.FAIL and "mailtor" in by["fc-jailer"].detail
+    assert by["fc-net"].status is Status.WARN and "mailtor" in by["fc-net"].detail
+    assert by["fc-jailer"].status is Status.WARN and "mailtor" in by["fc-jailer"].detail
 
 
 def test_a_root_preflight_without_an_uplink_map_says_why():
@@ -283,10 +286,10 @@ def test_the_dispatcher_uid_verifies_the_offer_and_defers_gateways_to_root():
     assert not [a for a in host.ran if "iptables-save" in a[0]]   # root-only listing
 
 
-def test_the_dispatcher_uid_fails_an_offer_without_the_uplink():
+def test_the_dispatcher_uid_warns_an_offer_without_the_uplink():
     host = _net_host(root=False, hello={**_NEW, "uplinks": {}})
     c = _fc_net(host)
-    assert c.status is Status.FAIL and "mailtor" in c.detail
+    assert c.status is Status.WARN and "mailtor" in c.detail and "starts offline" in c.detail
 
 
 def test_a_proxy_only_uplink_must_not_forward():
@@ -369,10 +372,10 @@ def test_a_personality_uplink_without_a_networked_pool_only_warns():
     assert "registry" in by["fc-net"].detail
 
 
-def test_a_pool_uplink_the_helper_lacks_still_fails():
+def test_a_pool_uplink_the_helper_lacks_starts_the_tier_offline():
     host = _healthy(env={"BLASTBOX_FC_NET_UPLINK": "mailtor"})
     host.jail = (_OLD, "", "")
-    assert _by_name(pf.run_preflight(host, ["firecracker"]))["fc-jailer"].status is Status.FAIL
+    assert _by_name(pf.run_preflight(host, ["firecracker"]))["fc-jailer"].status is Status.WARN
 
 
 def test_the_profile_self_test_says_what_it_does_and_does_not_check(monkeypatch):
@@ -499,11 +502,12 @@ def test_a_skipped_overflow_fc_tier_downgrades_fc_net_too():
     assert pf.exit_code(checks) == 0
 
 
-def test_an_explicit_fc_tier_still_fails_fc_net():
+def test_an_explicit_fc_tier_warns_fc_net_for_an_unoffered_uplink():
+    """AG3: the tier starts offline -- fc-net WARNs, never FAILs, for an unoffered uplink."""
     host = _healthy(env={**_healthy().env, **_FS_ENV, "BLASTBOX_POOL_RUNTIME": "firecracker"})
     host.jail = (_FS_HELLO, "", "")
     c = _by_name(pf.run_preflight(host, ["firecracker"]))
-    assert c["fc-net"].status is Status.FAIL
+    assert c["fc-net"].status is Status.WARN
 
 
 def test_the_dead_net_blocker_is_gone():

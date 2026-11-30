@@ -112,7 +112,25 @@ def resolve_net_policy(
 #: docs/design/fc-network-through-jail.md). The uplink is where the policy is enforced -- a
 #: gateway container's netns -- so the personality only says WHICH gateway a job's microVM uses.
 FC_UPLINK_KEY = "fc_uplink"
+
+
+def dns_servers(personality: Personality) -> list[str]:
+    """The ``dns=`` tokens, as BOTH the cold and the warm path read them: whitespace-separated
+    (``,`` is the declaration's own separator)."""
+    return (personality.config.get("dns") or "").split()
 ENV_FC_NET_UPLINK = "BLASTBOX_FC_NET_UPLINK"
+
+
+#: AG4 (marla full2): why a capture-on dispatcher runs every egress job cold.
+CAPTURE_COLD_WHY = "BLASTBOX_NET_CAPTURE is on (capture runs only on the cold path)"
+
+
+def capture_requested(env: Mapping[str, str]) -> bool:
+    """``BLASTBOX_NET_CAPTURE`` is on. Capture runs only on the COLD path (netd labels docker
+    egress workers; a Firecracker jail netns is not one), so while it is on no egress job routes
+    warm: the dispatcher's warm route (and so its grants gate and warm branch) and
+    ``pki node-status``'s would_run_warm both read THIS predicate."""
+    return env.get("BLASTBOX_NET_CAPTURE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def fc_uplink(personality: Personality) -> str | None:

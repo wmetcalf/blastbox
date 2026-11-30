@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Mapping
 from typing import Any
 from dataclasses import dataclass, field as dc_field
 
@@ -305,6 +306,29 @@ def _configured_only(cfg: PoolConfig) -> dict[str, Any]:
         "maintain_budget_s": cfg.maintain_budget_s,
     }
     return {k: v for k, v in candidates.items() if v is not None}
+
+
+def networked_warm_pool(cfg: "PoolConfig", env: "Mapping[str, str] | None" = None) -> bool:
+    """AD2-S: whether this pool config builds a WARM-SNAPSHOT Firecracker tier -- the only kind
+    that can be networked (net/1): ``firecracker`` with warm snapshots, or a ``cascade`` with
+    warm snapshots and a ``firecracker`` member. ``pki node-status`` reads it; it runs the
+    build's own cascade spec check (_parse_tiers) first, so the two never disagree about whether
+    a warm route can exist here. Raises CascadeMisconfigured for a cascade spec the build
+    refuses."""
+    import os as _os
+
+    if cfg.runtime == RUNTIME_CASCADE:
+        from blastbox.host.runtime.cascade import CascadeMisconfigured, _parse_tiers
+
+        spec = (env if env is not None else _os.environ).get("BLASTBOX_POOL_TIERS", "")
+        # AE2/AF2: the build's own spec check (build_cascade_runtime), whatever warm_snapshot
+        # says -- the build parses it either way. CascadeMisconfigured propagates: never False
+        # for a config the dispatcher will not start with.
+        parsed = _parse_tiers(spec)
+        if not parsed:
+            raise CascadeMisconfigured("BLASTBOX_POOL_TIERS is empty")
+        return bool(cfg.warm_snapshot) and any(name == "firecracker" for name, _n in parsed)
+    return bool(cfg.warm_snapshot) and cfg.runtime == "firecracker"
 
 
 def build_warm_pool(

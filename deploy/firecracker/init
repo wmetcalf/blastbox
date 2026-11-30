@@ -51,6 +51,23 @@ ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true
 # Only this one-shot service stays root; the worker and engine remain non-root.
 python3 /opt/blastbox/sync_clock.py "$DROP_USER" > /dev/console 2>&1 &
 
+# fc-network/1 guest helper (networked warm restores through the jail helper): one root
+# listener on vsock 10002 that accepts ONE configuration from the host (CID 2) -- address,
+# gateway, resolvers -- after the host's net_up. Root, outside the engine's privilege drop and
+# never in the seccomp'd parser child. Its state and resolver live on a private root-owned /run
+# (the root fs is read-only). Not started on a guest without a NIC (offline pools): no eth0,
+# nothing it could configure, so no import and no resident listener.
+mkdir -p /run 2>/dev/null
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null \
+    || echo "blastbox-fc-guest: WARNING /run tmpfs mount failed; guest networking unavailable" > /dev/console 2>&1
+# `true`, not `:`: a redirection error on a special built-in EXITS a non-interactive shell.
+if [ -e /etc/resolv.conf ] && true > /run/resolv.conf 2>/dev/null; then
+    mount --bind /run/resolv.conf /etc/resolv.conf 2>/dev/null || true
+fi
+if [ -e /sys/class/net/eth0 ] && python3 -c 'import blastbox.worker.fc_network' 2>/dev/null; then
+    python3 -m blastbox.worker.fc_network > /dev/console 2>&1 &
+fi
+
 echo "blastbox-fc-guest: init up, dropping to $DROP_USER" > /dev/console 2>/dev/null
 
 # Drop privileges and exec the agent. stdout/stderr (opened here as root) are

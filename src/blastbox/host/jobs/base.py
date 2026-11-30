@@ -73,6 +73,12 @@ class Job:
     # (hence a Job field, not an in-memory dispatcher counter) since a different node/thread may
     # reclaim the job on each attempt. 0 = no failed materialisation attempt yet.
     materialise_attempts: int = 0
+    # LIFETIME pre-GO network setup failures of a networked warm job (net/1, DQ1), and whether
+    # a guest already refused it (it convicts the base at most once per job). Persisted for the
+    # same reason as materialise_attempts: any dispatcher -- or a restarted one -- may take the
+    # next attempt. Never reset (a node write cannot lower either; the server clamps them).
+    net_setup_attempts: int = 0
+    net_refused: bool = False
     error: str | None = None
     # Per-claim ownership token: claim_next() stamps a fresh value on each QUEUED->RUNNING
     # transition; requeue clears it. Terminal/recovery writes CAS on (status, claim_id) so a
@@ -126,6 +132,8 @@ class Job:
         d.pop("claim_id", None)
         d.pop("claimable_after", None)   # internal capacity-deferral scheduling detail
         d.pop("materialise_attempts", None)   # internal bounded-retry scheduling counter
+        d.pop("net_setup_attempts", None)     # internal bounded-retry scheduling counter
+        d.pop("net_refused", None)
         if isinstance(d.get("error"), str):
             d["error"] = sanitize_public_error(d["error"])
         return d
@@ -149,6 +157,8 @@ class Job:
             net_policy=d.get("net_policy"),
             claimable_after=float(d["claimable_after"]) if d.get("claimable_after") else None,
             materialise_attempts=int(d.get("materialise_attempts") or 0),
+            net_setup_attempts=int(d.get("net_setup_attempts") or 0),
+            net_refused=bool(d.get("net_refused") or False),
             error=d.get("error"),
             claim_id=d.get("claim_id"),
             security_warnings=(

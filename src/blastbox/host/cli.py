@@ -1825,6 +1825,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             # diagnostic added for "a node quietly not draining its queue" actively
             # contradicting the gate it exists to explain, on four of the eight tiers it
             # lists.
+            # The COLD answer per tier (a bare driver has no fc_uplink: never warm).
             status["would_run"] = {
                 name: (gate.refuse(engine=args.engine,
                                    personality=type("_P", (), {"exit_driver": name})())
@@ -1832,6 +1833,11 @@ def _pki_cmd(args: argparse.Namespace) -> int:
                 for name in ("none", "direct", "tor", "socks", "httpproxy",
                              "openvpn", "wireguard", "inetsim")
             }
+            # AC-S (marla round 12): the WARM answer per registry personality, through the
+            # SAME predicate the dispatcher uses -- the route it would build, then refuse().
+            warm = _would_run_warm(gate, args.engine)
+            if warm is not None:
+                status["would_run_warm"] = warm
             status["checked_engine"] = args.engine
         print(json.dumps(status, indent=2))
         return 0 if (not armed or value is not None) else 1
@@ -1839,6 +1845,114 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         print((pki_dir / "ca.crt").read_text(), end="")
         return 0
     return 2
+
+
+def _node_jail_hello(socket_path: str):
+    """The jail helper's hello (a seam for tests); raises when it cannot be asked."""
+    from blastbox.host.runtime.fc_jail import JailClient
+
+    client = JailClient(socket_path, timeout_s=5.0)
+    client.hello()
+    return client
+
+
+def _helper_view(settings) -> "tuple[dict | None, str]":
+    """(hello-shaped info, why it is unknown) -- from the helper's hello as the dispatcher uid,
+    or, as root (the helper never answers root) or on a "forbidden" reply, from the helper's
+    root-readable ``<socket>.uplinks.json``, exactly as preflight's root branch reads it."""
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+
+    def from_map() -> "tuple[dict | None, str]":
+        from blastbox.host.runtime.fc_jail_helper import uplink_map_path
+
+        try:
+            doc = _json.loads(uplink_map_path(_Path(settings.socket_path)).read_text())
+        except (OSError, ValueError):
+            return None, "unknown (jail helper refuses this uid; run as the dispatcher uid)"
+        return {"supports_net": "net/1" in (doc.get("features") or []),
+                "identity": doc.get("identity"), "uplinks": doc.get("uplinks") or {}}, ""
+
+    if _os.geteuid() == 0:
+        return from_map()
+    try:
+        client = _node_jail_hello(settings.socket_path)
+    except Exception as exc:  # noqa: BLE001 - never a guess
+        if getattr(exc, "code", None) == "forbidden":
+            return from_map()
+        return None, "unknown (jail helper unreachable)"
+    return {"supports_net": client.supports_net, "identity": client.identity,
+            "uplinks": client.uplinks}, ""
+
+
+def _would_run_warm(gate, engine: str) -> "dict[str, str] | None":
+    """{personality: verdict} for every ONLINE registry personality whose fc_uplink is this
+    node's BLASTBOX_FC_NET_UPLINK, through the SAME predicates the dispatcher uses (AD2-S):
+    networked_warm_pool (is a networked FC tier built at all), admitted_uplink (what selection
+    decides from the helper), route_for (the route), then refuse(). None when this node names no
+    uplink. Runtime state this cannot see (a deferred cascade tier, an old guest kernel) is
+    stated, not guessed."""
+    import os as _os
+
+    from blastbox.host.netpolicy import (CAPTURE_COLD_WHY, capture_requested, fc_uplink,
+                                         parse_personalities)
+    from blastbox.host.pool_config import PoolConfig, networked_warm_pool
+    from blastbox.host.runtime.fc_guest_net import route_for, warm_refusal
+    from blastbox.host.runtime.fc_jail import JailSettings
+    from blastbox.host.runtime.fc_snapshot_runtime import admitted_uplink
+
+    env = dict(_os.environ)
+    uplink = env.get("BLASTBOX_FC_NET_UPLINK", "").strip()
+    if not uplink:
+        return None
+    try:
+        personalities = [p for name, p in parse_personalities(env).items()
+                         if name != "none" and fc_uplink(p) == uplink
+                         and p.exit_driver not in ("none", "drop")]     # offline: never networked
+    except ValueError:
+        return None
+    from blastbox.host.runtime.cascade import CascadeMisconfigured
+
+    cold_why = ""
+    try:
+        cfg = PoolConfig.from_env()
+        if not networked_warm_pool(cfg, env):
+            cold_why = (f"no networked warm pool on this dispatcher (BLASTBOX_POOL_RUNTIME="
+                        f"{cfg.runtime or 'none'}, warm_snapshot={cfg.warm_snapshot})")
+        else:
+            settings = JailSettings.from_env(env)
+            if not settings.enabled:
+                cold_why = "BLASTBOX_FC_JAILER=off: unjailed Firecracker has no networked mode"
+            elif capture_requested(env):
+                # AG4: the dispatcher's own predicate -- the LAST cold reason (AH5), so an
+                # invalid configuration is never hidden behind it.
+                cold_why = CAPTURE_COLD_WHY
+    except (ValueError, CascadeMisconfigured) as exc:
+        # AE2: the dispatcher with this env refuses to start -- say so, never crash.
+        cold_why = f"the pool configuration is invalid ({exc}): this dispatcher refuses to start"
+    out: dict[str, str] = {}
+    if cold_why:
+        for p in personalities:
+            out[p.name] = gate.refuse(engine=engine, personality=p) or f"cold: {cold_why}"
+        return out
+    info, unknown = _helper_view(settings)
+    if info is None:
+        return {p.name: unknown for p in personalities}
+    admitted, exit_, why, _refuse_tier = admitted_uplink(uplink, info)
+    for p in personalities:
+        route = route_for(p, admitted, exit_) if admitted else None
+        refused = gate.refuse(engine=engine, personality=p, warm_route=route)
+        if route is not None:
+            # AE3: every route-derived row carries the limit, refused rows included.
+            out[p.name] = (f"{refused or 'yes (warm)'} (applies once the FC tier is admitted; "
+                           "a tier skipped at startup -- dispatcher log \"overflow tier "
+                           "'firecracker' unavailable at startup\" -- runs this cold)")
+        elif refused:
+            out[p.name] = refused
+        else:
+            out[p.name] = f"cold: {why or warm_refusal(p, uplink, exit_)}"
+    return out
 
 
 def _migrate_results_cmd(args) -> int:

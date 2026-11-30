@@ -862,6 +862,21 @@ _JAIL_UNDECIDED = frozenset({"unreachable", "timeout", "refused", "internal", "b
                              "exhausted", "protocol-transient"})
 
 
+#: AG3: what a networked pool whose helper cannot serve its uplink does at startup.
+_NET_OFFLINE = "the FC tier starts offline; egress runs cold"
+
+
+def _uplink_list_valid(env: Mapping[str, str]) -> bool:
+    """BLASTBOX_FC_NET_UPLINK (and every fc_uplink=) parse: an invalid one still refuses."""
+    from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
+
+    try:
+        fc_net_uplinks(env)
+    except ValueError:
+        return False
+    return True
+
+
 def _runtime_reads_fc_net_uplink() -> bool:
     """AG6 (marla full2): whether THIS release's FC runtime reads BLASTBOX_FC_NET_UPLINK. The
     networked checks judge a pool only against a runtime that can run one; without it a
@@ -899,8 +914,13 @@ def _check_fc_jailer(host: HostView) -> Check:
         if code in ("forbidden", "refused") and host.euid == 0:
             missing = (_root_missing_uplinks(host, settings.socket_path)
                        if _runtime_reads_fc_net_uplink() else "")
-            if missing:
-                return Check("fc-jailer", Status.FAIL, missing, doc)
+            if missing and not (mem_knobs and _warm_snapshot(host.env)):
+                # AG3: an undeclared uplink starts the tier OFFLINE (the dispatcher's ERROR);
+                # only an invalid BLASTBOX_FC_NET_UPLINK still refuses it. AH4: the jailer
+                # mem-knob refusal below is checked first, as the dispatcher-uid branch does.
+                return (Check("fc-jailer", Status.WARN, f"{missing}; {_NET_OFFLINE}", doc)
+                        if _uplink_list_valid(host.env) else
+                        Check("fc-jailer", Status.FAIL, missing, doc))
             if mem_knobs and _warm_snapshot(host.env):
                 return Check("fc-jailer", Status.FAIL,
                              f"{' / '.join(mem_knobs)} cannot apply under the jailer: jailed "
@@ -946,6 +966,13 @@ def _check_fc_jailer(host: HostView) -> Check:
     net_problem, net_text, down = _jail_net_offer_branch(info, host.env)
     if not _runtime_reads_fc_net_uplink():
         net_problem = ""                    # AG6: this runtime boots every pool offline
+    if net_problem and not down and _uplink_list_valid(host.env):
+        # AG3 (marla full2): no net/1, or the uplink not offered -- the dispatcher starts the
+        # FC tier OFFLINE (ERROR) and re-decides at each base rebuild; preflight's exit code
+        # matches it (Z9/AA1). fc-net keeps its per-uplink verdicts.
+        return Check("fc-jailer", Status.WARN,
+                     f"jail helper at {settings.socket_path} cannot serve this networked "
+                     f"Firecracker pool: {net_problem}; {_NET_OFFLINE}{net_text}", doc)
     if net_problem:
         # AB2 (marla round 11): a DOWN uplink is still listed in hello, so the runtime ADMITS
         # the tier -- not a startup gate (fc-net then keeps its FAIL through _SKIP_ONLY).
@@ -1170,7 +1197,71 @@ def _root_missing_uplinks(host: HostView, socket_path: str) -> str:
             "NAME=/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it") if missing else ""
 
 
+def _warm_routing_note(env: Mapping[str, str], wanted: "Sequence[str]",
+                       exit: "str | None" = None) -> str:
+    """Z11 (marla full sweep): why this networked pool routes nothing warm -- no declared
+    personality passes the runtime's own gate on its uplink -- naming each personality that
+    names the uplink but would not route warm, with warm_refusal's reason ('' = one does).
+    ``exit`` is the uplink's ROOT-declared exit (hello / uplinks.json); None = not known here,
+    judged as if each label matched. A label that differs from it routes cold (AC-S)."""
+    from blastbox.host.netpolicy import (  # noqa: PLC0415
+        Personality,
+        fc_uplink,
+        parse_personalities,
+    )
+    from blastbox.host.runtime.fc_guest_net import warm_refusal  # noqa: PLC0415
+
+    if not wanted:
+        return ""
+    uplink = wanted[0]
+    try:
+        personalities = [p for name, p in parse_personalities(env).items() if name != "none"]
+    except ValueError:
+        return ""
+    def why(p: "Personality") -> str:
+        return warm_refusal(p, uplink, p.exit_driver if exit is None else exit)
+
+    online = [p for p in personalities if p.exit_driver not in ("none", "drop")]
+    # AC-S: a personality on this uplink whose exit is not what its gateway IS routes cold --
+    # loud at deploy, whether or not another one routes warm.
+    mismatch = [f"{p.name} routes cold: exit mismatch ({why(p)})" for p in online
+                if exit is not None and fc_uplink(p) == uplink and p.exit_driver != exit]
+    # AA4: an offline exit (none/drop) is never networked by the dispatcher, so it does not
+    # count as routing warm -- even though the guest helper accepts it.
+    if any(not why(p) for p in online):
+        return "; ".join(mismatch)
+    mismatched = {p.name for p in online
+                  if exit is not None and fc_uplink(p) == uplink and p.exit_driver != exit}
+    named = [f"{p.name} ({why(p)})" for p in online
+             if fc_uplink(p) == uplink and p.name not in mismatched]
+    note = f"no personality routes warm on uplink {uplink}: egress on this pool runs cold"
+    # AD5: "add fc_uplink=" helps only a personality that does not name the uplink yet (or
+    # when there is none); it is wrong advice for ones that already do but mismatch its exit.
+    if not online or any(fc_uplink(p) != uplink for p in online):
+        note += f" -- add fc_uplink={uplink}"
+    if named:
+        note += f"; not routed warm: {', '.join(named)}"
+    return "; ".join([*mismatch, note])     # the mismatch list LEADS (AD5)
+
+
 def _check_fc_net(host: HostView) -> Check | None:
+    """fc-net, plus AG4 (marla full2): a capture-on dispatcher runs every egress job COLD (the
+    capture runs only there), so a networked warm pool beside BLASTBOX_NET_CAPTURE WARNs."""
+    import dataclasses  # noqa: PLC0415
+
+    from blastbox.host.netpolicy import CAPTURE_COLD_WHY, capture_requested  # noqa: PLC0415
+
+    c = _check_fc_net_offer(host)
+    if (c is None or not capture_requested(host.env)
+            or not host.env.get("BLASTBOX_FC_NET_UPLINK", "").strip()):
+        return c
+    note = (f"{CAPTURE_COLD_WHY}: every egress job runs cold and the networked warm pool "
+            "serves offline jobs only")
+    return dataclasses.replace(c, status=Status.WARN if c.status is Status.PASS else c.status,
+                               detail=f"{c.detail}; {note}" if c.detail else note)
+
+
+def _check_fc_net_offer(host: HostView) -> Check | None:
     """Networked Firecracker (net/1): each uplink this dispatcher's personalities use.
 
     Split by who runs it, because no single uid can see everything on a real host:
@@ -1233,11 +1324,24 @@ def _check_fc_net(host: HostView) -> Check | None:
             return Check("fc-net", Status.WARN,
                          f"uplink {wanted[0]}: {entry.get('error') or 'declares no exit'}: the "
                          "FC warm tier serves offline jobs only and egress runs cold", doc)
-        problem, _ = _jail_net_offer(info, host.env)
+        problem, _, down = _jail_net_offer_branch(info, host.env)
+        if problem and not down:
+            # AG3: no net/1 or the uplink not offered -- the tier starts OFFLINE, like a weak
+            # identity or a missing exit= (fc-jailer WARNs the same).
+            return Check("fc-net", Status.WARN, f"{problem}; {_NET_OFFLINE}", doc)
         if problem:
             return Check("fc-net", Status.FAIL, problem, doc)
+        ups = info.get("uplinks")
+        entry = ups.get(wanted[0]) if isinstance(ups, Mapping) else None
+        warm_note = _warm_routing_note(host.env, wanted, str(
+            (entry or {}).get("exit") or "") if isinstance(entry, Mapping) else None)
+        warm_note = "; ".join(n for n in (cold_note, warm_note) if n)
         if info.get("identity") in _WEAK_IDENTITIES:
-            return Check("fc-net", Status.WARN, _weak_note(info.get("identity")), doc)
+            # AA5: the weak identity first -- "add fc_uplink" cannot help on this host.
+            return Check("fc-net", Status.WARN, "; ".join(
+                n for n in (_weak_note(info.get("identity")), warm_note) if n), doc)
+        if warm_note:
+            return Check("fc-net", Status.WARN, warm_note, doc)
         return Check("fc-net", Status.WARN,
                      f"the jail helper offers {', '.join(wanted)}; the gateway netns, its "
                      "process, forwarding and the host firewall are checked by preflight run "
@@ -1276,7 +1380,9 @@ def _check_fc_net(host: HostView) -> Check | None:
         for name in wanted:
             ent = declared.get(name)
             if ent is None:
-                problems.append(f"{name}: not declared on the jail helper (--uplink)")
+                # AG3: the tier starts OFFLINE (fc-jailer WARNs the same), not a refusal.
+                notes.append(f"{name}: not declared on the jail helper (--uplink); "
+                             f"{_NET_OFFLINE}")
                 continue
             netns = str(ent.get("netns", ""))
             path = f"/run/netns/{netns}"
@@ -1317,6 +1423,11 @@ def _check_fc_net(host: HostView) -> Check | None:
                          "it restarts")
     if cold_note:
         notes.append(cold_note)
+    root_exit = (str(declared[wanted[0]].get("exit") or "")
+                 if declared and wanted[0] in declared else None)
+    warm_note = _warm_routing_note(host.env, wanted, root_exit)
+    if warm_note:
+        notes.append(warm_note)
     if problems:
         return Check("fc-net", Status.FAIL, "; ".join(problems + notes), doc)
     if notes:
@@ -2133,6 +2244,10 @@ def _fc_config_refusal(env: Mapping[str, str]) -> str:
                 values[field] = int(raw)
             except ValueError:
                 return f"invalid integer for {key}={raw!r}"
+    # Z10 (marla full sweep): FCConfig.__post_init__ validates the networked pool's uplink
+    # name too -- read exactly as from_env does (stripped, blank = unset).
+    if env.get("BLASTBOX_FC_NET_UPLINK", "").strip():
+        values["fc_net_uplink"] = env["BLASTBOX_FC_NET_UPLINK"].strip()
     for key, field in ((fc._ENV_FC_KERNEL, "fc_kernel"), (fc._ENV_FC_ROOTFS, "fc_rootfs")):
         if not values.get(field):
             return f"{key} must be set to use the Firecracker runtime"

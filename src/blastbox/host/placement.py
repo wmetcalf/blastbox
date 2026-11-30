@@ -591,15 +591,24 @@ class SelfGrants:
             return "local"
         return mode
 
-    def holds_credentials(self, personality) -> bool:
-        """Would running this personality HERE mean this node holds a provider secret?"""
+    def holds_credentials(self, personality, *, warm_route=None) -> bool:
+        """Would running this personality HERE mean this node holds a provider secret?
+
+        ``warm_route`` (AC-S, marla round 12) is the caller's STATIC warm route for this job
+        (pool.warm_route; None for a dispatcher without a warm pool, and for VmJobDispatcher):
+        a warm job's exit is the uplink's gateway -- a LOCAL container holding the provider
+        profile whatever the egress mode -- so credentials follow what the root DECLARED that
+        gateway to be, never the job's label."""
         driver = getattr(personality, "exit_driver", "") or ""
         if driver in ALWAYS_CREDENTIALED:
             return True
+        if warm_route is not None and warm_route.exit in CREDENTIALED_IN_LOCAL_MODE:
+            return True
         return driver in CREDENTIALED_IN_LOCAL_MODE and self.egress_mode() == "local"
 
-    def refuse(self, *, engine: str, personality) -> str | None:
-        """The whole question in one call: why may this node not run this, or None."""
+    def refuse(self, *, engine: str, personality, warm_route=None) -> str | None:
+        """The whole question in one call: why may this node not run this, or None.
+        ``warm_route``: see holds_credentials -- the SAME object the warm branch uses."""
         value = self.grants()
         if value is NO_GATE:
             return None
@@ -608,7 +617,10 @@ class SelfGrants:
             # Unreadable, not ungoverned. See UNGOVERNED_TIERS.
             return ("this job's network personality could not be read, so the tier it "
                     "would run under is unknown and cannot be checked against the grants")
+        if warm_route is not None:
+            driver = warm_route.exit     # warm: the gateway IS the tier (== the label, AC-S)
         tier = None if driver in UNGOVERNED_TIERS else driver
         from typing import cast
         return refusal(cast("NodeGrants | None", value), engine=engine, tier=tier,
-                       require_credentials=self.holds_credentials(personality))
+                       require_credentials=self.holds_credentials(personality,
+                                                                   warm_route=warm_route))

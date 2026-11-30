@@ -21,7 +21,7 @@ USER root
 # util-linux: `mount` for the init + `setpriv` to drop privileges (the minimal
 # temurin base may not ship setpriv).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends util-linux \
+    && apt-get install -y --no-install-recommends util-linux iproute2 \
     && rm -rf /var/lib/apt/lists/*
 
 # `docker export` DROPS Docker ENV (incl. the temurin PATH + the base's REDTUSK_*),

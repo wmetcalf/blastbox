@@ -13,6 +13,8 @@
       "job_id": "job-1",
       "materialise_attempts": 0,
       "net_policy": null,
+      "net_refused": false,
+      "net_setup_attempts": 0,
       "params": {},
       "result_summary": null,
       "security_warnings": [],

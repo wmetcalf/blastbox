@@ -1314,6 +1314,37 @@ class CascadingRuntime:
     def host_warm_control(self, slot: Any) -> Any:
         return self._delegate(slot, "host_warm_control")(slot)
 
+    # -- net/1 networked warm restores (C5) --------------------------------
+    def warm_route(self, personality: Any) -> Any:
+        """The first member tier's static warm route for ``personality`` (AC-S), or None."""
+        for t in self.tiers:
+            fn = getattr(t.runtime, "warm_route", None)
+            route = fn(personality) if callable(fn) else None
+            if route is not None:
+                return route
+        return None
+
+    def supports_net_policy(self, personality: Any) -> bool:
+        """Any member can run this egress personality warm (only a networked FC tier can)."""
+        for t in self.tiers:
+            check = getattr(t.runtime, "supports_net_policy", None)
+            if callable(check) and check(personality):
+                return True
+        return False
+
+    def slot_net_capable(self, slot: Any) -> bool:
+        tier = self._tier_of(slot)
+        fn = getattr(tier.runtime, "slot_net_capable", None) if tier is not None else None
+        return bool(callable(fn) and fn(slot))
+
+    def configure_network(self, slot: Any, personality: Any, route: Any = None) -> Any:
+        tier = self._tier_of(slot)
+        fn = getattr(tier.runtime, "configure_network", None) if tier is not None else None
+        if not callable(fn):
+            raise RuntimeError(f"cascade: slot {getattr(slot, 'slot_id', slot)!r} is on a tier "
+                               "that cannot network a slot")
+        return fn(slot, personality) if route is None else fn(slot, personality, route=route)
+
     def stage_warm_input(self, slot: Any, staged_input_path: Any) -> Any:
         return self._delegate(slot, "stage_warm_input")(slot, staged_input_path)
 

@@ -136,22 +136,26 @@ on a host share one helper. Bumping the protocol would make every not-yet-upgrad
 (ClippyShot on toolz2) drop its FC tier with `decided=True`. The delta is therefore
 feature-flagged:
 
-- **hello** gains `"features": ["net/1"]` and
-  `"uplinks": {"<name>": {"kind": "routed"|"proxy-only", "netns_ino": <int>, "netns_id": <int>}}`
-  (`netns_ino` is the nsfs inode, `netns_id` the gateway's generation: its NS_GET_ID or netns
-  cookie; both null, with an `error`, for an unavailable uplink). Old clients ignore both keys. A new client that sees no `net/1` treats networked FC as unavailable on that host
+- **hello** gains `"features": ["net/1"]`, `"identity": "nsid"|"cookie"|"inode"|"pending"` and
+  `"uplinks": {"<name>": {"exit": "tor"|"openvpn"|"wireguard"|"", "kind": "routed"|"proxy-only",
+  "netns_ino": <int>, "netns_id": <int>[, "error": <str>]}}` (`exit` is what the root declared
+  the gateway IS, "" when undeclared; `netns_ino` is the nsfs inode, `netns_id` the gateway's
+  generation: its NS_GET_ID or netns cookie; both null, with an `error`, for an unavailable
+  uplink). Old clients ignore both keys. A new client that sees no `net/1` treats networked FC as unavailable on that host
   and keeps offline FC as it is.
 - **spawn** gains an OPTIONAL key `net`. When the key is absent the request is byte-identical to
   today's (empty netns, tun denied). The validator learns "optional key, absent means null",
   because every other key keeps the exact-keys rule. A new client sends `net` only when hello
   advertised `net/1`, because an old helper would refuse the unknown key with `ProtocolError`.
   The reply gains
-  `"net": {"guest_cidr", "gateway_ipv4", "mac", "uplink", "uplink_addr"}`. Everything in it is
-  output.
+  `"net": {"guest_cidr", "gateway_ipv4", "mac", "uplink", "uplink_addr", "uplink_gen",
+  "uplink_exit"}` (`uplink_gen`/`uplink_exit`: the gateway generation and its declared exit this
+  jail was spawned against). Everything in it is output.
 - **net_up** `{jail}` is a new op with no other fields. It sets `ip_forward=1` and brings `tap0`
   and `up0` up, and returns
-  `{"uplink", "netns_id", "uplink_addr", "state_digest"}` as evidence for the Safety Label
-  (`netns_id` is the same generation hello reports).
+  `{"uplink", "exit", "netns_id", "uplink_addr", "state_digest"}` as evidence for the Safety
+  Label (`netns_id` is the same generation hello reports; `exit` the root-declared exit). A
+  refusal carries `error` and, for `uplink_replaced`, the current generation.
 - **status** gains `"net": null | {"uplink", "up": bool}`.
 
 Validation rules, all checked before any privileged step:
@@ -162,7 +166,7 @@ net with mode=boot     allowed (base snapshot must contain the NIC); net_up on a
 net with mode=restore  must equal the gen's recorded net-capability (gen.net set at publish);
                        a NIC gen restored offline or an offline gen restored with net -> bad_request
 net_up                 jail owned by caller, alive, SEALED (seal passed), has net, not already up
-per-uplink cap         --uplink-max-jails (default 16); pool exhaustion -> "exhausted"
+per-uplink cap         --uplink NAME=...,max=N,total=N (max default 16); pool exhaustion -> "exhausted"
 uplink netns           re-verified at every spawn: nsfs inode, type CLONE_NEWNET, != host netns,
                        != helper's own, != any jail netns, owning userns == init userns; its
                        generation is the namespace ID by the method chosen at startup (NS_GET_ID,
@@ -175,7 +179,8 @@ Helper configuration is root-owned CLI, so the operator supplies it and no clien
 ```text
 --uplink NAME=/run/netns/<name>,exit=tor|openvpn|wireguard[,kind=proxy-only|routed][,max=N]
                              (repeatable; exit = what the gateway IS, root-declared)
---net-pool 10.250.0.0/16    (guest /30 leases; private /16-/28; must not overlap any host route)
+--net-pool 10.252.0.0/16    (guest /30 leases; private /16-/28; must not overlap any host route;
+                             fc-netd's 10.250.0.0/16 is avoided while fc-netd stacks run)
 --link-pool 10.251.0.0/16   (veth /31s; same rules; disjoint from --net-pool)
 ```
 
@@ -184,7 +189,7 @@ Helper configuration is root-owned CLI, so the operator supplies it and no clien
 | Lever | Outcome | Bound |
 |---|---|---|
 | Choose any configured uplink for its own jails | Routes its own VMs through an operator-approved gateway | Equivalent to today: the dispatcher already chooses the netpolicy per job. It cannot name an unconfigured netns, a host interface, an address, a route or a command. |
-| Spawn many networked jails | Exhausts the pool or veths | `max_jails`, `max_jails_per_owner`, `--uplink-max-jails`. Failure is `exhausted`, and nothing is left half-built. |
+| Spawn many networked jails | Exhausts the pool or veths | `max_jails`, `max_jails_per_owner`, `--uplink NAME=...,max=N,total=N`. Failure is `exhausted`, and nothing is left half-built. |
 | net_up early | Network before the guest is configured | Refused until `seal` passes. The gateway's standing policy is the enforcement, so the earliest possible egress is still policed. |
 | Pair jail A's network with jail B | n/a | There is no lease id to cross-wire. The network is a property of the jail and is created in the same op. |
 | Point the helper at the dispatcher's container netns | Guest reaches ingress/PG/redis | The helper accepts no netns from the client, only a name from config whose inode is re-checked. |
@@ -211,7 +216,7 @@ the network.
 | `release`: isolate first, keep the reservation if the process is alive | `destroy` and the owner-death reaper set `ip_forward=0` and take the links down first, then kill. The addresses are freed **only after** the pidfd reports exit, the netns is gone, AND the gateway-side `bbu<h11>` is confirmed absent (veth teardown finishes asynchronously in the kernel's cleanup_net) |
 | Never-bound preparation older than 30 s is reaped | There is no equivalent state. Spawn is atomic: on failure, the `spawn_failed` path destroys the netns. A spawned jail that is never `net_up` is already isolated and dies with its owner. |
 | Ambiguous ownership or failed cleanup keeps the address | Failed cleanup marks the jail `doomed` (the existing retry loop, `_DOOMED_LOG_EVERY`), and the jail keeps its /30 until cleanup is confirmed |
-| Controller restart re-isolates surviving leases | `cleanup_leftovers` already deletes `bbfcj-*` and the jail trees. It gains a sweep that deletes `bbu*` orphans in every configured uplink netns **before** the listener opens. The pool starts empty only after that sweep succeeds, and a failed sweep refuses startup. |
+| Controller restart re-isolates surviving leases | `cleanup_leftovers` already deletes `bbfcj-*` and the jail trees. It gains a sweep that deletes `bbu*` orphans in every configured uplink netns **before** the listener opens. A failed sweep marks THAT uplink unavailable (offline jails unaffected) and it is re-prepared at its next networked spawn. |
 
 On the dispatcher side, `_Handle.kill()` and the stranded-process ledger stay as they are. The
 `network_client`/`network_lease` fields become a `JailNet` value from the spawn reply on the
@@ -256,7 +261,7 @@ Under U3, "both modes must work" means:
 
 - Unjailed offline FC is unchanged.
 - Unjailed networked FC **refuses clearly**: `supports_net_policy()` returns False, the job falls
-  back to cold or the requeue path, and preflight reports `fc-net` as SKIP with the reason.
+  back to cold or the requeue path, and preflight reports `fc-net` as WARN with the reason.
 - It never falls back silently to direct egress.
 
 The fc-netd ledger code stays on its branch and is not landed.
@@ -266,13 +271,13 @@ The fc-netd ledger code stays on its branch and is not landed.
 - **`confinement.py`**:
   - `_fc_jail` reads `features` and `uplinks` from hello.
   - `HostLsm.fc_jail` gains `net: bool`.
-  - The per-jail profile matcher accepts the `net=True` variant only for jails whose `status.net`
-    is set. Otherwise a jail that allows tun is a confinement FAIL.
-  - The `would_use`/`blockers_for` advice gains "networked FC needs the jail helper with
-    net/1" for unjailed hosts.
+  - As shipped: the tun-allowing profile is judged by the template self-test (below), not by a
+    per-jail `status.net` matcher (none was built); the net/1 advice for unjailed hosts lives in
+    preflight `fc-net` ("needs the jail helper with net/1"), not in `would_use`/`blockers_for`.
 - **Preflight `fc-jailer`**: PASS output lists the features and uplinks. A pool configured for
-  networked FC (`BLASTBOX_FC_NET_UPLINK` set) fails if hello lacks `net/1` or does not list that
-  uplink.
+  networked FC (`BLASTBOX_FC_NET_UPLINK` set) WARNs if hello lacks `net/1` or does not list that
+  uplink -- the dispatcher then starts the FC tier offline and egress runs cold (AG3) -- and FAILs
+  an invalid uplink list or a listed uplink with a definite helper error.
 - **Preflight `sandbox-confinement`**: judges both profile variants. The tun-allowing variant
   must still contain every `deny network *`, `deny capability` and `deny mount` line, and a test
   diffs the two rendered profiles, asserting that the only difference is the tun line.
@@ -301,6 +306,9 @@ The fc-netd ledger code stays on its branch and is not landed.
   through the guest helper. A new `BLASTBOX_NETPOLICY_REGISTRY='exit=httpproxy,fc_uplink=registry,...'`
   personality maps the dispatcher's policy name to the helper uplink. In Loadout's vocabulary
   this is network profile `monitored-proxy`.
+  **Not served warm in this series:** `personality_ok` refuses `exit=httpproxy` (the guest helper
+  speaks `none, drop, tor, openvpn, wireguard`), so such a BUILD personality runs cold until a
+  follow-up teaches the guest helper the proxy exit.
 - **RUN VM**: `net` absent. This is exactly today's offline jail.
 - **Per-draft rootfs**: already possible through `asset(kind=rootfs, fd)`, then boot, publish and
   gen. Forge-scale needs:
@@ -348,6 +356,11 @@ The fc-netd ledger code stays on its branch and is not landed.
   - mixed-version matrix: old/new client × old/new helper;
   - the dispatcher-side tests ported from `test_dispatch_warm.py` and `test_fc_snapshot_runtime.py`
     in e28fd535.
+- **Real kernel, unprivileged (shipped):** `test_a_real_netns_pair_isolates_the_guest_after_net_up`
+  runs the helper's own plumb + net_up argvs in a bwrap user+net namespace (or as root) and
+  checks every must-drop destination, the positive control and `ip_forward`. The e28fd535 probe
+  scripts below were NOT ported; that test covers their routing checks, and the packet-level
+  ones stay with the toolz2 root run.
 - **toolz2 helper integration (root, dev box)**:
   - Run `fc_network_smoke.py` and `fc_network_packet_probe.py`, ported to the jail.
   - Two coexisting restored clones, then spoofed source, IPv6, non-TCP and sibling-to-sibling
@@ -359,7 +372,9 @@ The fc-netd ledger code stays on its branch and is not landed.
   - Build blastbox from the PR 5 head and deploy the mail stack (email-render, email-convert,
     ics-ics-baby) with `BLASTBOX_FC_JAILER=on`.
   - Add a `mailtor` uplink: tor gateway container netns at `/run/netns/bbgw-mailtor`.
-  - Run `fc_network_dispatch_smoke.py` through the real dispatcher.
+  - Run `scripts/fc_network_dispatch_smoke.py` (8089a918's, ported to the jailed path:
+    `fc_net_uplink`, `BLASTBOX_FC_JAILER=on`) through the real dispatcher, and confirm `eth0`
+    exists at `/init` time on the networked base (AM3).
   - Render a controlled external-image email. Verify the exit IP via Tor, the PNG hash, and
     the Safety Label evidence.
   - Stop the tor gateway and confirm the job fails closed, with no direct, DNS or IPv6 egress.
@@ -384,9 +399,16 @@ The fc-netd ledger code stays on its branch and is not landed.
 ## Decisions after the multi-model review (marla round 1)
 
 ```text
-D1 host addresses   blackholed too: every IPv4 address on the host's interfaces (read once at
-                    helper startup, /32 each), plus 198.18.0.0/15 and 240.0.0.0/4, next to the
-                    pools, link-local, loopback, 0/8, CGNAT, multicast and RFC1918
+D1 host addresses   blackholed too: every `local` and `broadcast` route in ANY of the host's
+                    routing tables (interface addresses, subnet broadcasts, lo prefixes, AnyIP;
+                    an allow overlapping one is skipped, only a /32 broadcast inside an allow
+                    leaves it routed), plus 168.63.129.16, re-read at every networked spawn and
+                    net_up -- DQ2; a failed read refuses only that op. A /0 such route in table
+                    local, main or default refuses EVERY networked jail ("host treats every
+                    destination as local"; a /0 in a numbered table, TPROXY, is skipped with a
+                    warning). Plus 198.18.0.0/15 and 240.0.0.0/4, next to the pools,
+                    link-local, loopback, 0/8, CGNAT, multicast and RFC1918; the host routes
+                    are re-checked against the pools at every networked spawn the same way
 D2 NIC rate limit   NOT in this series -- follow-up: a per-guest Firecracker rx/tx token bucket
                     (FC API, no host netfilter), default per uplink, so one hostile clone cannot
                     starve its siblings on a shared gateway
@@ -394,14 +416,30 @@ D3 clock skew       warm jobs stay FAIL-CLOSED when the restore's clock is skewe
                     has no root clock service (silent skew is the RedTusk outage class); the
                     rootfs stamp records "clock-sync" and preflight fc-guest FAILs a warm image
                     whose service file or /init is absent, PASSes one whose /init is a known
-                    blastbox init (sha256 in KNOWN_CLOCK_INITS), and WARNs otherwise. Remaining choice for Will: the service cannot be made reachable
-                    without the image's own init (it must run as root before the drop), so a
-                    vendored init must be updated -- or the policy relaxed to log-and-run
+                    blastbox init (sha256 in KNOWN_CLOCK_INITS), and WARNs otherwise. Decided
+                    (marla full3, delegated): fail-closed; the clock service (sync_clock.py,
+                    started by the shipped init) is an engine prerequisite for warm jobs
+                    (deploy/firecracker/README.md)
 D4 pre-GO failures  an egress slot whose network cannot be brought up before any input is sent
-                    (incapable slot, gateway replaced, net_up refused, bad resolver config) is
-                    released unhealthy and the job REQUEUED -- not FAILED, not a worker fault;
-                    claim() hands egress jobs a network-capable slot
+                    (incapable slot, net_up refused, bad resolver config) is released unhealthy
+                    and the job requeued, deferred 5 s, 15 s, 45 s; the 4th such failure in the
+                    job's LIFETIME FAILs it ("network setup failed before GO"), a good
+                    configuration in between not resetting it. The count lives on the Job
+                    (shared by every dispatcher); a node write can never lower it (the claim
+                    route clamps it). A guest refusing a VALID configuration convicts the
+                    base at most once per job; a replaced gateway (uplink_replaced) is stale
+                    and spends no budget; nothing else is a worker fault (DQ1). claim() hands
+                    egress jobs a network-capable slot
 ```
+
+The design questions of marla round 2 were settled by its rulings (see the review ledger): DQ1
+(the D4 bound above), DQ2 (host addresses re-read per spawn and net_up; an allow equal to a host
+address never lifts it) and DQ3 (stamp detection: an image that cannot be judged is unknown and
+WARNs; superseded in round 6 by judging /init only by its sha256 against KNOWN_CLOCK_INITS). The
+later rounds' final rulings (gateway identity by namespace ID decided at startup, pending
+re-probe) live in `docs/HOST-PREP.md`; base-mark pruning, destination-filtered
+personalities running cold, admission re-decided at each base rebuild and capture-on egress
+running cold are in `deploy/firecracker/NETWORKING.md`.
 
 ## Known pre-existing violation (outside this series)
 

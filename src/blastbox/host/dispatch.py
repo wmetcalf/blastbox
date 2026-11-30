@@ -823,9 +823,10 @@ class Dispatcher:
         # (the privileged host capture helper) and the resulting host-only pcap is sealed into the
         # envelope as a trusted artifact. Default OFF — capture has storage/privacy implications and
         # needs netd running; the dispatcher itself stays cap-drop=ALL and never captures.
-        self._net_capture = os.environ.get(
-            "BLASTBOX_NET_CAPTURE", ""
-        ).strip().lower() in ("1", "true", "yes", "on")
+        # AG4: the SAME predicate node-status reads; while on, egress never routes warm.
+        from blastbox.host.netpolicy import capture_requested
+
+        self._net_capture = capture_requested(os.environ)
         # Optional TLS decrypt of the capture (P5): when on AND a keylog sits in the job's capture
         # dir, run GoGoRoboCap to seal decrypted+mixed pcaps alongside the raw capture. Default off
         # (needs the binary + key material); a hostile/absent keylog is a silent no-op.
@@ -1479,6 +1480,11 @@ class Dispatcher:
         # about whether a peer is, and this node cannot see the fleet. Same reasoning,
         # and the same short shared defer, as the egress health gate.
         personality = self._resolve_personality(job)
+        # AC-S (marla round 12): ONE static warm route feeds the grants gate AND the warm branch
+        # below -- they cannot disagree (no slot liveness in it: refuse() runs before the claim,
+        # and an idle slot appearing between them must not turn "cold, no grant needed" into an
+        # ungranted warm run).
+        warm_route = self._warm_route(personality)
         # ONE COOLDOWN CHECK FOR BOTH REFUSAL PATHS. It used to sit below the
         # engine-not-here guard, so that path WROTE a cooldown entry and never consulted
         # it: the escalation lengthened a window nothing honoured, and the claim /
@@ -1553,7 +1559,8 @@ class Dispatcher:
             # and not the store — the claim/requeue amplification the comment claimed to fix
             # carried on every few seconds, and the "will not reconsider for 300s" it printed
             # was false.
-            why = self._grants_gate.refuse(engine=job.engine, personality=personality)
+            why = self._grants_gate.refuse(engine=job.engine, personality=personality,
+                                           warm_route=warm_route)
             if why is not None:
                 # THROTTLED AND ESCALATING, like the egress health gate below — and more
                 # necessary here, not less. That gate guards a TRANSIENT condition and still
@@ -1591,19 +1598,35 @@ class Dispatcher:
                     self._grants_defer_floor = 0
 
         # Try the warm path if a pool is configured. EXCEPTION: an egress personality needs the cold
-        # path's netd netns-wiring + dispatcher network args/labels, which the warm tier can't apply
-        # (warm-tier networking is a future phase) — so an egress job on a warm slot would silently
-        # fail closed. Don't claim a warm slot for it: a warm-only sidecar then requeues it for a
-        # cold dispatcher (existing branch below); a warm+cold dispatcher cold-falls-through. Either
-        # way the job runs WITH egress instead of failing.
+        # path's netd netns-wiring + dispatcher network args/labels, which a warm tier can apply
+        # only when it is a JAILED, networked Firecracker snapshot pool on the uplink the
+        # personality names (net/1, docs/design/fc-network-through-jail.md) -- otherwise an egress
+        # job on a warm slot would silently fail closed. Don't claim a warm slot it cannot use: a
+        # warm-only sidecar then requeues it for a cold dispatcher (existing branch below); a
+        # warm+cold dispatcher cold-falls-through. Either way the job runs WITH egress instead of
+        # failing, and never through a network nobody isolated (unjailed FC refuses, U3).
         if self._pool is not None:
             try:
-                egress = self._resolve_personality(job).exit_driver not in ("none", "drop")
-                if egress:
+                personality = self._resolve_personality(job)
+                egress = personality.exit_driver not in ("none", "drop")
+                net_check = getattr(self._pool, "supports_net_policy", None)
+                # The SAME warm_route the grants gate judged (AC-S): eligibility is never
+                # recomputed here, only slot availability is asked.
+                warm_egress = bool(egress and warm_route is not None and callable(net_check)
+                                   and net_check(personality))
+                if egress and not warm_egress:
                     _log.info("net_policy egress job_id=%s → bypassing warm slot (cold wires egress)",
                               job.job_id)
                 phases = _PhaseTimer(job.job_id)
-                slot = None if egress else self._pool.claim(timeout_s=self._warm_claim_timeout_s)
+                networked = getattr(self._pool, "claim_networked", None)
+                if egress and not warm_egress:
+                    slot = None
+                elif warm_egress and callable(networked):
+                    # A slot whose guest network helper answered: claim() would hand out any idle
+                    # slot, and an incapable one could only be requeued (C2).
+                    slot = networked(timeout_s=self._warm_claim_timeout_s, personality=personality)
+                else:
+                    slot = self._pool.claim(timeout_s=self._warm_claim_timeout_s)
                 # BEFORE the reservation release below, so a slow claim is billed to the claim
                 # and not to whatever runs next.
                 phases.mark("slot_claim")
@@ -1613,7 +1636,7 @@ class Dispatcher:
                 # double-count against idle_count and needlessly gate peers during the detonation.
                 if warm_reserved:
                     self._release_warm_reservation()
-            if not egress:
+            if not egress or warm_egress:
                 record_warm_claim(hit=slot is not None)
             if slot is not None:
                 # WARM PATH — the slot, not input_path/output_dir, owns I/O dirs.
@@ -1623,7 +1646,7 @@ class Dispatcher:
                 try:
                     self._dispatch_warm(
                         job, staged_input_path=input_path, slot=slot, output_dir=output_dir,
-                        phases=phases,
+                        phases=phases, warm_route=warm_route,
                     )
                 finally:
                     # Delete the staged input on every terminal path WE own, then purge the
@@ -1819,8 +1842,17 @@ class Dispatcher:
     def _egress_mode(self) -> str:
         return self._grants_gate.egress_mode()
 
-    def _holds_credentials(self, personality) -> bool:
-        return self._grants_gate.holds_credentials(personality)
+    def _warm_route(self, personality):
+        """This dispatcher's static warm route for ``personality`` (AC-S), or None without a
+        warm pool that can network it -- or while BLASTBOX_NET_CAPTURE is on (AG4: capture runs
+        only on the cold path, so a captured egress job never takes a warm slot)."""
+        if getattr(self, "_net_capture", False):
+            return None
+        fn = getattr(self._pool, "warm_route", None) if self._pool is not None else None
+        try:
+            return fn(personality) if callable(fn) else None
+        except Exception:  # noqa: BLE001 - unreadable => no warm route (fail cold, not open)
+            return None
 
     def _node_egress_health(self):
         """Cached verdict on whether THIS node can currently egress, or None to not gate.
@@ -1887,8 +1919,12 @@ class Dispatcher:
         self._egress_health, self._egress_health_at = verdict, now
         return verdict
 
+    #: DQ1: pre-GO network requeues per job and their backoff; one more failure is terminal.
+    #: The count lives on the Job (net_setup_attempts), not in this dispatcher (S1).
+    _NET_REQUEUE_BACKOFF_S: "tuple[float, ...]" = (5.0, 15.0, 45.0)
+
     def _requeue_claimed(self, job: Job, *, reason: str, defer: bool = False,
-                         defer_s: float | None = None) -> None:
+                         defer_s: float | None = None, **extra: object) -> None:
         """Release OUR claim back to QUEUED so another worker/dispatcher takes the job. CAS-fenced
         on our claim_id and clears it, so a job reclaimed since we claimed is left untouched;
         started_at/worker_runtime/worker_tier are reset so it looks fresh. The staged input is
@@ -1911,6 +1947,7 @@ class Dispatcher:
             claim_id=None,
             error=None,
         )
+        fields.update(extra)      # e.g. the persisted pre-GO network counters, in the same CAS
         if defer:
             # ineligible for a short window; retried once warm may have freed cold headroom.
             fields["claimable_after"] = time.time() + max(
@@ -2028,6 +2065,7 @@ class Dispatcher:
         slot: "Slot",
         output_dir: Path,
         phases: "_PhaseTimer | None" = None,
+        warm_route: Any = None,
     ) -> None:
         """Execute one claimed job via a pre-warmed slot.
 
@@ -2119,6 +2157,61 @@ class Dispatcher:
                 return
             job.worker_runtime = "warm"
             job.worker_tier = self._tier
+
+            # ------------------------------------------------------------------
+            # Step 2a (net/1): an EGRESS job's slot gets its network now -- the jail helper's
+            # net_up (only after seal) and the guest helper's acknowledged configuration --
+            # before any input reaches the guest. Offline jobs never open it, even on a
+            # networked pool. A failure here sent NO input, so the job is REQUEUED (D4) and the
+            # slot recycled dirty -- a worker fault only when the guest itself refused a valid
+            # configuration; the host's, the gateway's or the operator's failures are not.
+            # ------------------------------------------------------------------
+            warm_net_personality = self._resolve_personality(job)
+            net_evidence: "dict[str, Any] | None" = None
+            if warm_net_personality.exit_driver not in ("none", "drop"):
+                try:
+                    # AD1-S: the route refuse() judged goes to the slot -- a slot whose gateway
+                    # is not that exit is refused there (uplink_replaced, blame-free), so a
+                    # route that flipped since can only make the job cold or requeued.
+                    net_evidence = self._pool.configure_network(  # type: ignore[union-attr]
+                        slot, warm_net_personality, route=warm_route)
+                except Exception as exc:  # noqa: BLE001 - any failure: no input, no GO
+                    from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
+                    from blastbox.host.runtime.fc_jail import JailError
+
+                    refused = isinstance(exc, GuestNetworkRefused)
+                    # The SLOT was stale (its gateway was replaced; the runtime recycles that
+                    # whole generation): not the job's fault, so not its budget (S4).
+                    stale = isinstance(exc, JailError) and exc.code == "uplink_replaced"
+                    # PERSISTED on the job (S1): any dispatcher, or a restarted one, continues
+                    # the same count.
+                    attempt = job.net_setup_attempts + (0 if stale else 1)
+                    refused_before = job.net_refused
+                    if attempt > len(self._NET_REQUEUE_BACKOFF_S):
+                        # Terminal: the job is the constant across slots, never the base (S9).
+                        warm_fault = "unknown"
+                        _log.warning("warm_net_setup_failed job_id=%s attempt=%d (giving up): %s",
+                                     job.job_id, attempt, exc)
+                        self._fail_job(job, "network setup failed before GO",
+                                       net_setup_attempts=attempt,
+                                       net_refused=refused_before or refused)
+                        return
+                    # A guest refusing a VALID configuration convicts the base ONCE per job. The
+                    # host's, the gateway's, the operator's and a timeout are never the slot's.
+                    warm_fault = "worker" if refused and not refused_before else "unknown"
+                    backoff = self._NET_REQUEUE_BACKOFF_S[max(attempt, 1) - 1]
+                    _log.warning("warm_net_setup_failed job_id=%s attempt=%d (requeued in %.0fs): "
+                                 "%s", job.job_id, attempt, backoff, exc)
+                    self._requeue_claimed(job, reason=f"warm network setup failed: {exc}",
+                                          defer=backoff > 0, defer_s=backoff,
+                                          net_setup_attempts=attempt,
+                                          net_refused=refused_before or refused)
+                    return
+                # The budget counts the job's LIFETIME pre-GO failures and is never reset by a
+                # good configuration: the node route clamps it (never decreasing), so a reset
+                # would hold only on a direct store. One rule on every store; a job that clears
+                # pre-GO goes on to run, so it rarely comes back.
+                _log.info("warm_net_up job_id=%s evidence=%s", job.job_id, net_evidence)
 
             # ------------------------------------------------------------------
             # Step 2b: Materialise the sample on demand (Finding E1) if this node never
@@ -2260,22 +2353,32 @@ class Dispatcher:
             # engine is the wrong lever.
             phases.mark("guest")
             finished_at_ms = _attest.now_ms()
-            # Warm slots never carry egress (an egress personality bypassed the slot in
-            # _dispatch_claimed_job), so this is the resolved none/drop the slot runs under --
-            # resolved from this dispatcher's own registry, same inputs as that routing decision.
-            # Containment is by construction of the local warm runtimes this dispatcher launched:
-            # Firecracker slots are booted with no network interface at all, and gVisor slots get
-            # a fresh, empty network namespace (only loopback) in their OCI spec.
+            # A warm slot carries egress ONLY as a networked jailed Firecracker restore (net/1):
+            # Step 2a opened it through the uplink the personality names, after seal. Every other
+            # warm slot runs the resolved none/drop -- an egress personality bypassed it in
+            # _dispatch_claimed_job -- resolved from this dispatcher's own registry, same inputs
+            # as that routing decision. Containment is by construction of the local warm runtimes
+            # this dispatcher launched: offline Firecracker jails have an empty netns, and gVisor
+            # slots get a fresh, empty network namespace (only loopback) in their OCI spec.
             warm_personality = self._resolve_personality(job)
             # The tier that owns THIS slot: a local cascade routes each slot to a member tier
             # (firecracker / gvisor), and "cascade" names the router, not the sandbox.
             slot_tier_fn = getattr(runtime, "slot_tier", None)
             signed_tier = slot_tier_fn(slot) if callable(slot_tier_fn) else self._tier
+            # A VPN exit is signed only when VERIFIED, as on the cold path (_verified_net_claim):
+            # net_up attests the jail's path to its uplink, not the gateway's tunnel (C6).
+            # AD1-S: a networked slot signs the exit its OWN net_up reported (the gateway the
+            # traffic took), never a recomputed route nor the label.
+            signed_exit: "str | None" = warm_personality.exit_driver
+            if warm_personality.exit_driver not in ("none", "drop"):
+                signed_exit = str((net_evidence or {}).get("exit") or "") or None
+            # No reported exit (an older helper) is unverified too: the posture is omitted.
+            unverified = signed_exit is None or signed_exit in ("openvpn", "wireguard")
             observation = None if receipt_input_sha256 is None else _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime="warm", worker_tier=signed_tier,
-                net_policy_effective=warm_personality.name,
-                net_exit=warm_personality.exit_driver,
+                net_policy_effective=None if unverified else warm_personality.name,
+                net_exit=None if unverified else signed_exit,
                 started_at_ms=started_at_ms, finished_at_ms=finished_at_ms)
 
             # The guest is done; the sealing phase below (rdump materialize, output-cap, validate,
@@ -3726,7 +3829,7 @@ class Dispatcher:
         if not self._fail_job(job, reason):
             clear_pending_upload(self._job_root, job.job_id, job.claim_id)
 
-    def _fail_job(self, job: Job, reason: str) -> bool:
+    def _fail_job(self, job: Job, reason: str, **extra: object) -> bool:
         """Mark a job FAILED, scrubbing the error string before storage. Returns whether OUR
         attempt won the CAS.
 
@@ -3752,6 +3855,7 @@ class Dispatcher:
             finished_at=finished_at,
             expires_at=expires_at,
             error=error,
+            **extra,
         ))
 
     def _delete_input(self, input_path: Path) -> None:
