@@ -410,9 +410,18 @@ class SqlJobStore:
         """Add any columns that don't exist yet (forward-compat migrations)."""
         existing = self._existing_columns(conn)
         for col in ("engine", "params", "result_summary", "claim_id",
-                    "worker_tier", "target_tier", "net_policy", "placement"):
+                    "worker_tier", "target_tier", "net_policy"):
             if col not in existing:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
+        # placement (JSON TEXT): idempotent across processes like claimable_after below -- a
+        # rolling deploy must not crash a second starter on a duplicate column.
+        if "placement" not in existing:
+            try:
+                conn.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS placement TEXT"
+                             if self._driver == "postgres"
+                             else "ALTER TABLE jobs ADD COLUMN placement TEXT")
+            except Exception:
+                pass
         # claimable_after is NUMERIC (compared against wall-clock in claim_next), not TEXT — a text
         # column would make the Postgres `<= now` comparison a string compare. Make the migration
         # idempotent ACROSS PROCESSES (the instance RLock only serializes threads): during a rolling

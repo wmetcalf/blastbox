@@ -112,9 +112,12 @@ class Job:
         return d
 
     def to_node_dict(self) -> dict:
-        """``to_dict`` minus ``result_dir``: an ingress-internal path that must not reach a node."""
+        """``to_dict`` minus ``result_dir`` (an ingress-internal path) and ``placement``."""
         d = self.to_dict()
         d.pop("result_dir", None)
+        # The ingress already judged placement against the node's verified org before the
+        # hand-over; the node has no use for the submitter's list of whose hardware is allowed.
+        d.pop("placement", None)
         return d
 
     def to_public_dict(self) -> dict:
@@ -181,7 +184,7 @@ class Job:
 
 #: The node-id shape (``pki._NODE_ID_RE``); org ids share it. Restated rather than imported so
 #: this module does not pull in the X.509 stack; test_job_placement pins the two together.
-_PLACEMENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+_PLACEMENT_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")    # always fullmatch()
 _MAX_PLACEMENT_ORGS = 32
 _MAX_PLACEMENT_NODES = 256
 #: A member of a malformed record's node set that matches no real node id.
@@ -191,12 +194,14 @@ _NO_NODE = "\x00"
 def _placement_ids(raw: object, what: str, lo: int, hi: int) -> list[str]:
     if not isinstance(raw, list):
         raise ValueError(f"placement {what} must be a list")
-    if not lo <= len(raw) <= hi:
-        raise ValueError(f"placement {what} must hold {lo}-{hi} ids")
     for v in raw:
-        if not isinstance(v, str) or not _PLACEMENT_ID_RE.match(v):
+        # fullmatch: `$` in a `match` admits one trailing newline ("acme\n")
+        if not isinstance(v, str) or not _PLACEMENT_ID_RE.fullmatch(v):
             raise ValueError(f"placement {what} holds an invalid id")
-    return sorted(set(raw))
+    ids = sorted(set(raw))              # dedupe BEFORE the bound: it is on distinct ids
+    if not lo <= len(ids) <= hi:
+        raise ValueError(f"placement {what} must hold {lo}-{hi} ids")
+    return ids
 
 
 def parse_placement(raw: "str | dict | None") -> dict | None:
@@ -282,7 +287,107 @@ def local_placement_refusal(job: "Job") -> str | None:
     if is_node_claim(job.claim_id):
         return None
     org = os.environ.get("BLASTBOX_NODE_ORG", "").strip() or DEFAULT_ORG
-    return placement_refusal(job, org=org, node_id=os.environ.get("BLASTBOX_NODE_ID", "").strip())
+    return placement_refusal(job, org=org, node_id=placement_node_id())
+
+
+#: This host's placement identity when it has no node certificate. Deliberately NOT
+#: BLASTBOX_NODE_ID: that is the sizer's host slug, set for unrelated reasons, and a host must
+#: not become a listed placement node by setting it.
+PLACEMENT_NODE_ID_ENV = "BLASTBOX_PLACEMENT_NODE_ID"
+
+
+def placement_node_id() -> str:
+    """The node id a DB-backed dispatcher is judged as for ``placement.nodes``; "" = listed nowhere.
+
+    ``BLASTBOX_NODE_CERT`` set -> that certificate's CN (it is this host's issued identity); set
+    but unreadable/unparseable -> "" (fail closed, never a fall-back to the env id). Otherwise
+    ``BLASTBOX_PLACEMENT_NODE_ID``. Anything not shaped like a node id -> "".
+    """
+    import os
+
+    if "BLASTBOX_NODE_CERT" in os.environ:
+        node_id = _cert_cn(os.environ["BLASTBOX_NODE_CERT"].strip())
+    else:
+        node_id = os.environ.get(PLACEMENT_NODE_ID_ENV, "").strip()
+    return node_id if _PLACEMENT_ID_RE.fullmatch(node_id) else ""
+
+
+def _cert_cn(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+
+        with open(path, "rb") as fh:
+            cert = x509.load_pem_x509_certificate(fh.read(64 * 1024))
+        cns = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        value = cns[0].value if len(cns) == 1 else ""
+        return value if isinstance(value, str) else ""
+    except Exception:       # noqa: BLE001 - any failure is "no identity", i.e. listed nowhere
+        return ""
+
+
+class PlacementRefusedSet:
+    """Jobs THIS dispatcher has refused on placement, fed to ``claim_next(exclude=...)``.
+
+    Placement never changes after submit, so a refusal is permanent for (job, host). Without
+    this a DB-backed dispatcher re-claimed the same foreign wall every defer window and never
+    reached local work behind it. Bounded LRU (oldest dropped first); ids are pruned once their
+    job is no longer QUEUED (taken by a peer, finished, gone), checked in rotating batches at
+    most every ``prune_every_s`` so the cost is bounded. Thread-safe.
+    """
+
+    def __init__(self, limit: int = 4096, *, prune_every_s: float = 30.0,
+                 prune_batch: int = 256) -> None:
+        import threading
+        from collections import OrderedDict
+
+        self._ids: "OrderedDict[str, None]" = OrderedDict()
+        self._limit = limit
+        self._prune_every_s = prune_every_s
+        self._prune_batch = prune_batch
+        self._next_prune = 0.0
+        self._cursor = 0
+        self._lock = threading.Lock()
+
+    def add(self, job_id: str) -> None:
+        with self._lock:
+            self._ids.pop(job_id, None)
+            self._ids[job_id] = None
+            while len(self._ids) > self._limit:
+                self._ids.popitem(last=False)
+
+    def __contains__(self, job_id: object) -> bool:
+        with self._lock:
+            return job_id in self._ids
+
+    def ids(self) -> tuple[str, ...]:
+        """Oldest first: a store that trims an exclusion keeps the front."""
+        with self._lock:
+            return tuple(self._ids)
+
+    def prune(self, store: "JobStore", *, force: bool = False) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if not self._ids or (not force and now < self._next_prune):
+                return
+            self._next_prune = now + self._prune_every_s
+            ids = list(self._ids)
+            start = self._cursor % len(ids)
+            batch = (ids if force else (ids[start:] + ids[:start])[:self._prune_batch])
+            self._cursor = start + len(batch)
+        gone = []
+        for jid in batch:
+            try:
+                job = store.get(jid)
+            except Exception:       # noqa: BLE001 - a store blip keeps the entry (safe side)
+                continue
+            if job is None or job.status != JobStatus.QUEUED:
+                gone.append(jid)
+        with self._lock:
+            for jid in gone:
+                self._ids.pop(jid, None)
 
 
 # Canonical dispatcher tier names. A warm sidecar's tier is its BLASTBOX_POOL_RUNTIME
