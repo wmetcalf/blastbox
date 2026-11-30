@@ -1130,7 +1130,7 @@ def verify_receipt(
             raise BadSignature(f"receipt signature does not verify under pinned key {key_id}")
         if key.key_id != key_id:  # PinnedKeys indexes by the recomputed id; belt and braces
             raise BadSignature("pinned key index is inconsistent")
-    elif anchors is not None and isinstance(doc.get("signer_cert"), str):
+    elif anchors is not None and "signer_cert" in doc:
         doc = _check_doc(doc)
         signer_pub, signer_anchor = _anchored_signer(anchors, doc, key_id)
         der = _decode_signature(sig)

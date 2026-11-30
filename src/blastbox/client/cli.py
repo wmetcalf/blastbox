@@ -37,7 +37,10 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
              "keys",
         description="Fetch GET /v1/jobs/{id}/attestation and /metadata from the ingress, verify "
                     "the receipt's ES256 signature under a PINNED dispatcher key (selected by "
-                    "the receipt's key_id; an unpinned key_id fails), and bind it to this job, "
+                    "the receipt's key_id) or, with --anchor, under the key of the receipt's "
+                    "signer_cert, which must chain to an anchor, carry only the receipt-signer "
+                    "EKU and have been valid at signing time (a key_id that is neither pinned "
+                    "nor so certified fails), and bind it to this job, "
                     "to the fetched metadata.json bytes and, with --input, to the bytes you "
                     "submitted. Exit 0 verified, 1 not verified, 2 usage/key error, 3 retry "
                     "later (job not finished, server/network trouble).")

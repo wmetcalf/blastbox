@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -42,19 +42,26 @@ def _anchor_cert(der: bytes, source: str) -> x509.Certificate:
         cert = x509.load_der_x509_certificate(der)
     except Exception as exc:  # noqa: BLE001 - any parse failure is a refusal
         raise ValueError(f"{source}: not a readable X.509 certificate") from exc
-    if not isinstance(cert.public_key(), ec.EllipticCurvePublicKey):
-        raise ValueError(f"{source}: anchor key is not an EC key")
     try:
+        akey = cert.public_key()
         bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
     except x509.ExtensionNotFound:
         bc = None
+    except (UnsupportedAlgorithm, ValueError) as exc:
+        raise ValueError(f"{source}: unsupported or malformed certificate") from exc
+    if not isinstance(akey, ec.EllipticCurvePublicKey):
+        raise ValueError(f"{source}: anchor key is not an EC key")
     if bc is None or not bc.ca:
         raise ValueError(f"{source}: anchor is not a CA certificate")
     return cert
 
 
 class ReceiptAnchors:
-    """An immutable, non-empty set of CA anchors that receipt-signer certs must chain to."""
+    """An immutable, non-empty set of CA anchors that receipt-signer certs must chain to.
+
+    Anchors are OPERATOR-PINNED trust roots: they are required to be EC CA certificates but get no
+    validity-window, keyUsage or path validation. Only the signer leaf is judged (at signing
+    time)."""
 
     __slots__ = ("_anchors",)
 
@@ -103,13 +110,20 @@ class ReceiptAnchors:
         except Exception as exc:  # noqa: BLE001
             raise SignerCertRefused("signer_cert is not a readable X.509 certificate") from exc
 
-        anchor_sha = self._issuer_anchor(cert)
-        pub = cert.public_key()
+        try:
+            anchor_sha = self._issuer_anchor(cert)
+            pub = cert.public_key()
+            exts = cert.extensions
+            nb, na = cert.not_valid_before_utc, cert.not_valid_after_utc
+        except SignerCertRefused:
+            raise
+        except (UnsupportedAlgorithm, ValueError) as exc:
+            raise SignerCertRefused("signer certificate is unsupported or malformed") from exc
         if not (isinstance(pub, ec.EllipticCurvePublicKey)
                 and isinstance(pub.curve, ec.SECP256R1)):
             raise SignerCertRefused("signer certificate key is not EC P-256")
         try:
-            eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+            eku = exts.get_extension_for_class(x509.ExtendedKeyUsage)
         except x509.ExtensionNotFound:
             raise SignerCertRefused("signer certificate has no EKU") from None
         if not eku.critical:
@@ -118,12 +132,12 @@ class ReceiptAnchors:
             raise SignerCertRefused("signer certificate EKU is not exactly the receipt-signer "
                                     "usage")
         try:
-            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+            bc = exts.get_extension_for_class(x509.BasicConstraints).value
         except x509.ExtensionNotFound:
             bc = None
         if bc is not None and bc.ca:
             raise SignerCertRefused("signer certificate is a CA certificate")
-        if not _ms(cert.not_valid_before_utc) <= at_ms <= _ms(cert.not_valid_after_utc):
+        if not _ms(nb) <= at_ms <= _ms(na):
             raise SignerCertRefused("receipt was signed outside the signer certificate's "
                                     "validity window")
         return pub, anchor_sha

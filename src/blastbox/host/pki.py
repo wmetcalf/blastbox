@@ -70,8 +70,8 @@ OID_NODE_INFO = x509.ObjectIdentifier(f"{_OID_ARC}.1.1")
 #: workers directly. A private EKU keeps node identity positively identifiable and
 #: unusable anywhere a client cert is expected. When the control plane learns to
 #: authenticate nodes, it checks for THIS.
-#: Defined in :mod:`blastbox.receipt_signer` (lean-client safe) and re-exported here:
-#: ``OID_NODE_AUTH`` is imported at the top of this module.
+# OID_NODE_AUTH is defined in blastbox.receipt_signer (lean-client safe) and re-exported here;
+# it is imported at the top of this module.
 
 #: Upper bound on a node cert's life: revocation is "stop renewing", so it must be short.
 MAX_NODE_CERT_DAYS = 30

@@ -289,3 +289,45 @@ def test_receipt_signer_module_imports_no_host_stack():
     """)
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
+
+
+# --- hardening ------------------------------------------------------------------------------
+
+
+def test_unknown_signature_algorithm_oid_refused(ca, anchors):
+    lk, cert = make_leaf(*ca)
+    raw = bytearray(der(cert))
+    ecdsa_sha256 = bytes.fromhex("2a8648ce3d040302")  # 1.2.840.10045.4.3.2
+    assert raw.count(ecdsa_sha256) == 2  # tbs.signature and outer signatureAlgorithm
+    patched = bytes(raw).replace(ecdsa_sha256, bytes.fromhex("2a8648ce3d040309"))
+    x509_cert = x509.load_der_x509_certificate(patched)  # loads lazily
+    with pytest.raises(v.UnknownSigningKey):
+        _verify(receipt(lk, x509_cert), anchors)
+
+
+@pytest.mark.parametrize("h", [hashes.SHA224()])  # the library cannot sign with SHA1
+def test_weak_signature_hash_refused(ca, anchors, h):
+    lk = ec.generate_private_key(ec.SECP256R1())
+    b = (x509.CertificateBuilder().subject_name(_name("signer")).issuer_name(ca[1].subject)
+         .public_key(lk.public_key()).serial_number(x509.random_serial_number())
+         .not_valid_before(T0 - DAY).not_valid_after(T0 + DAY)
+         .add_extension(x509.ExtendedKeyUsage([rs.OID_RECEIPT_SIGNER]), critical=True))
+    cert = b.sign(ca[0], h)
+    with pytest.raises(v.UnknownSigningKey, match="hash"):
+        _verify(receipt(lk, cert), anchors)
+
+
+def test_non_string_signer_cert_is_malformed(ca, anchors):
+    lk, cert = make_leaf(*ca)
+    with pytest.raises(v.ReceiptMalformed):
+        _verify(receipt(lk, cert, signer_cert=5), anchors)
+
+
+def test_anchor_with_unknown_signature_oid_is_valueerror(ca):
+    raw = der(ca[1]).replace(bytes.fromhex("2a8648ce3d040302"), bytes.fromhex("2a8648ce3d040309"))
+    pem_ = x509.load_der_x509_certificate(raw).public_bytes(serialization.Encoding.PEM)
+    # a self-signed anchor with an unreadable signature alg must still load or raise ValueError
+    try:
+        rs.ReceiptAnchors.from_pems(pem_)
+    except ValueError:
+        pass
