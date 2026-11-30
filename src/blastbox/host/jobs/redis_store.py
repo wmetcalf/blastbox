@@ -22,6 +22,7 @@ from blastbox.host.jobs.base import (
     JobStatus,
     filter_sort_window,
     normalize_engine_filter,
+    normalize_tier_filter,
     untargeted_cutoff,
 )
 
@@ -268,7 +269,8 @@ class RedisJobStore:
     def claim_next(self, *, claimant_tier: str | None = None,
                    engine: "str | Collection[str] | None" = None,
                    exclude: "Collection[str]" = (),
-                   untargeted_min_age_s: float = 0.0) -> Job | None:
+                   untargeted_min_age_s: float = 0.0,
+                   claimant_tiers: "Collection[str] | None" = None) -> Job | None:
         """Atomically claim the oldest QUEUED job.
 
         Scans all keys with the store prefix, picks the oldest QUEUED job,
@@ -281,6 +283,7 @@ class RedisJobStore:
         this claimant handles) restricts the claim (shared multi-engine stores).
         """
         engines = normalize_engine_filter(engine)
+        tiers = normalize_tier_filter(claimant_tier, claimant_tiers)
         excluded = frozenset(exclude)
         while True:
             now = time.time()
@@ -295,7 +298,7 @@ class RedisJobStore:
                 job = _decode_job(raw)
                 if job is None:
                     continue
-                if job.target_tier is not None and job.target_tier != claimant_tier:
+                if job.target_tier is not None and job.target_tier not in tiers:
                     continue
                 if job.job_id in excluded:
                     continue
@@ -332,7 +335,7 @@ class RedisJobStore:
                     # same key between scan-select and here (e.g. engine reassigned) could be claimed by
                     # an engine-scoped dispatcher it no longer matches. WATCH aborts the EXEC on any such
                     # write, but re-checking keeps the guard correct even when the value is re-read here.
-                    if job.target_tier is not None and job.target_tier != claimant_tier:
+                    if job.target_tier is not None and job.target_tier not in tiers:
                         continue
                     if job.claimable_after is not None and job.claimable_after > now:
                         continue

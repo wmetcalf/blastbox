@@ -171,19 +171,17 @@ def test_a_federated_node_counts_as_a_shared_queue(deployment):
     assert "shared" in str(e.value).lower() or "local" in str(e.value).lower(), e.value
 
 
-def test_the_dispatchers_default_tier_hint_does_not_break_the_node(deployment, caplog):
+def test_the_dispatchers_default_tier_hint_does_not_break_the_node(deployment):
     """`Dispatcher` passes claimant_tier on EVERY claim -- its default is the non-empty string
     "cold" -- so an earlier version that RAISED on any claimant_tier broke every credential-less
-    dispatcher before its first claim. Reviewed and reproduced. The hint is dropped, said once,
-    and unpinned work flows."""
+    dispatcher before its first claim. Reviewed and reproduced. The hint is now sent as the
+    claim's `runtimes` (narrowing only, never a 400), and unpinned work flows."""
     _d, backing, as_node = deployment
     backing.create(Job(job_id="plain", engine="clamav", filename="s.bin",
                        status=JobStatus.QUEUED, created_at=time.time()))
     node = as_node("cleared")
-    with caplog.at_level("INFO"):
-        job = node.claim_next(engine="clamav", claimant_tier="cold")
+    job = node.claim_next(engine="clamav", claimant_tier="cold")
     assert job is not None and job.job_id == "plain"
-    assert any("claimant_tier" in r.message for r in caplog.records), caplog.text
 
 
 def test_a_pinned_job_is_not_handed_over_even_with_the_hint(deployment):

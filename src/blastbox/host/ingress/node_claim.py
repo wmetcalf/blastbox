@@ -465,6 +465,9 @@ class SessionRequest(BaseModel):
     signature: str = Field(..., max_length=1024, description="base64 ECDSA over the payload")
 
 
+_RuntimeName = Annotated[str, StringConstraints(max_length=64)]
+
+
 class ClaimRequest(BaseModel):
     """A node asking for work it is entitled to, holding a session token.
 
@@ -491,6 +494,15 @@ class ClaimRequest(BaseModel):
         None, max_length=64,
         description="NOT ACCEPTED over this path -- see the claim route. Present so a client "
                     "sending it gets a reason rather than silence.")
+    runtimes: list[_RuntimeName] | None = Field(
+        None, max_length=64,
+        description="The runtimes the POLLING dispatcher actually runs (at most 8, each a "
+                    "runtime grant name). Intersected with the certificate's `runtimes` grant, "
+                    "so it can only NARROW which target_tier-pinned jobs are offered, never "
+                    "widen them. Absent = every granted runtime. Untargeted work is unaffected.")
+
+#: Most runtimes one claim may name: a dispatcher runs one; a few is generous.
+_MAX_CLAIM_RUNTIMES = 8
 
 
 _Str = Annotated[str, StringConstraints(max_length=128)]
@@ -1063,35 +1075,37 @@ def register_node_claim_routes(
         withheld and the job goes back to QUEUED with its claim cleared, which is the same
         state a crashed dispatcher leaves behind and the reclaim path already handles.
         """
-        from blastbox.host.jobs.base import JobStatus
+        from blastbox.host.jobs.base import JobStatus, placement_refusal
         from blastbox.host.placement import refusal
 
         node_id, node_org = _node_from_token(x_blastbox_node_session)
         if req.claimant_tier:
             # REFUSED, not ignored, and not honoured.
             #
-            # `claim_next(claimant_tier=...)` decides which target_tier-PINNED jobs a caller may
-            # take, and pinning is an operator containment control -- dispatch pins work so "a
-            # BLASTBOX_POOL_RUNTIME drift can't silently route it onto a public-AWS/remote worker
-            # with a different egress posture". Taken from the request it was exactly the defect
-            # ClaimRequest's docstring says it fixed by deleting `tier`: a caller selecting its
-            # own authorisation predicate. Measured: a node running a plain cold pool asked for
-            # claimant_tier="firecracker" and received the hardware-isolated job.
-            #
-            # It cannot be authorised here either, because a node's RUNTIME tier is not in its
-            # certificate -- `NodeGrants` carries engines, netpolicy tiers and credentials, and
-            # none of those is "this node runs firecracker". So it is refused with a reason
-            # instead of silently dropped, which would leave a node believing it was routing.
-            # Binding runtime tier to identity needs a NodeGrants field and an issuance change;
-            # until then pinned work stays with dispatchers that hold the queue.
+            # Which target_tier-PINNED jobs a node may take is decided by the `runtimes` grant in
+            # its certificate (`grants.runtimes`), never by the request. Pinning is an operator
+            # containment control -- dispatch pins work so "a BLASTBOX_POOL_RUNTIME drift can't
+            # silently route it onto a public-AWS/remote worker with a different egress posture".
+            # Taken from the request it was exactly the defect ClaimRequest's docstring says it
+            # fixed by deleting `tier`: a caller selecting its own authorisation predicate.
+            # Refused with a reason rather than silently dropped, which would leave a node
+            # believing it was routing.
             _log.warning("node_claim: refused node=%s claimant_tier=%r: a node cannot assert "
                          "its own runtime tier", node_id, req.claimant_tier)
             raise HTTPException(
                 status_code=400,
                 detail="claimant_tier is not accepted over the node claim path: a node's "
-                       "runtime tier is not carried in its certificate, so it cannot be "
-                       "authorised. Jobs pinned with target_tier stay with dispatchers that "
-                       "hold the queue.")
+                       "runtime tiers come from the `runtimes` grant in its certificate, "
+                       "never from the request.")
+        if req.runtimes is not None:
+            from blastbox.host.pki import RUNTIME_GRANT_NAMES
+
+            if (len(req.runtimes) > _MAX_CLAIM_RUNTIMES
+                    or any(r not in RUNTIME_GRANT_NAMES for r in req.runtimes)):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"runtimes: at most {_MAX_CLAIM_RUNTIMES}, each one of "
+                           f"{'/'.join(RUNTIME_GRANT_NAMES)}")
         grants = _grants_now(node_id)
         if grants is None:
             _log.warning("node_claim: refused node=%s: no verifiable certificate", node_id)
@@ -1124,10 +1138,22 @@ def register_node_claim_routes(
         # mechanism.
         skipped: list[Any] = []
         job = None
+        # target_tier-PINNED work goes only to a node whose certificate grants that runtime. ONE
+        # ordered pass over the granted runtimes (a pass per runtime starved the later ones while
+        # untargeted work kept arriving); no `runtimes` = None = untargeted only, as before.
+        tiers = tuple(grants.runtimes) or None
+        if req.runtimes is not None:
+            # NARROWING ONLY: the polling dispatcher says which runtimes it runs, so a node
+            # granted firecracker whose COLD dispatcher is polling is not handed firecracker-
+            # pinned work. Intersected with the grant -- a runtime it is not granted names
+            # nothing extra -- and empty means untargeted work only.
+            tiers = tuple(r for r in (tiers or ()) if r in set(req.runtimes)) or None
         probes = 0
         skips = 0
-        # The refusal memo is per (node, GRANTS): see _REFUSAL_MEMO_TTL_S.
-        memo_key = f"{node_id}#{_grants_fingerprint(grants)}"
+        # The refusal memo is per (node, ORG, GRANTS): see _REFUSAL_MEMO_TTL_S. The org because a
+        # placement refusal is a verdict on it -- a node re-enrolled under another org is judged
+        # afresh, exactly as one re-issued with other grants is.
+        memo_key = f"{node_id}@{node_org}#{_grants_fingerprint(grants)}"
         try:
             while probes < _MAX_CLAIM_PROBES and skips < _MAX_CLAIM_SKIPS:
                 # EXCLUDE WHAT THIS NODE HAS ALREADY BEEN REFUSED, in the store query itself.
@@ -1138,6 +1164,7 @@ def register_node_claim_routes(
                 # privilege. With the exclusion the store simply does not offer them: nothing
                 # to release, nothing to re-stamp, and nothing in the way.
                 candidate = job_store.claim_next(
+                    claimant_tiers=tiers,
                     engine=frozenset(allowed),
                     # FLEET SET FIRST: it never expires and holds the head of any wall no node
                     # can run, so if a store must trim the exclusion it keeps these. Then this
@@ -1187,7 +1214,8 @@ def register_node_claim_routes(
                 probes += 1
                 tier, needs_credentials, could_tell = _job_requirements(candidate)
                 why = refusal(grants, engine=candidate.engine, tier=tier,
-                              require_credentials=needs_credentials)
+                              require_credentials=needs_credentials,
+                              target_tier=candidate.target_tier)
                 if why is None and not could_tell and _strict_tiers():
                     # This host cannot see the job's personality, so it cannot prove the tier
                     # and credentials grants are satisfied. In strict mode that is a refusal,
@@ -1195,6 +1223,13 @@ def register_node_claim_routes(
                     # unreadable driver ("Unreadable, not ungoverned").
                     why = ("this host cannot resolve the job's network personality, so the "
                            "tier and credentials grants cannot be checked")
+                if why is None:
+                    # WHOSE HARDWARE THE SUBMITTER ALLOWED. Judged against the org this
+                    # session was VERIFIED under (`_node_from_token`, which also checked it is
+                    # the node's org now) -- never one re-derived from the fleet, never a
+                    # default. Before the hand-over: a refused job is released below and the
+                    # node never sees the record or the input.
+                    why = placement_refusal(candidate, org=node_org, node_id=node_id)
                 if why is None:
                     job = candidate     # already stamped and re-read above
                     break
@@ -1316,16 +1351,20 @@ def register_node_claim_routes(
     _unrunnable = _UnrunnableSet()
 
     def _fleet_now() -> "dict[str, Any]":
-        """Every enrolled node's grants, from the same cache `_grants_now` keeps fresh."""
+        """Every enrolled node's FleetEntry (grants + org), from the cache `_grants_now` keeps
+        fresh."""
         _grants_now("")
-        return _grants_cache["map"]
+        return _grants_cache["ids"]
 
     def _fleet_fingerprint(fleet: "dict[str, Any]") -> str:
         """What the whole fleet is granted, as content. The exclusion is a function of THIS, so it
         is keyed on this -- not on the certificate files' (name, mtime, size), which a certificate
         replaced by metadata-preserving tooling leaves unchanged while its grants move. Grants are
-        re-read on content every _GRANTS_CACHE_TTL_S; the exclusion now follows the same read."""
-        return "|".join(f"{node}={_grants_fingerprint(g)}" for node, g in sorted(fleet.items()))
+        re-read on content every _GRANTS_CACHE_TTL_S; the exclusion now follows the same read.
+        The org is part of it: placement makes a job runnable by org, so a node moving org must
+        void every verdict exactly as a grant change does."""
+        return "|".join(f"{node}@{e.org}={_grants_fingerprint(e.grants)}"
+                        for node, e in sorted(fleet.items()))
 
     def _unrunnable_now() -> "tuple[str, ...]":
         return _unrunnable.current(_fleet_fingerprint(_fleet_now()))
@@ -1337,14 +1376,20 @@ def register_node_claim_routes(
         never excluded here."""
         from blastbox.host.placement import refusal as _refusal
 
+        from blastbox.host.jobs.base import placement_refusal
+
         fleet = _fleet_now()
         generation = _fleet_fingerprint(fleet)
         tier, needs_credentials, could_tell = _job_requirements(job)
         if not could_tell and _strict_tiers():
             return False, generation    # nobody can be shown to satisfy an unresolvable policy
-        return any(_refusal(g, engine=job.engine, tier=tier,
-                            require_credentials=needs_credentials) is None
-                   for g in fleet.values()), generation
+        # Placement too: a job whose orgs (or listed nodes) no enrolled node belongs to is a wall
+        # like any other, and goes into `_unrunnable` rather than being walked per node.
+        return any(placement_refusal(job, org=e.org, node_id=node) is None
+                   and _refusal(e.grants, engine=job.engine, tier=tier,
+                                require_credentials=needs_credentials,
+                                target_tier=job.target_tier) is None
+                   for node, e in fleet.items()), generation
 
     def _note_unrunnable(job, why: str, generation: str) -> None:
         if _unrunnable.note(job.job_id, why, generation=generation):
@@ -1451,6 +1496,11 @@ def register_node_claim_routes(
 
         # untargeted_only narrows to jobs with no target_tier -- the only jobs this node can
         # ever be handed -- so passing it through is a SUBSET of the granted count, never more.
+        #
+        # KNOWN RESIDUAL: this counts by engine and does NOT filter by job placement, so a node
+        # is told about queued work whose placement excludes its org or id (/claim then refuses
+        # it). It is a count, not a hand-over -- no record or input leaks -- and harmless while
+        # only org=loadout nodes enrol; a sizer over-count is the cost once other orgs do.
         return {
             "queued": int(job_store.count(JobStatus.QUEUED, engine=allowed,
                                           untargeted_only=untargeted_only)),

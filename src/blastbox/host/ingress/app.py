@@ -27,6 +27,7 @@ import json
 import mimetypes
 import contextlib
 import threading
+import time
 import os
 import re
 import shutil
@@ -35,7 +36,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry
 
 from blastbox import __version__
@@ -43,7 +44,7 @@ from blastbox.errors import sanitize_public_error
 from blastbox.host.blobs.base import BlobStore
 from blastbox.host.blobs.base import is_missing_blob as _blob_is_missing
 from blastbox.host.blobs.base import read_result_prefix as _read_result_prefix
-from blastbox.host.jobs.base import VALID_TIERS, Job, JobStatus, JobStore
+from blastbox.host.jobs.base import VALID_TIERS, Job, JobStatus, JobStore, parse_placement
 from blastbox.host.jobs.factory import build_job_store_from_env
 from blastbox.limits import Limits
 from blastbox.observability import (
@@ -74,6 +75,7 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 # Bounds on client-supplied job params (persisted on the Job + forwarded to the dispatcher).
 _MAX_PARAMS = 64
 _MAX_PARAM_LEN = 4096
+_MAX_PLACEMENT_LEN = 32 * 1024
 
 # Chunk size for streaming a BlobStore artifact (e.g. metadata.json) back to the client
 # without buffering the whole object in this process.
@@ -835,6 +837,7 @@ def build_app(
         params: list[str] = Form(default=[]),
         target_tier: str | None = Form(default=None),
         net_policy: str | None = Form(default=None),
+        placement: str | None = Form(default=None),
     ):
         """Submit a file for detonation by the named engine.
 
@@ -922,6 +925,20 @@ def build_app(
                 _log.info("net_policy_rejected_invalid_name", requested=np_raw[:64])
             else:
                 job.net_policy = np_raw.lower()
+
+        # WHOSE HARDWARE MAY RUN THIS SAMPLE (JSON {"orgs": [...], "nodes"?: [...]}). Not gated
+        # like the two hints above: it only NARROWS where a job may go, and absent it is
+        # {"orgs": ["loadout"]} (fail closed). Refused, never dropped, when malformed -- a
+        # submitter whose restriction was silently ignored would have their sample run on
+        # hardware they excluded. Length-capped before parsing (the largest valid value is
+        # ~19 KiB: 32 orgs + 256 node ids of 63 chars).
+        if placement is not None and placement.strip():
+            if len(placement) > _MAX_PLACEMENT_LEN:
+                raise HTTPException(400, f"placement too long (max {_MAX_PLACEMENT_LEN} chars)")
+            try:
+                job.placement = parse_placement(placement)
+            except ValueError as exc:
+                raise HTTPException(400, f"invalid placement: {exc}") from None
 
         root, input_dir, output_dir = _job_dirs(job.job_id)
 
@@ -1442,6 +1459,61 @@ def build_app(
 
         _job_store.delete(job_id)
         return {"deleted": job_id}
+
+    @app.post("/v1/jobs/{job_id}/withdraw")
+    def withdraw_job(job_id: str):
+        """Let the submitter take back a job that no node has claimed.
+
+        The ONE atomic step is a ``QUEUED -> FAILED`` compare-and-set. ``claim_next``'s own
+        ``QUEUED -> RUNNING`` CAS makes "QUEUED" equal to "unclaimed" (a released job is QUEUED
+        with no claim, so it is withdrawable too). Nothing is checked outside the CAS, so there
+        is no check-then-act window: exactly one of {withdraw, node claim} wins. Only after the
+        CAS applies is the input removed, so a lost race never touches a running job's input.
+
+        If the final row delete fails the row stays FAILED and unclaimable; retention reaps it
+        only when BLASTBOX_JOB_RETENTION_SECONDS is set (expires_at is stamped), otherwise that
+        leftover FAILED row is never reaped.
+        """
+        _validate_job_id(job_id)
+
+        # Same job_root confinement as delete_job; checked before any write.
+        root, _, _ = _job_dirs(job_id)
+        try:
+            root.resolve(strict=False).relative_to(_job_root.resolve(strict=False))
+        except ValueError:
+            raise HTTPException(500, "job directory outside job_root")
+
+        try:
+            retention_s = float(os.environ.get("BLASTBOX_JOB_RETENTION_SECONDS") or "0")
+        except ValueError:
+            retention_s = 0.0
+        now = time.time()
+        applied = _job_store.update_if_status(
+            job_id, JobStatus.QUEUED,
+            status=JobStatus.FAILED, error="withdrawn by submitter", finished_at=now,
+            expires_at=(now + retention_s) if retention_s > 0 else None,
+        )
+        if not applied:
+            job = _job_store.get(job_id)
+            if job is None:
+                raise HTTPException(404, "job not found")
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "job already claimed or finished",
+                         "status": job.status.value},
+            )
+
+        # The job is ours alone now: nothing can claim a FAILED row.
+        shutil.rmtree(root, ignore_errors=True)
+        try:
+            _blob_store.delete_job(job_id)
+        except Exception:  # noqa: BLE001 - best-effort, as the CAS already succeeded
+            _log.warning("withdraw_blob_delete_failed", job_id=job_id, exc_info=True)
+        try:
+            _job_store.delete(job_id)
+        except Exception:  # noqa: BLE001 - row stays FAILED, unclaimable; retention reaps it
+            _log.warning("withdraw_row_delete_failed", job_id=job_id, exc_info=True)
+        return {"job_id": job_id, "status": "withdrawn"}
 
     # Context for product ingress extensions (job lookups + confined artifact serving).
     app.state.job_store = _job_store

@@ -78,7 +78,14 @@ from blastbox.host.canary import (
 # ungated node took the armed branch.
 from blastbox.host.placement import NO_GATE as _NO_GATE
 from blastbox.host.placement import SelfGrants
-from blastbox.host.jobs.base import Job, JobStatus, JobStore, is_node_claim
+from blastbox.host.jobs.base import (
+    Job,
+    JobStatus,
+    JobStore,
+    PlacementRefusedSet,
+    is_node_claim,
+    local_placement_refusal,
+)
 from blastbox.host.runtime.docker import (
     RuntimeSelection,
     build_worker_docker_run_argv,
@@ -706,6 +713,9 @@ class Dispatcher:
         # for each such job (bounded by EGRESS_DEFER_MAX, like the egress-health maps).
         self._bridge_inspect_errors: dict[str, int] = {}
         self._bridge_cooldown: dict[str, float] = {}
+        # Jobs THIS host refused on placement (permanent: placement never changes after submit),
+        # excluded at claim time so a foreign wall cannot starve local work behind it.
+        self._placement_refused = PlacementRefusedSet()
         self._bridge_inspect_floor = 0
         # ONE implementation, shared with VmJobDispatcher. Two dispatch classes with two
         # copies of "may I run this" is how one of them ends up with no copy at all —
@@ -923,11 +933,15 @@ class Dispatcher:
         now_t = time.time()
         with self._egress_defer_lock:
             cooling = [k for k, until in self._bridge_cooldown.items() if until > now_t]
-        if cooling and _accepts_kwarg(self._job_store.claim_next, "exclude"):
+        # Placement refusals FIRST: they are permanent for this host, so a trimming store must
+        # keep them over a cooldown that expires anyway.
+        self._placement_refused.prune(self._job_store)
+        placed_away = self._placement_refused.ids()
+        if (placed_away or cooling) and _accepts_kwarg(self._job_store.claim_next, "exclude"):
             # A tuple in cooldown order, not a set: a store that must trim keeps the FRONT
             # (sql_store, http_store), and the front is the oldest cooldown -- the head of the
             # wall oldest-first claim_next would offer next.
-            claim_kw["exclude"] = tuple(cooling)
+            claim_kw["exclude"] = tuple(dict.fromkeys(placed_away + tuple(cooling)))
         try:
             job = self._job_store.claim_next(**claim_kw)
         except BaseException:
@@ -1464,6 +1478,25 @@ class Dispatcher:
             raise
 
         # ------------------------------------------------------------------
+        # WHOSE HARDWARE MAY RUN THIS SAMPLE? The submitter's placement decides.
+        # ------------------------------------------------------------------
+        # A DB-backed dispatcher claims from the store directly and never passes the ingress
+        # /claim check, so it applies the same rule to itself (BLASTBOX_NODE_ORG / _NODE_ID;
+        # a node claim is exempt -- see `local_placement_refusal`).
+        # FIRST, before the warm/cold branch and before the input is materialised, so a job
+        # placed elsewhere never has its sample fetched onto this host. Released deferred --
+        # a peer in an allowed org may be the right taker; this host cannot see the fleet.
+        if (why := local_placement_refusal(job)) is not None:
+            if warm_reserved:
+                self._release_warm_reservation()
+            _log.info("job_id=%s not run here: %s", job.job_id, why)
+            # Remembered and excluded from this host's claims from now on, so there is nothing
+            # to back off from: no sleep, the next claim goes straight past it.
+            self._placement_refused.add(job.job_id)
+            self._requeue_claimed(job, reason="placement", defer=True, backoff=False)
+            return
+
+        # ------------------------------------------------------------------
         # MAY THIS NODE RUN THIS AT ALL? Grants decide; claims never widen.
         # ------------------------------------------------------------------
         # BEFORE THE WARM/COLD BRANCH, AND THAT POSITION IS THE WHOLE POINT. This check
@@ -1926,7 +1959,8 @@ class Dispatcher:
     _NET_REQUEUE_BACKOFF_S: "tuple[float, ...]" = (5.0, 15.0, 45.0)
 
     def _requeue_claimed(self, job: Job, *, reason: str, defer: bool = False,
-                         defer_s: float | None = None, **extra: object) -> None:
+                         defer_s: float | None = None, backoff: bool = True,
+                         **extra: object) -> None:
         """Release OUR claim back to QUEUED so another worker/dispatcher takes the job. CAS-fenced
         on our claim_id and clears it, so a job reclaimed since we claimed is left untouched;
         started_at/worker_runtime/worker_tier are reset so it looks fresh. The staged input is
@@ -1962,7 +1996,7 @@ class Dispatcher:
             **fields,
         )
         _log.info("job_id=%s requeued=%s defer=%s (%s)", job.job_id, requeued, defer, reason)
-        if self._warm_requeue_backoff_s:
+        if backoff and self._warm_requeue_backoff_s:
             time.sleep(self._warm_requeue_backoff_s)
 
     def _purge_job_dir_if_owned(self, job: Job) -> None:

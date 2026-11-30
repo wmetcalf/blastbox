@@ -35,7 +35,14 @@ from blastbox.host.pool import release_kwargs
 from blastbox.contract.envelope import atomic_write_confined
 from blastbox.host import attest as _attest
 from blastbox.host.blobs.base import BlobFetchError, BlobStore, upload_output_with_retry
-from blastbox.host.jobs.base import Job, JobStatus, JobStore, is_node_claim
+from blastbox.host.jobs.base import (
+    Job,
+    JobStatus,
+    JobStore,
+    PlacementRefusedSet,
+    is_node_claim,
+    local_placement_refusal,
+)
 from blastbox.host.jobs.http_store import NodeStoreUnsupported
 from blastbox.host.jobs.retention import (
     RESULT_RETAINED_MARKER,
@@ -244,6 +251,8 @@ class VmJobDispatcher:
         # again -- long enough that THIS worker doesn't immediately re-claim and spin on a sample its
         # own connectivity can't reach (see the release branch in _process).
         self._blob_retry_backoff_s = max(0.0, float(blob_retry_backoff_s))
+        # Jobs this pool refused on placement: excluded from its claims (see Dispatcher).
+        self._placement_refused = PlacementRefusedSet()
         # Bounded inline retry policy for a result upload (Finding D1) -- see the
         # module-level constants for why this is bounded and has no "retry later"
         # fallback: put_output_max_attempts tries, put_output_retry_backoff_s apart.
@@ -420,15 +429,39 @@ class VmJobDispatcher:
             beat.set()
             hb.join(timeout=2)
 
+    def _claim_next_job(self) -> "Job | None":
+        """One engine/tier-scoped claim, excluding jobs this pool refused on placement."""
+        kw: dict[str, Any] = {"claimant_tier": self._worker_tier, "engine": self._engine}
+        self._placement_refused.prune(self._store)
+        placed_away = self._placement_refused.ids()
+        if placed_away and "exclude" in inspect.signature(self._store.claim_next).parameters:
+            kw["exclude"] = placed_away
+        return self._store.claim_next(**kw)
+
     def _claim_is_ours(self, job: Job) -> bool:
         """True if we should run this claimed job. ``claim_next(engine=)`` already filters at the
         store, so this is a DEFENSIVE fallback: if a store ignored the filter and handed us another
         engine's job, requeue it (CAS back to QUEUED, claim cleared) and return ``False`` so the
         right dispatcher picks it up. ``engine=None`` = any engine (no scoping)."""
-        if self._engine is None or job.engine == self._engine:
+        if self._engine is not None and job.engine != self._engine:
+            self._store.update_if_status(job.job_id, JobStatus.RUNNING,
+                                         expect_claim_id=job.claim_id,
+                                         status=JobStatus.QUEUED, claim_id=None,
+                                         started_at=None)
+            return False
+        # PLACEMENT: the same rule as `Dispatcher._dispatch_claimed_job` -- this pool claims
+        # from the store directly too, so it is a hand-over the ingress never sees. Before
+        # `_process`, so before the input is materialised. Deferred, so the store offers it to
+        # a peer instead of straight back to us.
+        why = local_placement_refusal(job)
+        if why is None:
             return True
+        logger.info("vm_dispatch: job_id=%s not run here: %s", job.job_id, why)
+        self._placement_refused.add(job.job_id)
         self._store.update_if_status(job.job_id, JobStatus.RUNNING, expect_claim_id=job.claim_id,
-                                     status=JobStatus.QUEUED, claim_id=None, started_at=None)
+                                     status=JobStatus.QUEUED, claim_id=None, started_at=None,
+                                     claimable_after=time.time() + max(
+                                         2.0, self._blob_retry_backoff_s))
         return False
 
     def _effective_personality(self, job: Job, *, assume_sealed: bool = False):
@@ -1077,7 +1110,7 @@ class VmJobDispatcher:
                 # claim+requeue another engine's head job and HOL-block our own work) AND honours
                 # target_tier — a job tagged target_tier=<worker_tier> (e.g. "libvirt-vm") is claimed
                 # here, not by the cold dispatcher, while untargeted jobs are still claimable by anyone.
-                job = self._store.claim_next(claimant_tier=self._worker_tier, engine=self._engine)
+                job = self._claim_next_job()
             except Exception:  # noqa: BLE001 — a transient store error must not kill the loop
                 logger.warning("vm_dispatch: claim_next failed", exc_info=True)
                 job = None
@@ -1087,7 +1120,10 @@ class VmJobDispatcher:
             if not self._claim_is_ours(job):
                 # Defensive: a store that ignores the engine= filter could still hand us a foreign
                 # job — requeue it for the right dispatcher and back off (shouldn't normally happen).
-                self._stop.wait(self._poll_s)
+                # NOT after a placement refusal: that job is now excluded from our claims, so the
+                # next claim goes straight past it and a wait would only delay local work.
+                if job.job_id not in self._placement_refused:
+                    self._stop.wait(self._poll_s)
                 continue
             try:
                 self._process(job)

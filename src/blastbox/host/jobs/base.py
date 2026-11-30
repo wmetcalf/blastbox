@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import enum
+import json
 import math
+import re
 import time
 import uuid
 from builtins import list as _list  # explicit ref: JobStore.list shadows the builtin
@@ -88,6 +90,11 @@ class Job:
     security_warnings: list[str] = field(default_factory=list)
     params: dict[str, str] = field(default_factory=dict)       # engine per-job options
     result_summary: dict | None = None  # small engine result summary for listing
+    # WHOSE HARDWARE MAY RUN THIS SAMPLE: {"orgs": [...]} or {"orgs": [...], "nodes": [...]},
+    # normalised by `parse_placement`. None means {"orgs": [DEFAULT_ORG]} -- fail closed, never
+    # "anywhere". Set by the SUBMITTER only; deliberately not in node_claim.NODE_WRITABLE_FIELDS.
+    # Read it through `placement_orgs` / `placement_nodes`, never directly.
+    placement: dict | None = None
 
     @classmethod
     def new(cls, *, engine: str, filename: str) -> "Job":
@@ -105,9 +112,12 @@ class Job:
         return d
 
     def to_node_dict(self) -> dict:
-        """``to_dict`` minus ``result_dir``: an ingress-internal path that must not reach a node."""
+        """``to_dict`` minus ``result_dir`` (an ingress-internal path) and ``placement``."""
         d = self.to_dict()
         d.pop("result_dir", None)
+        # The ingress already judged placement against the node's verified org before the
+        # hand-over; the node has no use for the submitter's list of whose hardware is allowed.
+        d.pop("placement", None)
         return d
 
     def to_public_dict(self) -> dict:
@@ -168,7 +178,242 @@ class Job:
             ),
             params=dict(d.get("params") or {}),
             result_summary=d.get("result_summary"),
+            placement=d.get("placement"),
         )
+
+
+#: The node-id shape (``pki._NODE_ID_RE``); org ids share it. Restated rather than imported so
+#: this module does not pull in the X.509 stack; test_job_placement pins the two together.
+_PLACEMENT_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")    # always fullmatch()
+_MAX_PLACEMENT_ORGS = 32
+_MAX_PLACEMENT_NODES = 256
+#: A member of a malformed record's node set that matches no real node id.
+_NO_NODE = "\x00"
+
+
+def _placement_ids(raw: object, what: str, lo: int, hi: int) -> list[str]:
+    if not isinstance(raw, list):
+        raise ValueError(f"placement {what} must be a list")
+    for v in raw:
+        # fullmatch: `$` in a `match` admits one trailing newline ("acme\n")
+        if not isinstance(v, str) or not _PLACEMENT_ID_RE.fullmatch(v):
+            raise ValueError(f"placement {what} holds an invalid id")
+    ids = sorted(set(raw))              # dedupe BEFORE the bound: it is on distinct ids
+    if not lo <= len(ids) <= hi:
+        raise ValueError(f"placement {what} must hold {lo}-{hi} ids")
+    return ids
+
+
+def parse_placement(raw: "str | dict | None") -> dict | None:
+    """Validate and normalise a submitter's placement, or raise ``ValueError``.
+
+    ``{"orgs": [1-32 org ids]}``, optionally with ``"nodes": [0-256 node ids]``; each list is
+    returned sorted and unique and an empty ``nodes`` is dropped (org-only). Unknown keys are
+    REFUSED rather than ignored: a key this layer does not enforce must not look honoured.
+    A ``str`` is parsed as JSON (the submit form field); ``None`` stays ``None``.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise ValueError("placement is not valid JSON") from None
+    if not isinstance(raw, dict):
+        raise ValueError("placement must be an object")
+    unknown = set(raw) - {"orgs", "nodes"}
+    if unknown:
+        raise ValueError(
+            f"placement has unknown keys: {[k[:32] for k in sorted(map(str, unknown))[:4]]}")
+    if "orgs" not in raw:
+        raise ValueError("placement requires orgs")
+    out: dict = {"orgs": _placement_ids(raw["orgs"], "orgs", 1, _MAX_PLACEMENT_ORGS)}
+    if "nodes" in raw:
+        nodes = _placement_ids(raw["nodes"], "nodes", 0, _MAX_PLACEMENT_NODES)
+        if nodes:
+            out["nodes"] = nodes
+    return out
+
+
+def placement_orgs(job: "Job") -> frozenset[str]:
+    """The orgs whose nodes may run ``job``. Absent placement is the default org ONLY."""
+    from blastbox.host.pki import DEFAULT_ORG
+
+    if job.placement is None:
+        return frozenset({DEFAULT_ORG})
+    orgs = job.placement.get("orgs") if isinstance(job.placement, dict) else None
+    if not isinstance(orgs, list):
+        return frozenset()          # a malformed record admits nobody, never everybody
+    return frozenset(o for o in orgs if isinstance(o, str))
+
+
+def placement_nodes(job: "Job") -> frozenset[str]:
+    """The node ids that may run ``job``; empty means any node of an allowed org."""
+    if job.placement is None:
+        return frozenset()
+    nodes = job.placement.get("nodes") if isinstance(job.placement, dict) else _NO_NODE
+    if nodes is None or nodes == []:
+        return frozenset()
+    if not isinstance(nodes, list):
+        # Malformed: NOT "empty" (that would widen to the whole org). The sentinel is no
+        # node's id (NUL cannot be in an id, a certificate CN or an env var), so it admits none.
+        return frozenset({_NO_NODE})
+    return frozenset(n for n in nodes if isinstance(n, str)) or frozenset({_NO_NODE})
+
+
+def placement_refusal(job: "Job", *, org: str, node_id: str) -> str | None:
+    """Why a node ``node_id`` of ``org`` may not run ``job``, or None. Org first, then node."""
+    if org not in placement_orgs(job):
+        return f"placement excludes org {org!r}"
+    nodes = placement_nodes(job)
+    if nodes and node_id not in nodes:
+        return f"placement excludes node {node_id!r}"
+    return None
+
+
+def local_placement_refusal(job: "Job") -> str | None:
+    """`placement_refusal` for a dispatcher that claimed ``job`` from the store DIRECTLY.
+
+    Such a host never passes the ingress /claim check, so it judges itself: its org is
+    ``BLASTBOX_NODE_ORG`` (default :data:`pki.DEFAULT_ORG`), its id ``BLASTBOX_NODE_ID`` (unset
+    = listed in no ``nodes``). A NODE claim (``node:`` prefix) is exempt: the ingress already
+    judged it against the org the node's certificate was verified under, which outranks this
+    host's env -- and an acme node that never set BLASTBOX_NODE_ORG would bounce its own work.
+    """
+    import os
+
+    from blastbox.host.pki import DEFAULT_ORG
+
+    if is_node_claim(job.claim_id):
+        return None
+    org = os.environ.get("BLASTBOX_NODE_ORG", "").strip() or DEFAULT_ORG
+    # The identity only matters when the job lists nodes: don't resolve it (a cert read) otherwise.
+    node_id = placement_node_id() if placement_nodes(job) else ""
+    return placement_refusal(job, org=org, node_id=node_id)
+
+
+#: This host's placement identity when it has no node certificate. Deliberately NOT
+#: BLASTBOX_NODE_ID: that is the sizer's host slug, set for unrelated reasons, and a host must
+#: not become a listed placement node by setting it.
+PLACEMENT_NODE_ID_ENV = "BLASTBOX_PLACEMENT_NODE_ID"
+
+
+def placement_node_id() -> str:
+    """The node id a DB-backed dispatcher is judged as for ``placement.nodes``; "" = listed nowhere.
+
+    ``BLASTBOX_NODE_CERT`` set -> that certificate's CN (it is this host's issued identity); set
+    but unreadable/unparseable -> "" (fail closed, never a fall-back to the env id). Otherwise
+    ``BLASTBOX_PLACEMENT_NODE_ID``. Anything not shaped like a node id -> "".
+    """
+    import os
+
+    if "BLASTBOX_NODE_CERT" in os.environ:
+        node_id = _cert_cn(os.environ["BLASTBOX_NODE_CERT"].strip())
+    else:
+        node_id = os.environ.get(PLACEMENT_NODE_ID_ENV, "").strip()
+    return node_id if _PLACEMENT_ID_RE.fullmatch(node_id) else ""
+
+
+#: (path, mtime_ns, size) -> CN. A renewed certificate changes the key, so it is re-read.
+_CN_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _cert_cn(path: str) -> str:
+    import os
+
+    if not path:
+        return ""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    key = (path, st.st_mtime_ns, st.st_size)
+    cn = _CN_CACHE.get(key)
+    if cn is None:
+        cn = _read_cert_cn(path)
+        if len(_CN_CACHE) >= 16:        # one host, one cert: bounded against path churn
+            _CN_CACHE.clear()
+        _CN_CACHE[key] = cn
+    return cn
+
+
+def _read_cert_cn(path: str) -> str:
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+
+        with open(path, "rb") as fh:
+            cert = x509.load_pem_x509_certificate(fh.read(64 * 1024))
+        cns = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        value = cns[0].value if len(cns) == 1 else ""
+        return value if isinstance(value, str) else ""
+    except Exception:       # noqa: BLE001 - any failure is "no identity", i.e. listed nowhere
+        return ""
+
+
+class PlacementRefusedSet:
+    """Jobs THIS dispatcher has refused on placement, fed to ``claim_next(exclude=...)``.
+
+    Placement never changes after submit, so a refusal is permanent for (job, host). Without
+    this a DB-backed dispatcher re-claimed the same foreign wall every defer window and never
+    reached local work behind it. Bounded, oldest kept (see :meth:`add`); ids are pruned once their
+    job is no longer QUEUED (taken by a peer, finished, gone), checked in rotating batches at
+    most every ``prune_every_s`` so the cost is bounded. Thread-safe.
+    """
+
+    def __init__(self, limit: int = 4096, *, prune_every_s: float = 30.0,
+                 prune_batch: int = 256) -> None:
+        import threading
+        from collections import OrderedDict
+
+        self._ids: "OrderedDict[str, None]" = OrderedDict()
+        self._limit = limit
+        self._prune_every_s = prune_every_s
+        self._prune_batch = prune_batch
+        self._next_prune = 0.0
+        self._cursor = 0
+        self._lock = threading.Lock()
+
+    def add(self, job_id: str) -> None:
+        """Remember a refusal. FULL MEANS STOP ADDING -- never evict: the oldest refused ids are
+        the queue prefix oldest-first `claim_next` offers next, so evicting them put the head
+        of the wall back in front of local work. A new id past the limit stays deferred-only
+        until pruning (its peers being taken or finishing) frees room."""
+        with self._lock:
+            if job_id in self._ids or len(self._ids) >= self._limit:
+                return
+            self._ids[job_id] = None
+
+    def __contains__(self, job_id: object) -> bool:
+        with self._lock:
+            return job_id in self._ids
+
+    def ids(self) -> tuple[str, ...]:
+        """Oldest first: a store that trims an exclusion keeps the front."""
+        with self._lock:
+            return tuple(self._ids)
+
+    def prune(self, store: "JobStore", *, force: bool = False) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if not self._ids or (not force and now < self._next_prune):
+                return
+            self._next_prune = now + self._prune_every_s
+            ids = list(self._ids)
+            start = self._cursor % len(ids)
+            batch = (ids if force else (ids[start:] + ids[:start])[:self._prune_batch])
+            self._cursor = start + len(batch)
+        gone = []
+        for jid in batch:
+            try:
+                job = store.get(jid)
+            except Exception:       # noqa: BLE001 - a store blip keeps the entry (safe side)
+                continue
+            if job is None or job.status != JobStatus.QUEUED:
+                gone.append(jid)
+        with self._lock:
+            for jid in gone:
+                self._ids.pop(jid, None)
 
 
 # Canonical dispatcher tier names. A warm sidecar's tier is its BLASTBOX_POOL_RUNTIME
@@ -180,6 +425,20 @@ NETWORK_ENDPOINT_TIERS = ("aws-ec2", "aws-ec2-hibernate", "aws-lambda-microvm", 
                           "static", "cascade")
 WARM_TIERS = ("firecracker", "gvisor", "libvirt-vm", *NETWORK_ENDPOINT_TIERS)
 VALID_TIERS = ("cold", *WARM_TIERS)
+
+
+def normalize_tier_filter(claimant_tier: "str | None",
+                          claimant_tiers: "Collection[str] | None") -> frozenset[str]:
+    """The target_tier values a claimant may take, besides untargeted jobs (always eligible).
+
+    ``claimant_tier`` is one runtime; ``claimant_tiers`` is a SET of them, matched in ONE
+    oldest-first pass (a pass per runtime starves the later ones whenever untargeted work keeps
+    arriving). They are mutually exclusive. Neither = untargeted jobs only."""
+    if claimant_tier is not None and claimant_tiers is not None:
+        raise ValueError("claim_next: claimant_tier and claimant_tiers are mutually exclusive")
+    if claimant_tiers is not None:
+        return frozenset(claimant_tiers)
+    return frozenset() if claimant_tier is None else frozenset({claimant_tier})
 
 
 def normalize_engine_filter(engine: "str | Collection[str] | None") -> tuple[str, ...] | None:
@@ -357,13 +616,17 @@ class JobStore(Protocol):
     def claim_next(self, *, claimant_tier: str | None = None,
                    engine: str | Collection[str] | None = None,
                    exclude: Collection[str] = (),
-                   untargeted_min_age_s: float = 0.0) -> Job | None:
+                   untargeted_min_age_s: float = 0.0,
+                   claimant_tiers: Collection[str] | None = None) -> Job | None:
         """Atomically claim the oldest eligible QUEUED job → RUNNING. ``claimant_tier`` routes by
         ``target_tier``; ``engine`` (when set) restricts the claim to jobs for that engine — a single
         name OR the SET of engines this claimant handles. So a VM dispatcher (``engine="authenticode"``)
         and a cold dispatcher (``engine=set(self._engines)``) sharing one store each claim only their
         own jobs, instead of the cold one grabbing a VM-engine job first and failing it ``unknown
         engine``. ``engine=None`` = any engine (default; unchanged behaviour).
+
+        ``claimant_tiers`` is the SET form of ``claimant_tier`` (mutually exclusive with it): it
+        matches ``target_tier IS NULL OR target_tier IN (...)`` in ONE oldest-first pass.
 
         ``exclude`` names jobs this claimant must NOT be handed, even when they are the oldest
         eligible. The ingress control plane passes the jobs a node has already been refused

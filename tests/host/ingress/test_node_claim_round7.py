@@ -183,8 +183,9 @@ class _IgnoresExclude(InMemoryJobStore):
     SQLite's parameter limit) or a refusal was evicted from the memo. The skip branch is then the
     ONLY bound on a poll, so this is the one place it can be exercised at all."""
 
-    def claim_next(self, *, claimant_tier=None, engine=None, exclude=()):
-        return super().claim_next(claimant_tier=claimant_tier, engine=engine)
+    def claim_next(self, *, claimant_tier=None, engine=None, exclude=(), claimant_tiers=None):
+        return super().claim_next(claimant_tier=claimant_tier, engine=engine,
+                                  claimant_tiers=claimant_tiers)
 
 
 def test_the_skip_backstop_bounds_a_poll_when_the_store_cannot_exclude(tmp_path, monkeypatch):

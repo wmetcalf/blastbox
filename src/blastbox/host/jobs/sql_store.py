@@ -21,6 +21,7 @@ from blastbox.host.jobs.base import (
     Job,
     JobStatus,
     normalize_engine_filter,
+    normalize_tier_filter,
     untargeted_cutoff,
 )
 
@@ -67,10 +68,11 @@ _COLUMNS = (
     "params",
     "result_summary",
     "claim_id",
+    "placement",
 )
 
 # Fields whose values are JSON-serialised for storage.
-_JSON_FIELDS = {"security_warnings", "params", "result_summary"}
+_JSON_FIELDS = {"security_warnings", "params", "result_summary", "placement"}
 
 
 _JSON1: "bool | None" = None
@@ -225,7 +227,8 @@ class SqlJobStore:
             security_warnings TEXT,
             params            TEXT,
             result_summary    TEXT,
-            claim_id          TEXT
+            claim_id          TEXT,
+            placement         TEXT
         )
         """
         # Per-page perceptual-hash index for generalized similarity search.
@@ -411,6 +414,15 @@ class SqlJobStore:
                     "worker_tier", "target_tier", "net_policy"):
             if col not in existing:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
+        # placement (JSON TEXT): idempotent across processes like claimable_after below -- a
+        # rolling deploy must not crash a second starter on a duplicate column.
+        if "placement" not in existing:
+            try:
+                conn.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS placement TEXT"
+                             if self._driver == "postgres"
+                             else "ALTER TABLE jobs ADD COLUMN placement TEXT")
+            except Exception:
+                pass
         # claimable_after is NUMERIC (compared against wall-clock in claim_next), not TEXT — a text
         # column would make the Postgres `<= now` comparison a string compare. Make the migration
         # idempotent ACROSS PROCESSES (the instance RLock only serializes threads): during a rolling
@@ -823,11 +835,20 @@ class SqlJobStore:
     def claim_next(self, *, claimant_tier: str | None = None,
                    engine: "str | Collection[str] | None" = None,
                    exclude: "Collection[str]" = (),
-                   untargeted_min_age_s: float = 0.0) -> Job | None:
+                   untargeted_min_age_s: float = 0.0,
+                   claimant_tiers: "Collection[str] | None" = None) -> Job | None:
         engines = normalize_engine_filter(engine)
+        tiers = tuple(sorted(normalize_tier_filter(claimant_tier, claimant_tiers)))
         if self._driver == "sqlite":
-            return self._claim_next_sqlite(claimant_tier, engines, exclude, untargeted_min_age_s)
-        return self._claim_next_postgres(claimant_tier, engines, exclude, untargeted_min_age_s)
+            return self._claim_next_sqlite(tiers, engines, exclude, untargeted_min_age_s)
+        return self._claim_next_postgres(tiers, engines, exclude, untargeted_min_age_s)
+
+    def _tier_clause(self, tiers: "tuple[str, ...]") -> tuple[str, _list[str]]:
+        """``target_tier IS NULL`` alone for no tiers, else ``... OR target_tier IN (...)``."""
+        if not tiers:
+            return "target_tier IS NULL", []
+        marks = ", ".join([self._param] * len(tiers))
+        return f"(target_tier IS NULL OR target_tier IN ({marks}))", list(tiers)
 
     def _untargeted_age_clause(self, untargeted_min_age_s: float,
                                now: float) -> tuple[str, _list[float]]:
@@ -845,17 +866,18 @@ class SqlJobStore:
             return "", []
         return f"AND (target_tier IS NOT NULL OR created_at <= {self._param}) ", [cutoff]
 
-    def _claim_next_sqlite(self, claimant_tier: str | None = None,
+    def _claim_next_sqlite(self, tiers: "tuple[str, ...]" = (),
                            engines: tuple[str, ...] | None = None,
                            exclude: "Collection[str]" = (),
                            untargeted_min_age_s: float = 0.0) -> Job | None:
         # target_tier routing: claim a job only if it has no target, or its target matches
-        # this claimant's tier. Binding claimant_tier=None makes `target_tier = NULL` (never
-        # true in SQL), so the predicate collapses to `target_tier IS NULL` — an untiered
-        # claimant takes only untargeted jobs. Existing rows are NULL → unchanged behaviour.
+        # one of this claimant's tiers. `_tier_clause` builds it: with no tiers the predicate is
+        # the literal `target_tier IS NULL` — an untiered claimant takes only untargeted jobs —
+        # else `target_tier IS NULL OR target_tier IN (...)`. Existing rows are NULL → unchanged behaviour.
         # `engines`: when set, restrict to `engine IN (...)`; absent = no engine filter.
         eng_clause, eng_params = self._engine_clause(engines)
         exc_clause, exc_params = self._exclude_clause(exclude)
+        tier_clause, tier_params = self._tier_clause(tiers)
         # Eligibility: skip jobs a dispatcher DEFERRED (claimable_after in the future) so a
         # capacity-blocked cold job doesn't get reclaimed in a loop ahead of claimable work.
         now = time.time()
@@ -863,7 +885,7 @@ class SqlJobStore:
         select_sql = (
             f"SELECT {', '.join(_COLUMNS)} FROM jobs "
             f"WHERE status = {self._param} "
-            f"AND (target_tier IS NULL OR target_tier = {self._param}) "
+            f"AND {tier_clause} "
             f"AND (claimable_after IS NULL OR claimable_after <= {self._param}) "
             f"{age_clause}"
             f"{eng_clause}"
@@ -884,7 +906,7 @@ class SqlJobStore:
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                select_sql, (JobStatus.QUEUED.value, claimant_tier, now, *age_params,
+                select_sql, (JobStatus.QUEUED.value, *tier_params, now, *age_params,
                              *eng_params, *exc_params)
             ).fetchone()
             if row is None:
@@ -912,16 +934,17 @@ class SqlJobStore:
             job.claim_id = claim_id
             return job
 
-    def _claim_next_postgres(self, claimant_tier: str | None = None,
+    def _claim_next_postgres(self, tiers: "tuple[str, ...]" = (),
                              engines: tuple[str, ...] | None = None,
                              exclude: "Collection[str]" = (),
                              untargeted_min_age_s: float = 0.0) -> Job | None:
         cols_jobs = ", ".join(f"jobs.{col}" for col in _COLUMNS)
         # target_tier routing (see _claim_next_sqlite): only rows with no target or a target
-        # matching this claimant are eligible; claimant_tier=None ⇒ target_tier IS NULL only.
+        # matching one of this claimant's tiers are eligible; no tiers ⇒ literal `IS NULL` only.
         # `engines`: when set, restrict to `engine IN (...)`; absent = no engine filter.
         eng_clause, eng_params = self._engine_clause(engines)
         exc_clause, exc_params = self._exclude_clause(exclude)
+        tier_clause, tier_params = self._tier_clause(tiers)
         # Eligibility: skip DEFERRED jobs (claimable_after in the future) — see _claim_next_sqlite.
         now = time.time()
         age_clause, age_params = self._untargeted_age_clause(untargeted_min_age_s, now)
@@ -930,7 +953,7 @@ class SqlJobStore:
             SELECT job_id
             FROM jobs
             WHERE status = {self._param}
-            AND (target_tier IS NULL OR target_tier = {self._param})
+            AND {tier_clause}
             AND (claimable_after IS NULL OR claimable_after <= {self._param})
             {age_clause}
             {eng_clause}
@@ -947,7 +970,7 @@ class SqlJobStore:
         """
         params = (
             JobStatus.QUEUED.value,
-            claimant_tier,
+            *tier_params,
             now,
             *age_params,
             *eng_params,
