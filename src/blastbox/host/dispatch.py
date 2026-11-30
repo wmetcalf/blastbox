@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from blastbox.host.concurrency_gate import DynamicConcurrencyGate
     from blastbox.host.pool import Slot, WarmPool
     from blastbox.host.netpolicy import Personality
+    from blastbox.host.jobs.http_store import HttpJobStore
 
 
 
@@ -496,6 +497,10 @@ def require_untargeted_delay_support(store: Any) -> None:
             "accept untargeted_min_age_s")
 
 
+#: Caller-supplied run evidence `Dispatcher._node_write` never strips from a pull node's write.
+_NODE_WRITE_EVIDENCE = ("net_setup_attempts", "net_refused")
+
+
 class Dispatcher:
     """Claim queued jobs and execute each in a disposable worker container.
 
@@ -606,6 +611,15 @@ class Dispatcher:
         # has removed the node reservation. The cold path checks this before acquiring the gate.
         self._shutting_down = threading.Event()
         self._job_store = job_store
+        # PULL MODE is on exactly when the store is an HttpJobStore (a node claiming through an
+        # ingress). The rest of this class learns which store it holds only through this
+        # attribute. In pull mode the node never writes DONE, never runs the trust gate, never
+        # seals and never signs a receipt: it uploads the RAW output (_pull_finish) and the
+        # ingress's node-finalizer does all of that. Release and fail writes stay the node's.
+        from blastbox.host.jobs.http_store import HttpJobStore as _HttpJobStore
+
+        self._pull_store: "HttpJobStore | None" = (
+            job_store if isinstance(job_store, _HttpJobStore) else None)
         self._require_shared_blob_store = bool(require_shared_blob_store)
         # engines is kept as an immutable mapping snapshot so callers cannot
         # mutate it after construction.
@@ -1997,8 +2011,7 @@ class Dispatcher:
             job.job_id,
             JobStatus.RUNNING,
             expect_claim_id=job.claim_id,
-            status=JobStatus.QUEUED,
-            **fields,
+            **self._node_write({"status": JobStatus.QUEUED, **fields}),
         )
         _log.info("job_id=%s requeued=%s defer=%s (%s)", job.job_id, requeued, defer, reason)
         if backoff and self._warm_requeue_backoff_s:
@@ -3171,13 +3184,17 @@ class Dispatcher:
         # BLIND write here would overwrite worker_runtime on the reclaimed job — mis-routing the
         # peer's warm-vs-cold recovery (a relabeled warm job gets cold-requeued -> re-detonation).
         # If we lost the claim, abort BEFORE launching our own (stale) worker.
-        if not self._job_store.update_if_status(
-            job.job_id,
-            JobStatus.RUNNING,
-            expect_claim_id=job.claim_id,
-            worker_runtime=runtime.runtime,
-            security_warnings=list(job.security_warnings) + list(runtime.warnings),
-        ):
+        # PULL MODE: a node may not narrate its run onto the row (finalizer-only takes release
+        # and fail writes only; the runtime rides the result PUT and the signed observation).
+        # The fence it provides is kept: a claim this node no longer holds launches nothing.
+        if not (self._claim_is_still_ours(job) if self._pull_store is not None
+                else self._job_store.update_if_status(
+                    job.job_id,
+                    JobStatus.RUNNING,
+                    expect_claim_id=job.claim_id,
+                    worker_runtime=runtime.runtime,
+                    security_warnings=list(job.security_warnings) + list(runtime.warnings),
+                )):
             _log.warning(
                 "cold job %s lost its claim before launch (requeued/reclaimed by another "
                 "dispatcher); aborting before detonation", job.job_id,
@@ -3210,6 +3227,17 @@ class Dispatcher:
         # Execution receipt: what THIS dispatcher hands the sandbox, hashed from the file it
         # bind-mounts (read-only) -- not the row's input_sha256, which other parties can write.
         receipt_input_sha256 = self._receipt_input_sha256(job, input_path)
+        if self._pull_store is not None:
+            if receipt_input_sha256 is None:
+                # The observation binds the input it was handed; without its hash the node
+                # cannot say what ran. Nothing has launched, so failing here detonates nothing.
+                self._fail_job(job, "could not hash the input before launch")
+                return
+            # LAST thing before launch: from here a restart must FAIL this claim, never
+            # release it (a sample that reached a sandbox is never re-detonated).
+            if not self._mark_sandboxed(job):
+                self._fail_job(job, "could not record the sandbox marker before launch")
+                return
         started_at_ms = _attest.now_ms()
         try:
             # Run to completion (or timeout). The worker's exit code is not the
@@ -3238,13 +3266,15 @@ class Dispatcher:
         self._inflight_progress(job)
         finished_at_ms = _attest.now_ms()
         observation: "_attest.RunObservation | None" = None
+        net_claim: dict[str, Any] = {}
         if receipt_input_sha256 is not None:
-            # Receipts on only: a keyless dispatcher signs nothing, so it must not inspect
-            # bridges or warn about a claim it will never make (RC11).
+            # Receipts on (or pull mode) only: a keyless DB dispatcher signs nothing, so it must
+            # not inspect bridges or warn about a claim it will never make (RC11).
             net_claim = self._net_claim_for(
                 job, path="cold", personality=personality, network_args=network_args,
                 gateway_health=gateway_health, worker_labels=worker_labels,
                 filter_report_nonce=filter_report_nonce)
+        if receipt_input_sha256 is not None and self._pull_store is None:
             observation = _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime=runtime.runtime, worker_tier=None,
@@ -3266,7 +3296,119 @@ class Dispatcher:
                 stderr_tail,
             )
 
+        if self._pull_store is not None:
+            # PULL MODE: the RAW tree goes to the ingress; its node-finalizer trust-gates,
+            # seals, signs the receipt and writes DONE. None of that happens on this node.
+            assert receipt_input_sha256 is not None     # checked before launch
+            self._pull_finish(job, output_dir, sandbox="cold", worker_runtime=runtime.runtime,
+                              input_sha256=receipt_input_sha256, started_at_ms=started_at_ms,
+                              finished_at_ms=finished_at_ms, net=net_claim)
+            return
         self.finalise_output(job, output_dir, observation, capture_on=capture_on)
+
+    #: Written into ``<job_root>/<id>/`` immediately before a pull node launches the sandbox.
+    #: A restarted node FAILS a persisted claim whose job dir holds it, and releases the rest.
+    SANDBOXED_MARKER = ".sandboxed"
+
+    def _mark_sandboxed(self, job: Job) -> bool:
+        """Durably write ``<job>/.sandboxed``. False (nothing launched) when it cannot be."""
+        jd = self._job_root / job.job_id
+        try:
+            jd.mkdir(parents=True, exist_ok=True)
+            fd = os.open(jd / self.SANDBOXED_MARKER,
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+                         | getattr(os, "O_CLOEXEC", 0), 0o600)
+            try:
+                os.write(fd, (job.claim_id or "").encode("ascii", "replace"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            dfd = os.open(jd, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            _log.error("job %s: could not write the sandbox marker (errno=%s); not launching",
+                       job.job_id, exc.errno)
+            return False
+        return True
+
+    def _pull_finish(self, job: Job, output_dir: Path, *, sandbox: str, worker_runtime: str,
+                     input_sha256: str, started_at_ms: int, finished_at_ms: int,
+                     net: dict[str, Any]) -> str:
+        """PULL MODE: hand the RAW output to the ingress for its node-finalizer to judge.
+
+        Size-caps the tree (the node's own disk), tars it byte for byte as the Go agent does,
+        signs an observation of the run bound to the claim, the input and that tar, and PUTs
+        it. NEVER the trust gate, a seal, a receipt or a DONE write: the finalizer owns them.
+
+        Returns the `PutResult.status`, or "failed" when the node itself failed the job (output
+        too large, a tree no tar can carry, the upload's retries ran out). ``accepted``/``done``
+        and ``lost`` write nothing; a ``failed`` answer or exhausted retries are a fail write
+        (fenced on our claim, so a job the finalizer already settled is left alone). It always
+        forgets the claim file and purges the job dir afterwards (``lost``: only if the job
+        dir is provably still ours -- a peer on this job_root may hold the job now).
+        """
+        from blastbox.host.node_observation import observation_doc, sign_observation
+        from blastbox.host.node_tar import NodeTarRefused, write_result_tar
+
+        store = self._pull_store
+        assert store is not None
+        status = "failed"
+        try:
+            try:
+                self._enforce_output_size_cap(output_dir)
+            except OutputTrustError as exc:
+                self._fail_job(job, f"output too large: {exc}")
+                return status
+            tar_path = self._job_root / job.job_id / "result.tar"
+            try:
+                tar_path.unlink(missing_ok=True)
+                fd = os.open(tar_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                             | getattr(os, "O_CLOEXEC", 0), 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    tar_sha256 = write_result_tar(output_dir, f)
+            except NodeTarRefused as exc:
+                self._fail_job(job, f"output cannot be uploaded: {exc}")
+                return status
+            except OSError as exc:
+                _log.error("job %s: could not write the result tar (errno=%s)", job.job_id,
+                           exc.errno)
+                self._fail_job(job, "could not write the result tar")
+                return status
+            observation: str | None = None
+            try:
+                observation = sign_observation(store.node_key_pem(), observation_doc(
+                    job_id=job.job_id, claim_id=job.claim_id or "", node_id=store.node_id,
+                    input_sha256=input_sha256, output_tar_sha256=tar_sha256, sandbox=sandbox,
+                    worker_runtime=worker_runtime, started_at_ms=started_at_ms,
+                    finished_at_ms=finished_at_ms, net=net))
+            except Exception as exc:  # noqa: BLE001 - the result still goes; unobserved
+                # Absent observation = "the node sent none", which the receipt can say
+                # truthfully. Never the exception text: it could quote key material.
+                _log.error("job %s: could not sign the node observation (%s); uploading "
+                           "without one", job.job_id, type(exc).__name__)
+            res = store.put_result(job.job_id, tar_path, observation=observation,
+                                   worker_runtime=worker_runtime, started_at_ms=started_at_ms,
+                                   finished_at_ms=finished_at_ms)
+            status = res.status
+            if status == "retry":
+                self._fail_job(job, "result upload failed")
+            elif status == "failed":
+                # A 422 replay (the finalizer already failed it: this write is fenced off) or a
+                # refusal of the request itself (the job is still ours and RUNNING).
+                self._fail_job(job, f"result upload refused: {res.reason or 'refused'}")
+            elif status == "lost":
+                _log.warning("job %s: the claim was lost before its result was taken",
+                             job.job_id)
+            return status
+        finally:
+            store.forget_claim(job.job_id)
+            if status == "lost":
+                self._purge_job_dir_if_owned(job)
+            else:
+                purge_job_dir(self._job_root, job.job_id, _log)
 
     def finalise_output(
         self,
@@ -3462,6 +3604,8 @@ class Dispatcher:
         default -- this node's own ingress spooled it), this is a pure no-op with no
         ``get_sample`` call and no store write.
         """
+        if self._pull_store is not None:
+            return self._materialise_from_ingress(job, input_path)
         if input_path.exists():
             return True
         if job.input_sha256 is None:
@@ -3472,62 +3616,7 @@ class Dispatcher:
         try:
             self._blobs.get_sample(job.input_sha256, input_path)
         except BlobFetchError:
-            # A fetch failure is a property of THIS worker's connectivity, not of the
-            # sample -- release the claim (bounded) rather than failing the job outright,
-            # so another node can retry. See MAX_MATERIALISE_ATTEMPTS above.
-            attempts = job.materialise_attempts + 1
-            finished = time.time()
-            expires_at = (
-                finished + self._job_retention_seconds
-                if self._job_retention_seconds > 0
-                else None
-            )
-            if attempts >= MAX_MATERIALISE_ATTEMPTS:
-                _log.warning(
-                    "job %s could not materialise its sample after %d attempts; failing",
-                    job.job_id, attempts,
-                )
-                self._job_store.update_if_status(
-                    job.job_id,
-                    JobStatus.RUNNING,
-                    expect_claim_id=job.claim_id,
-                    status=JobStatus.FAILED,
-                    finished_at=finished,
-                    error=sanitize_public_error(
-                        f"sample could not be materialised after {attempts} attempts"
-                    ),
-                    materialise_attempts=attempts,
-                    expires_at=expires_at,
-                )
-            else:
-                _log.warning(
-                    "job %s could not materialise its sample; releasing the claim for "
-                    "another node", job.job_id,
-                )
-                # RUNNING -> QUEUED, CAS'd on (status, claim_id) so a stale owner can't
-                # clobber a job that was already RECLAIMED. claim_id is cleared so the
-                # next claim_next() stamps a fresh token; worker_runtime/worker_tier are
-                # reset (mirrors _requeue_claimed) so a re-claim looks fresh regardless of
-                # which path (warm/cold) picks it up next. claimable_after backs the job
-                # off briefly so THIS dispatcher doesn't instantly re-claim + spin on a
-                # sample its own connectivity can't reach; created_at is left untouched
-                # (public ordering + max_queued_age must still see the real submission time).
-                self._job_store.update_if_status(
-                    job.job_id,
-                    JobStatus.RUNNING,
-                    expect_claim_id=job.claim_id,
-                    status=JobStatus.QUEUED,
-                    claim_id=None,
-                    worker_runtime=None,
-                    worker_tier=None,
-                    claimable_after=time.time() + self._blob_retry_backoff_s,
-                    materialise_attempts=attempts,
-                )
-            # This attempt never materialised anything -- clean up whatever this worker's
-            # job dir accumulated (e.g. an empty input/ dir a failed get_sample's atomic-copy
-            # helper may have created via its parent mkdir) so nothing lingers on this node.
-            self._delete_input(input_path)
-            return False
+            return self._materialise_failed(job, input_path)
         else:
             # Finding E3: a successful fetch means this attempt's failure streak is over --
             # reset the counter so only CONSECUTIVE fetch failures accumulate toward
@@ -3543,6 +3632,97 @@ class Dispatcher:
                     materialise_attempts=0,
                 )
             return True
+
+    def _materialise_failed(self, job: Job, input_path: Path) -> bool:
+        """The bounded release (or, at ``MAX_MATERIALISE_ATTEMPTS``, the fail) for an input that
+        could not be materialised. Returns False: the caller must stop. The sample never reached
+        a sandbox, so releasing it cannot cause a re-detonation."""
+        # A fetch failure is a property of THIS worker's connectivity, not of the
+        # sample -- release the claim (bounded) rather than failing the job outright,
+        # so another node can retry. See MAX_MATERIALISE_ATTEMPTS above.
+        attempts = job.materialise_attempts + 1
+        finished = time.time()
+        expires_at = (
+            finished + self._job_retention_seconds
+            if self._job_retention_seconds > 0
+            else None
+        )
+        if attempts >= MAX_MATERIALISE_ATTEMPTS:
+            _log.warning(
+                "job %s could not materialise its sample after %d attempts; failing",
+                job.job_id, attempts,
+            )
+            self._job_store.update_if_status(
+                job.job_id,
+                JobStatus.RUNNING,
+                expect_claim_id=job.claim_id,
+                **self._node_write(dict(
+                    status=JobStatus.FAILED,
+                    finished_at=finished,
+                    error=sanitize_public_error(
+                        f"sample could not be materialised after {attempts} attempts"
+                    ),
+                    materialise_attempts=attempts,
+                    expires_at=expires_at,
+                )),
+            )
+        else:
+            _log.warning(
+                "job %s could not materialise its sample; releasing the claim for "
+                "another node", job.job_id,
+            )
+            # RUNNING -> QUEUED, CAS'd on (status, claim_id) so a stale owner can't
+            # clobber a job that was already RECLAIMED. claim_id is cleared so the
+            # next claim_next() stamps a fresh token; worker_runtime/worker_tier are
+            # reset (mirrors _requeue_claimed) so a re-claim looks fresh regardless of
+            # which path (warm/cold) picks it up next. claimable_after backs the job
+            # off briefly so THIS dispatcher doesn't instantly re-claim + spin on a
+            # sample its own connectivity can't reach; created_at is left untouched
+            # (public ordering + max_queued_age must still see the real submission time).
+            self._job_store.update_if_status(
+                job.job_id,
+                JobStatus.RUNNING,
+                expect_claim_id=job.claim_id,
+                **self._node_write(dict(
+                    status=JobStatus.QUEUED,
+                    claim_id=None,
+                    worker_runtime=None,
+                    worker_tier=None,
+                    claimable_after=time.time() + self._blob_retry_backoff_s,
+                    materialise_attempts=attempts,
+                )),
+            )
+        # This attempt never materialised anything -- clean up whatever this worker's
+        # job dir accumulated (e.g. an empty input/ dir a failed get_sample's atomic-copy
+        # helper may have created via its parent mkdir) so nothing lingers on this node.
+        self._delete_input(input_path)
+        return False
+
+    def _materialise_from_ingress(self, job: Job, input_path: Path) -> bool:
+        """PULL MODE: stream the input from the ingress's input route (never the blob store).
+
+        `HttpJobStore.fetch_input` binds the bytes to the CLAIM's ``run.input`` (hash and
+        length), refuses redirects and runs under a wall-clock deadline; every failure is a
+        BlobFetchError, so the same bounded release as the blob path applies. Whatever sits at
+        *input_path* is a leftover of an earlier attempt on this node and is replaced: the claim
+        decides what the input is, not the disk.
+        """
+        assert self._pull_store is not None
+        try:
+            if os.path.lexists(input_path):
+                input_path.unlink()
+            input_path.parent.mkdir(parents=True, exist_ok=True)
+            self._pull_store.fetch_input(job.job_id, input_path,
+                                         max_bytes=self._limits.max_input_bytes)
+            # fetch_input publishes it 0600; the unprivileged worker (--user 10001) reads it
+            # through a read-only bind mount, so it gets the mode an ingress-spooled or
+            # blob-materialised input has on the DB path.
+            os.chmod(input_path, 0o644)
+        except (BlobFetchError, OSError) as exc:
+            _log.warning("job %s: input fetch from the ingress failed (%s)", job.job_id,
+                         type(exc).__name__)
+            return self._materialise_failed(job, input_path)
+        return True
 
     #: How long a `docker network inspect` verdict on a bridge's --internal flag is trusted.
     BRIDGE_VERIFY_TTL_S = 60.0
@@ -3743,8 +3923,11 @@ class Dispatcher:
 
     def _receipt_input_sha256(self, job: Job, input_path: Path) -> str | None:
         """sha256 of the input file about to be handed to the sandbox, or None when receipts
-        are off (no key) or the file can't be hashed -- the run goes ahead either way."""
-        if self._attest_key is None:
+        are off (no key) or the file can't be hashed -- the run goes ahead either way.
+
+        In pull mode it is ALWAYS hashed: the node signs it into its observation, whatever this
+        dispatcher's receipt key (a pull node signs no receipt at all)."""
+        if self._attest_key is None and self._pull_store is None:
             return None
         try:
             return _attest.sha256_file(input_path)
@@ -3976,12 +4159,45 @@ class Dispatcher:
             job.job_id,
             JobStatus.RUNNING,
             expect_claim_id=job.claim_id,
-            status=JobStatus.FAILED,
-            finished_at=finished_at,
-            expires_at=expires_at,
-            error=error,
-            **extra,
+            **self._node_write(dict(
+                status=JobStatus.FAILED,
+                finished_at=finished_at,
+                expires_at=expires_at,
+                error=error,
+                **extra,
+            )),
         ))
+
+    def _node_write(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """A release or fail write in the only shape a pull node may send; DB mode: unchanged.
+
+        Under ``BLASTBOX_NODE_TERMINAL_WRITES=finalizer-only`` (mandatory on a pull ingress) a
+        node writes exactly two shapes: a release ``{status: queued, claim_id: None}`` and a
+        fail ``{status: failed, error, finished_at}``. Anything more is refused with a 403 the
+        dispatcher would read as a lost claim. The rest is the control plane's to set
+        (expires_at, the reset run fields) or has no node-side meaning (materialise_attempts,
+        claimable_after, network counters), so it is dropped here, in one place.
+        """
+        if self._pull_store is None:
+            return fields
+        status = fields.get("status")
+        shaped: dict[str, Any]
+        if status == JobStatus.QUEUED:
+            shaped = {"status": JobStatus.QUEUED, "claim_id": None}
+        elif status == JobStatus.FAILED:
+            shaped = {"status": JobStatus.FAILED, "finished_at": fields.get("finished_at")
+                      if fields.get("finished_at") is not None else time.time()}
+            if fields.get("error") is not None:
+                shaped["error"] = fields["error"]
+        else:
+            return fields
+        # The warm path's network-setup evidence (the lifetime cap and the base conviction) is
+        # carried through UNCHANGED: a direct-mode ingress counts it, and what a finalizer-only
+        # ingress does with it is the warm path's question (Task 16), not this shaper's.
+        for k in _NODE_WRITE_EVIDENCE:
+            if k in fields:
+                shaped[k] = fields[k]
+        return shaped
 
     def _delete_input(self, input_path: Path) -> None:
         """Delete the malicious input file and its containing input/ directory.
