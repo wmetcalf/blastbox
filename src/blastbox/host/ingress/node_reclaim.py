@@ -296,7 +296,11 @@ def reclaim_stale_claims(job_store: "JobStore", *, after_s: float,
         _log.warning("node_reclaim: could not list RUNNING jobs", exc_info=True)
         return 0
 
-    from blastbox.host.ingress.node_claim import NODE_CLAIM_PREFIX
+    from blastbox.host.ingress.node_claim import NODE_CLAIM_PREFIX, lease_max_s
+
+    # Absolute backstop, whatever started_at says: leases stop at lease_max_s from created_at, so
+    # nothing legitimate is still RUNNING a full cutoff after that.
+    hard_cap = lease_max_s() + after_s
 
     failed = 0
     for job in running:
@@ -316,7 +320,8 @@ def reclaim_stale_claims(job_store: "JobStore", *, after_s: float,
         # host's disk -- was never reclaimable again. A RUNNING row with no start time is
         # anomalous by construction, since `claim_next` stamps one.
         started = job.started_at if job.started_at is not None else job.created_at
-        if started >= cutoff:
+        over_cap = stamp - job.created_at > hard_cap
+        if started >= cutoff and not over_cap:
             continue
         if results_root is not None and _awaiting_finalizer(Path(results_root), job.job_id,
                                                             job.claim_id or ""):

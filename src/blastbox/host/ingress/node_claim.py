@@ -571,9 +571,10 @@ class HeartbeatBody(BaseModel):
                          BeforeValidator(lambda v: v[:64] if isinstance(v, list) else v)] = Field(
         default_factory=list)
     cert_not_after: _Ts = ""
-    #: Truncated, not refused, for the same reason as in_flight.
+    #: Truncated, not refused, for the same reason as in_flight. Kept at 65 so the route can
+    #: tell "exactly 64" from "more than 64" and say so (`leases_truncated`).
     leases: Annotated[list[HeartbeatLease],
-                      BeforeValidator(lambda v: v[:64] if isinstance(v, list) else v)] = Field(
+                      BeforeValidator(lambda v: v[:65] if isinstance(v, list) else v)] = Field(
         default_factory=list)
 
 
@@ -582,6 +583,37 @@ _LEASE_MAX_DEFAULT_S = 21600.0
 #: A job's lease is extended at most this often. The reclaim cutoff is minutes, so a write per
 #: heartbeat per job buys nothing.
 _LEASE_THROTTLE_S = 15.0
+
+#: A node's reported `started_at` may be at most this far ahead of the server. Tighter than
+#: MAX_FUTURE_SKEW_S: started_at is the reclaim clock, so every second ahead is a second of
+#: free lease.
+STARTED_AT_SKEW_S = 60.0
+
+
+class _LeaseThrottle:
+    """At most one lease write per (job, claim) per interval. Entries older than the interval
+    are pruned on use, so the table is bounded by the leases seen in one interval."""
+
+    def __init__(self, interval_s: float) -> None:
+        import threading
+
+        self._min = interval_s
+        self._lock = threading.Lock()
+        self._last: dict[tuple[str, str], float] = {}
+
+    def allow(self, key: "tuple[str, str]", at: float) -> bool:
+        with self._lock:
+            if len(self._last) > 256:
+                self._last = {k: t for k, t in self._last.items() if 0 <= at - t < self._min}
+            prev = self._last.get(key)
+            if prev is not None and 0 <= at - prev < self._min:
+                return False
+            self._last[key] = at
+            return True
+
+    def reset(self, key: "tuple[str, str]") -> None:
+        with self._lock:
+            self._last.pop(key, None)
 
 
 def lease_max_s(env: "dict[str, str] | None" = None) -> float:
@@ -1346,14 +1378,17 @@ def register_node_claim_routes(
         safe_record_heartbeat(_liveness, node_id, stored, now)
         leases = [{"job_id": lease.job_id,
                    "extended": _extend_lease(lease, node_id, node_org, now)}
-                  for lease in body.leases]
+                  for lease in body.leases[:64]]
         return {"server_time": now,
                 "min_agent_version": os.environ.get("BLASTBOX_NODE_MIN_AGENT_VERSION")
                 or "0.0.0",
                 "heartbeat_s": _heartbeat_interval_s(),
-                "leases": leases}
+                "leases": leases,
+                # More than 64 leases were sent and the rest were ignored: an agent holding
+                # more jobs than that rotates which 64 it lists, so every job is leased.
+                "leases_truncated": len(body.leases) > 64}
 
-    _lease_throttle = ClaimThrottle(_LEASE_THROTTLE_S)
+    _lease_throttle = _LeaseThrottle(_LEASE_THROTTLE_S)
 
     def _extend_lease(lease: HeartbeatLease, node_id: str, org: str, now: float) -> bool:
         """Push back one job's reclaim clock. True only for a lease that is valid AND within the
@@ -1369,18 +1404,25 @@ def register_node_claim_routes(
                                           org=org, secret=_secret())
         except node_auth.ClaimRefused:
             return False
+        if refusal_for_job(node_id, job) is not None:
+            return False                # no longer granted this engine: same check as a write
         if now - job.created_at > lease_max_s():
             return False
-        if not _lease_throttle.allow(lease.job_id, now):
-            return True                 # extended within the last 15 s
+        key = (lease.job_id, job.claim_id)
+        # `extended` means "refreshed now or within the last 15 s", not "written by this call".
+        if not _lease_throttle.allow(key, now):
+            return True
         try:
             # The warm path's refresh, verbatim: fenced on (RUNNING, claim_id), so a job that
             # was reclaimed or finished meanwhile is not resurrected.
-            return bool(job_store.update_if_status(
+            ok = bool(job_store.update_if_status(
                 lease.job_id, JobStatus.RUNNING, expect_claim_id=job.claim_id, started_at=now))
         except Exception:               # noqa: BLE001 - a lease failure must not fail the heartbeat
             _log.warning("node_claim: lease write failed job=%s", lease.job_id, exc_info=True)
-            return False
+            ok = False
+        if not ok:
+            _lease_throttle.reset(key)  # a failed write must not suppress the retry
+        return ok
 
     #: fleet_grants is O(certificates) with a full X.509 verify per file, and it ran on EVERY
     #: request -- 77 ms of ingress CPU per poll at 200 certificates, from a request a node can
@@ -1695,6 +1737,9 @@ def register_node_claim_routes(
                 if not math.isfinite(value) or value < 0:
                     bad(name, "must be a finite, non-negative timestamp")
                 if name != "expires_at" and value > horizon:
+                    bad(name, "must not be in the future")
+                if name == "started_at" and value > now_s + STARTED_AT_SKEW_S:
+                    # The reclaim clock: a future value is free lease past the hard cap.
                     bad(name, "must not be in the future")
                 out[name] = value
         for counter in ("materialise_attempts", "net_setup_attempts"):
