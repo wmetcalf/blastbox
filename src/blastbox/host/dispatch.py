@@ -47,6 +47,7 @@ import threading
 import time
 import uuid
 import urllib.parse
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Literal, Mapping
@@ -497,8 +498,9 @@ def require_untargeted_delay_support(store: Any) -> None:
             "accept untargeted_min_age_s")
 
 
-#: Caller-supplied run evidence `Dispatcher._node_write` never strips from a pull node's write.
-_NODE_WRITE_EVIDENCE = ("net_setup_attempts", "net_refused")
+#: How many jobs' pre-GO network budgets a PULL node remembers locally (the counters a
+#: finalizer-only ingress will not take from a node). LRU-bounded.
+_PULL_NET_BUDGET_LIMIT = 4096
 
 
 class Dispatcher:
@@ -623,6 +625,13 @@ class Dispatcher:
         #: (job_id, claim_id) of pull claims marked sandboxed by THIS process and still in
         #: flight: decides fail (it ran) vs release (it did not) when a dispatch raises.
         self._pull_sandboxed: set[tuple[str, str | None]] = set()
+        #: PULL MODE: job_id -> (pre-GO network attempts, guest refused) as THIS node saw them.
+        #: A finalizer-only ingress refuses those counters from a node, so they cannot ride the
+        #: row; remembered here they keep the per-job base conviction to one and the lifetime
+        #: budget firing on a node that keeps retrying the job (the ingress's release cap
+        #: bounds it across nodes). DB mode never reads it: the counters live on the row.
+        self._pull_net_budget: "OrderedDict[str, tuple[int, bool]]" = OrderedDict()
+        self._pull_net_budget_lock = threading.Lock()
         self._require_shared_blob_store = bool(require_shared_blob_store)
         # engines is kept as an immutable mapping snapshot so callers cannot
         # mutate it after construction.
@@ -1702,11 +1711,18 @@ class Dispatcher:
                 # a reclaimed job's input is left for the new owner — see _delete_input_if_owned).
                 t0 = time.monotonic()
                 try:
-                    self._dispatch_warm(
-                        job, staged_input_path=input_path, slot=slot, output_dir=output_dir,
-                        phases=phases, warm_route=warm_route,
-                    )
+                    try:
+                        self._dispatch_warm(
+                            job, staged_input_path=input_path, slot=slot, output_dir=output_dir,
+                            phases=phases, warm_route=warm_route,
+                        )
+                    except Exception as exc:
+                        if self._pull_store is None:
+                            raise
+                        # PULL MODE: the cold path's containment, with GO as the launch.
+                        self._pull_contain(job, exc, path="warm")
                 finally:
+                    self._pull_sandboxed.discard((job.job_id, job.claim_id))
                     # Delete the staged input on every terminal path WE own, then purge the
                     # whole dir -- output/ included (issue #84).
                     self._delete_input_if_owned(job, input_path)
@@ -1760,28 +1776,7 @@ class Dispatcher:
             except Exception as exc:
                 if self._pull_store is None:
                     raise
-                # PULL MODE: whatever escaped (a fail write the ingress answered 503, a net
-                # claim that raised, ...) may have happened after the sample reached a
-                # sandbox, so the claim is FAILED, never left to a release. Best effort, with a
-                # short retry; if even that does not land, the claim is abandoned to the
-                # ingress's reclaim and its persisted file (sandboxed: true) makes a restart
-                # fail it. The type only: exception text is not worth a secret in a log.
-                generation = self._pull_store.claim_generation(job.job_id)
-                if (job.job_id, job.claim_id) in self._pull_sandboxed:
-                    _log.error("job %s: cold pull dispatch raised %s after the sample reached "
-                               "a sandbox; failing the claim", job.job_id, type(exc).__name__)
-                    self._pull_fail(job, "node error during the run", generation)
-                else:
-                    # Nothing reached a sandbox: an ordinary (counted) error release.
-                    _log.error("job %s: cold pull dispatch raised %s before launch; releasing "
-                               "the claim", job.job_id, type(exc).__name__)
-                    try:
-                        self._requeue_claimed(job, reason="node error before launch",
-                                              defer=True, backoff=False)
-                    except Exception as rexc:  # noqa: BLE001 - the ingress reclaim bounds it
-                        _log.error("job %s: release after a pre-launch error raised %s; "
-                                   "abandoning the claim", job.job_id, type(rexc).__name__)
-                        self._pull_store.abandon(job.job_id, generation)
+                self._pull_contain(job, exc, path="cold")
         finally:
             self._pull_sandboxed.discard((job.job_id, job.claim_id))
             # RELEASE the cold permit only when the worker is CONFIRMED gone. If a timed-out
@@ -2160,7 +2155,9 @@ class Dispatcher:
 
         Security properties (same as cold path):
         1. Image/runtime are the pool's (engine-configured), NEVER job-derived.
-        2. Output validated via validate_worker_output BEFORE marking DONE.
+        2. Output validated via validate_worker_output BEFORE marking DONE. PULL MODE: no
+           local gate, seal or DONE -- the RAW slot output goes to the ingress's finalizer
+           (`_pull_finish`), and the claim is marked sandboxed before the sample is staged.
         3. Staged input + slot input copy deleted on EVERY terminal path.
         4. job.params allowlisted through _sanitize_params before forwarding.
         5. Error strings scrubbed via sanitize_public_error.
@@ -2224,8 +2221,13 @@ class Dispatcher:
             # would docker-ps-requeue it (a warm job has no container) and double-detonate. Mark
             # warm first so the sweep routes it to time-based warm recovery. CAS on our claim so
             # if a peer already requeued/reclaimed it we abort BEFORE staging+detonating.
+            # PULL MODE: a node may not narrate its run onto the row (finalizer-only takes
+            # release and fail writes only; "warm" rides the result PUT and the signed
+            # observation). The fence is kept: a claim the ingress does not confirm is ours
+            # stages nothing.
             # ------------------------------------------------------------------
-            if not self._job_store.update_if_status(
+            if not (self._pull_claim_check(job) if self._pull_store is not None
+                    else self._job_store.update_if_status(
                 job.job_id,
                 JobStatus.RUNNING,
                 expect_claim_id=job.claim_id,
@@ -2233,7 +2235,7 @@ class Dispatcher:
                 # Disambiguate the two warm backends in the result (both else report just
                 # "warm"): self._tier is "firecracker"/"gvisor" on a warm dispatcher.
                 worker_tier=self._tier,
-            ):
+            )):
                 # RECLAIM RACE, not a bad worker: a peer owns the job now, so this worker either
                 # never ran or already finished cleanly. Attributing it burns out healthy slots and
                 # can invalidate a good base (upstream, PR #82). Same reasoning as ClaimLost on the
@@ -2274,8 +2276,11 @@ class Dispatcher:
                     stale = isinstance(exc, JailError) and exc.code == "uplink_replaced"
                     # PERSISTED on the job (S1): any dispatcher, or a restarted one, continues
                     # the same count.
-                    attempt = job.net_setup_attempts + (0 if stale else 1)
-                    refused_before = job.net_refused
+                    # PULL MODE adds what this node remembers: a finalizer-only ingress does
+                    # not take the counters from a node, so the row's stay at what it had.
+                    attempts_before, refused_before = self._net_budget_before(job)
+                    attempt = attempts_before + (0 if stale else 1)
+                    self._note_net_budget(job, attempt, bool(refused_before or refused))
                     if attempt > len(self._NET_REQUEUE_BACKOFF_S):
                         # Terminal: the job is the constant across slots, never the base (S9).
                         warm_fault = "unknown"
@@ -2322,6 +2327,24 @@ class Dispatcher:
             # I/O -- and blob I/O is a MinIO/S3 problem, not a dispatcher one. Different fix,
             # different phase.
             phases.mark("fetch")
+
+            # PULL MODE: GO is this path's launch, and staging is where the sample first
+            # reaches the slot (the gVisor seam copies it into a sandbox-visible dir). So the
+            # input is hashed for the observation and the claim is marked SANDBOXED here, the
+            # last thing before staging: from now on it is failed, never released. Either
+            # failing stages nothing and fails the claim (a fail is always valid for a RUNNING
+            # claim we hold).
+            pull_input_sha256: "str | None" = None
+            if self._pull_store is not None:
+                pull_input_sha256 = self._receipt_input_sha256(job, staged_input_path)
+                if pull_input_sha256 is None:
+                    self._pull_fail(job, "could not hash the input before GO",
+                                    self._pull_store.claim_generation(job.job_id))
+                    return
+                if not self._mark_sandboxed(job):
+                    self._pull_fail(job, "could not record the sandbox marker before GO",
+                                    self._pull_store.claim_generation(job.job_id))
+                    return
 
             # ------------------------------------------------------------------
             # Step 3: Stage input — over the wire (vsock) or into slot.input_dir
@@ -2382,7 +2405,9 @@ class Dispatcher:
             warm_deadline = time.monotonic() + self._worker_timeout_s
             # Execution receipt: the bytes named in the spec this slot is handed (FC sends them
             # over vsock from this path at signal_go; gVisor/file seams read the slot copy).
-            receipt_input_sha256 = self._receipt_input_sha256(job, input_path)
+            # (PULL MODE hashed it before staging: the same bytes, the staged input or its copy.)
+            receipt_input_sha256 = (pull_input_sha256 if self._pull_store is not None
+                                    else self._receipt_input_sha256(job, input_path))
             started_at_ms = _attest.now_ms()
             try:
                 control.signal_go(spec, deadline=warm_deadline)
@@ -2455,12 +2480,20 @@ class Dispatcher:
             slot_tier_fn = getattr(runtime, "slot_tier", None)
             signed_tier = slot_tier_fn(slot) if callable(slot_tier_fn) else self._tier
             # The network claim (C6, AD1-S, net_filters, net_up) is built in _net_claim_for.
-            observation = None if receipt_input_sha256 is None else _attest.RunObservation(
-                job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
-                worker_runtime="warm", worker_tier=signed_tier,
-                started_at_ms=started_at_ms, finished_at_ms=finished_at_ms,
-                **self._net_claim_for(job, path="warm", personality=warm_personality,
-                                      net_evidence=net_evidence))
+            # PULL MODE: the same claim, computed HERE while this slot's net_up evidence is in
+            # hand, goes into the node-signed observation instead of a receipt.
+            pull_net: dict[str, Any] = {}
+            observation: "_attest.RunObservation | None" = None
+            if self._pull_store is not None:
+                pull_net = self._net_claim_for(job, path="warm", personality=warm_personality,
+                                               net_evidence=net_evidence)
+            else:
+                observation = None if receipt_input_sha256 is None else _attest.RunObservation(
+                    job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
+                    worker_runtime="warm", worker_tier=signed_tier,
+                    started_at_ms=started_at_ms, finished_at_ms=finished_at_ms,
+                    **self._net_claim_for(job, path="warm", personality=warm_personality,
+                                          net_evidence=net_evidence))
 
             # The guest is done; the sealing phase below (rdump materialize, output-cap, validate,
             # re-seal of up to max_total_artifact_bytes) is real wall-clock work NOT bounded by
@@ -2469,7 +2502,9 @@ class Dispatcher:
             # — otherwise a legitimately slow/large seal could be judged "owner gone" and FAILed
             # out from under a live owner. Claim-fenced (like every other owner write): if a peer
             # already recovered/reclaimed us, abort before the pointless seal.
-            if not self._job_store.update_if_status(
+            # PULL MODE: no such write (finalizer-only refuses it, and the node's lease
+            # heartbeat is what keeps the claim); a lost claim surfaces at the result PUT.
+            if self._pull_store is None and not self._job_store.update_if_status(
                 job.job_id,
                 JobStatus.RUNNING,
                 expect_claim_id=job.claim_id,
@@ -2533,6 +2568,29 @@ class Dispatcher:
                 if not isinstance(exc, OutputTrustUnknown):
                     warm_fault = "worker"   # it emitted more than the declared bound
                 self._fail_job(job, f"warm output too large: {exc}")
+                return
+
+            if self._pull_store is not None:
+                # PULL MODE: the slot's RAW output goes to the ingress; its node-finalizer
+                # trust-gates, seals, signs the receipt and writes DONE. Steps 6-7 (trust gate,
+                # sealed materialize, upload, DONE CAS) never run on this node.
+                assert pull_input_sha256 is not None          # checked before staging
+                status = self._pull_finish(
+                    job, slot.output_dir, sandbox=signed_tier, worker_runtime="warm",
+                    input_sha256=pull_input_sha256, started_at_ms=started_at_ms,
+                    finished_at_ms=finished_at_ms, net=pull_net)
+                if status in ("accepted", "done"):
+                    # The worker ran and handed back a tree the ingress took: a clean slot.
+                    warm_fault = "job"
+                    warm_clean = True
+                elif status == "lost":
+                    # A peer owns the job now: says nothing about this worker.
+                    warm_fault = "unknown"
+                else:
+                    # failed/retry: our side (upload, tar) or the finalizer's verdict. With no
+                    # local trust gate, invalid output is not evidence against the slot here.
+                    warm_fault = "job"
+                phases.mark("upload")
                 return
 
             # ------------------------------------------------------------------
@@ -3347,6 +3405,56 @@ class Dispatcher:
                               finished_at_ms=finished_at_ms, net=net_claim)
             return
         self.finalise_output(job, output_dir, observation, capture_on=capture_on)
+
+    def _pull_contain(self, job: Job, exc: Exception, *, path: str) -> None:
+        """PULL MODE: settle a claim whose dispatch raised. Never raises.
+
+        Whatever escaped (a fail write the ingress answered 503, a net claim that raised, ...)
+        may have happened after the sample reached a sandbox (cold: launch; warm: GO). Marked
+        sandboxed, the claim is FAILED, never left to a release -- best effort, with a short
+        retry; if even that does not land, the claim is abandoned to the ingress's reclaim and
+        its persisted file (sandboxed: true) makes a restart fail it. Not marked: nothing
+        reached a sandbox, so it is an ordinary (counted) error release. The exception TYPE
+        only is logged: its text is not worth a secret in a log.
+        """
+        store = self._pull_store
+        assert store is not None
+        generation = store.claim_generation(job.job_id)
+        if (job.job_id, job.claim_id) in self._pull_sandboxed:
+            _log.error("job %s: %s pull dispatch raised %s after the sample reached a sandbox; "
+                       "failing the claim", job.job_id, path, type(exc).__name__)
+            self._pull_fail(job, "node error during the run", generation)
+            return
+        _log.error("job %s: %s pull dispatch raised %s before launch; releasing the claim",
+                   job.job_id, path, type(exc).__name__)
+        try:
+            self._requeue_claimed(job, reason="node error before launch",
+                                  defer=True, backoff=False)
+        except Exception as rexc:  # noqa: BLE001 - the ingress reclaim bounds it
+            _log.error("job %s: release after a pre-launch error raised %s; abandoning the "
+                       "claim", job.job_id, type(rexc).__name__)
+            store.abandon(job.job_id, generation)
+
+    def _net_budget_before(self, job: Job) -> "tuple[int, Any]":
+        """The job's pre-GO network budget so far: (attempts, guest refused). The row's own
+        counters; in PULL MODE at least what this node remembers (`_pull_net_budget`)."""
+        attempts, refused = job.net_setup_attempts, job.net_refused
+        if self._pull_store is not None:
+            with self._pull_net_budget_lock:
+                seen = self._pull_net_budget.get(job.job_id)
+            if seen is not None:
+                attempts, refused = max(attempts or 0, seen[0]), bool(refused) or seen[1]
+        return attempts, refused
+
+    def _note_net_budget(self, job: Job, attempts: int, refused: bool) -> None:
+        """PULL MODE: remember the budget the ingress will not take from a node. DB: no-op."""
+        if self._pull_store is None:
+            return
+        with self._pull_net_budget_lock:
+            self._pull_net_budget[job.job_id] = (int(attempts), bool(refused))
+            self._pull_net_budget.move_to_end(job.job_id)
+            while len(self._pull_net_budget) > _PULL_NET_BUDGET_LIMIT:
+                self._pull_net_budget.popitem(last=False)
 
     #: Written into ``<job_root>/<id>/`` immediately before a pull node launches the sandbox.
     #: A restarted node FAILS a persisted claim whose job dir holds it, and releases the rest.
@@ -4324,12 +4432,9 @@ class Dispatcher:
                 shaped["error"] = fields["error"]
         else:
             return fields
-        # The warm path's network-setup evidence (the lifetime cap and the base conviction) is
-        # carried through UNCHANGED: a direct-mode ingress counts it, and what a finalizer-only
-        # ingress does with it is the warm path's question (Task 16), not this shaper's.
-        for k in _NODE_WRITE_EVIDENCE:
-            if k in fields:
-                shaped[k] = fields[k]
+        # The warm path's pre-GO network counters (net_setup_attempts / net_refused) are
+        # DROPPED with the rest: a finalizer-only ingress refuses them. The node keeps them
+        # itself (`_pull_net_budget`), and the ingress's release cap bounds the job fleet-wide.
         return shaped
 
     def _delete_input(self, input_path: Path) -> None:
