@@ -973,6 +973,29 @@ blastbox node-finalizer [--once] [--interval 1.0] [--no-receipts]
   `node_cert_sha256` is the node's verifying certificate with the latest `not_after` at upload
   time. While an old and a renewed certificate are both valid, a result uploaded on a session
   opened with the old one is attributed to the new one. `node_id` is always right.
+* **Pull fields: `BLASTBOX_RECEIPT_EMIT_PULL_FIELDS` (default off).** Set to `1|true|yes|on`
+  on the finalizer (and, for `signer_cert`, on any dispatcher) to sign:
+  * `node_org` and `node_anchor_sha256` -- the org that owns the node and the sha256 of the
+    trust anchor its cert chains to, as the ingress recorded them (both or neither);
+  * `node_observed` -- the node's own signed observation (`x-blastbox-node-observation`),
+    verified here against the node cert and bound to the job's input hash, the uploaded tar's
+    hash, the claim and the node id. A forged, unbound or malformed one never fails the job:
+    the receipt carries `{"dropped": "<reason>"}` instead. Absent when the node sent none;
+    during a node-cert key rotation, observations signed with the old key in the overlap are
+    dropped as `bad_signature` (they are checked against the cert the receipt names);
+  * `signer_cert` -- the receipt-signer certificate at `BLASTBOX_ATTEST_CERT` (a PEM path,
+    issued by `blastbox pki issue-receipt-signer` for the attest key's public key), so a
+    verifier that pins only the CA (`verify_receipt(keys=[], anchors=...)`) can verify it. It is embedded only
+    when its public key IS the attest key and it is valid at the receipt's issue time;
+    otherwise an error is logged (path and reason, never the cert) and the receipt carries no
+    `signer_cert` -- it still verifies under a pinned key. The file is re-read when its mtime
+    changes, so a renewal needs no restart.
+
+  The flag is read once at startup. Off, no new field is written anywhere: every receipt is
+  byte-identical to the previous release's. **ACCEPT before EMIT:** turn it on only after every
+  verifier that reads these receipts (Loadout and any other `verify_receipt` caller) runs a
+  release that accepts the fields -- an older verifier refuses a receipt carrying a field it
+  does not know.
 * **A rejected result tar leaves the job RUNNING** (the 422 stores no outcome). The pull agent
   sends its fail write (`status: failed`) after a first-time 422, so the job is terminalised
   at once; a node that does not is reclaimed by `BLASTBOX_NODE_CLAIM_RECLAIM_AFTER_S`.

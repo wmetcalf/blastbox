@@ -9,12 +9,17 @@ for the node's (idempotent) PUT replay to read.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 import shutil
 import threading
 import time
 from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from blastbox.limits import Limits
 from blastbox.host import attest as _attest
@@ -23,8 +28,10 @@ from blastbox.host.dispatch import Dispatcher
 from blastbox.host.ingress.node_claim import MAX_FUTURE_SKEW_S
 from blastbox.host.jobs.base import Job, JobStatus
 from blastbox.host.jobs.retention import PENDING_UPLOAD_SENTINEL, retry_pending_uploads
+from blastbox.host.node_observation import DroppedObservation, observed_facts, verify_observation
 
 _log = logging.getLogger(__name__)
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 # One lock PER JOB: every claim of a job stages into the same job_root/<job>/output, so two
 # replicas finalising different claims of one job (a stale one and its successor) must
@@ -83,6 +90,66 @@ def retain_seconds(env: "dict[str, str] | None" = None) -> float:
                    DEFAULT_RETAIN_S)
         return DEFAULT_RETAIN_S
     return v
+
+
+def _org_anchor(marker: nr.UploadMarker) -> dict[str, str]:
+    """node_org + node_anchor_sha256 from the ingress's marker, both or neither, and only in a
+    shape the receipt verifier accepts (an unverifiable receipt helps nobody)."""
+    from blastbox.client.verify import ReceiptMalformed, _check_node_extras
+
+    if marker.node_org is None or marker.node_anchor_sha256 is None:
+        return {}
+    fields = {"node_org": marker.node_org, "node_anchor_sha256": marker.node_anchor_sha256}
+    try:
+        _check_node_extras({"node_id": marker.node_id, **fields})
+    except ReceiptMalformed:
+        _log.error("node-finalizer: job %s marker carries an unusable node org/anchor; the "
+                   "receipt omits both", marker.job_id)
+        return {}
+    return fields
+
+
+def _node_observed(job: Job, marker: nr.UploadMarker, d: Path) -> dict[str, object] | None:
+    """The receipt's ``node_observed``: None when the node sent no observation, the verified
+    facts, or ``{"dropped": reason}``. Never raises and never fails the job: a node's
+    observation is attacker-shaped input, so nothing from it is logged either."""
+    try:
+        present = os.path.lexists(d / nr.OBSERVATION)
+    except Exception:  # noqa: BLE001
+        present = True
+    if not present:
+        return None
+    stored = nr.read_observation(d)
+    header = stored.get("header") if stored is not None else None
+    cert_pem = stored.get("cert_pem") if stored is not None else None
+    if not isinstance(header, str) or not isinstance(cert_pem, str):
+        return {"dropped": "malformed"}
+    # Bound to a tar hash the ingress actually recorded, or to nothing.
+    if not (isinstance(marker.tar_sha256, str) and _HEX64.fullmatch(marker.tar_sha256)):
+        return {"dropped": "unbound"}
+    # Verified only under the cert whose hash the receipt signs (node_cert_sha256).
+    try:
+        der = x509.load_pem_x509_certificate(
+            cert_pem.encode("ascii")).public_bytes(serialization.Encoding.DER)
+    except Exception:  # noqa: BLE001 - no usable cert verifies nothing
+        return {"dropped": "bad_signature"}
+    if hashlib.sha256(der).hexdigest() != marker.node_cert_sha256:
+        return {"dropped": "bad_signature"}
+    v = verify_observation(header, cert_pem.encode("ascii", "replace"),
+                           job_id=job.job_id, claim_id=marker.claim_id,
+                           node_id=marker.node_id, input_sha256=job.input_sha256 or "",
+                           output_tar_sha256=marker.tar_sha256)
+    if isinstance(v, DroppedObservation):
+        return {"dropped": v.reason}
+    return observed_facts(v.doc, v.sha256)
+
+
+def _pull_fields(job: Job, marker: nr.UploadMarker,
+                 d: Path | None) -> tuple[str | None, str | None, dict[str, object] | None]:
+    """(node_org, node_anchor_sha256, node_observed) for the receipt; None = omitted."""
+    pair = _org_anchor(marker)
+    observed = _node_observed(job, marker, d) if d is not None else None
+    return pair.get("node_org"), pair.get("node_anchor_sha256"), observed
 
 
 class NodeFinalizer:
@@ -257,7 +324,8 @@ class NodeFinalizer:
         if out is None:
             self._dispatcher._fail_job(job, "result tree missing")
             return "failed", "result tree missing"
-        res = self._dispatcher.finalise_output(job, out, self._observation(job, marker))
+        res = self._dispatcher.finalise_output(job, out, self._observation(
+            job, marker, d, emit=self._dispatcher._emit_pull_fields))
         if res == "retained":
             return "failed", RETAINED_REASON    # the tree stays under job_root for the sweep
         if res == "lost":
@@ -296,17 +364,23 @@ class NodeFinalizer:
         shutil.rmtree(out, ignore_errors=True)
 
     @staticmethod
-    def _observation(job: Job, marker: nr.UploadMarker) -> _attest.RunObservation:
+    def _observation(job: Job, marker: nr.UploadMarker, d: Path | None = None, *,
+                     emit: bool = False) -> _attest.RunObservation:
+        """What the receipt signs. ``emit`` (BLASTBOX_RECEIPT_EMIT_PULL_FIELDS, read once at
+        startup with the signer cert) adds node_org/node_anchor_sha256 and node_observed; off,
+        the observation -- and so the receipt -- is exactly the previous release's."""
         now = _attest.now_ms()
         cap = now + int(MAX_FUTURE_SKEW_S * 1000)
         started = min(int(marker.started_at_ms if marker.started_at_ms is not None else now), cap)
         finished = min(max(int(marker.finished_at_ms if marker.finished_at_ms is not None
                                else now), started), cap)
+        org, anchor, observed = _pull_fields(job, marker, d) if emit else (None, None, None)
         return _attest.RunObservation(
             job_id=job.job_id, engine=job.engine, input_sha256=job.input_sha256 or "",
             worker_runtime=marker.worker_runtime, worker_tier=NODE_TIER,
             started_at_ms=started, finished_at_ms=finished,
             node_id=marker.node_id, node_cert_sha256=marker.node_cert_sha256,
+            node_org=org, node_anchor_sha256=anchor, node_observed=observed,
         )
 
     def _sweep_old(self) -> None:

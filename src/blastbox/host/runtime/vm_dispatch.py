@@ -143,6 +143,8 @@ class VmJobDispatcher:
         # Execution-receipt signing key (host/attest.py); see Dispatcher. A bad key disables
         # receipts, never jobs.
         self._attest_key = _attest.resolve_key(attest_key)
+        # BLASTBOX_RECEIPT_EMIT_PULL_FIELDS, read once: only then is signer_cert embedded.
+        self._emit_pull_fields = _attest.emit_pull_fields()
         # The SAME grants gate the cold dispatcher uses — see
         # blastbox.host.placement.SelfGrants. One implementation, or one of the two
         # dispatch classes ends up with none, which is exactly what happened here.
@@ -1043,9 +1045,14 @@ class VmJobDispatcher:
         False when what is at attestation.json lacks its cleared marker (our receipt landed but
         its marker did not, a tombstone's marker failed, or nothing could be written there): the
         tree must then not ship -- the job is FAILED and the tree retained for the sweep."""
+        # Per seal, into a local: concurrent workers never share it, and a renewed or expired
+        # cert is picked up without a restart.
+        signer_cert_der = (_attest.load_signer_cert(self._attest_key)
+                           if self._emit_pull_fields else None)
         return _attest.seal_fresh_receipt(out_dir, key=self._attest_key,
                                           observation=observation, job_id=job.job_id,
-                                          reason=_attest.INPUT_UNHASHED_REASON)
+                                          reason=_attest.INPUT_UNHASHED_REASON,
+                                          signer_cert_der=signer_cert_der)
 
     def _sealed_envelope(self, job: Job) -> Any:
         """Parse the HOST-SEALED metadata.json (the Envelope the trust gate wrote) for the remote path,
