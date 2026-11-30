@@ -64,6 +64,20 @@ def _anchor_cert(der: bytes, source: str) -> x509.Certificate:
     return cert
 
 
+def check_signer_eku(exts: x509.Extensions) -> None:
+    """Raise :class:`SignerCertRefused` unless the EKU is critical and exactly
+    :data:`OID_RECEIPT_SIGNER` -- one rule for the verifier and the signer that embeds it."""
+    try:
+        eku = exts.get_extension_for_class(x509.ExtendedKeyUsage)
+    except x509.ExtensionNotFound:
+        raise SignerCertRefused("signer certificate has no EKU") from None
+    if not eku.critical:
+        raise SignerCertRefused("signer certificate EKU is not critical")
+    if list(eku.value) != [OID_RECEIPT_SIGNER]:
+        raise SignerCertRefused("signer certificate EKU is not exactly the receipt-signer "
+                                "usage")
+
+
 class ReceiptAnchors:
     """An immutable, non-empty set of CA anchors that receipt-signer certs must chain to.
 
@@ -132,15 +146,7 @@ class ReceiptAnchors:
         if not (isinstance(pub, ec.EllipticCurvePublicKey)
                 and isinstance(pub.curve, ec.SECP256R1)):
             raise SignerCertRefused("signer certificate key is not EC P-256")
-        try:
-            eku = exts.get_extension_for_class(x509.ExtendedKeyUsage)
-        except x509.ExtensionNotFound:
-            raise SignerCertRefused("signer certificate has no EKU") from None
-        if not eku.critical:
-            raise SignerCertRefused("signer certificate EKU is not critical")
-        if list(eku.value) != [OID_RECEIPT_SIGNER]:
-            raise SignerCertRefused("signer certificate EKU is not exactly the receipt-signer "
-                                    "usage")
+        check_signer_eku(exts)
         try:
             bc = exts.get_extension_for_class(x509.BasicConstraints).value
         except x509.ExtensionNotFound:

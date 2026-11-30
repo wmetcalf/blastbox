@@ -360,7 +360,7 @@ def _spki_der(public_key: object) -> bytes:
 def _parse_signer_cert(stamp: tuple[int, int, int, int], data: bytes | None) -> _SignerCertEntry:
     from cryptography import x509
 
-    from blastbox.receipt_signer import _ms
+    from blastbox.receipt_signer import SignerCertRefused, _ms, check_signer_eku
 
     def refused(why: str) -> _SignerCertEntry:
         return _SignerCertEntry(stamp, None, None, 0, 0, why)
@@ -380,6 +380,13 @@ def _parse_signer_cert(stamp: tuple[int, int, int, int], data: bytes | None) -> 
         nb, na = _ms(cert.not_valid_before_utc), _ms(cert.not_valid_after_utc)
     except Exception:  # noqa: BLE001
         return refused("holds an unsupported or malformed certificate")
+    try:
+        check_signer_eku(cert.extensions)
+    except SignerCertRefused as exc:
+        # Fixed text from receipt_signer ("...EKU..."), never the cert's own bytes.
+        return refused(f"is not a receipt-signer certificate ({exc})")
+    except Exception:  # noqa: BLE001
+        return refused("holds a certificate whose EKU cannot be read")
     if len(der) > _MAX_SIGNER_CERT_DER:
         return refused("holds a certificate too large to embed")
     return _SignerCertEntry(stamp, der, spki, nb, na, None)

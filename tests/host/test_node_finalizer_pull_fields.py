@@ -485,3 +485,170 @@ def test_seal_drops_a_cert_not_valid_at_issue_time(tmp_path, ca, monkeypatch):
                                 worker_tier=None, started_at_ms=1, finished_at_ms=2)
     body = attest.seal_receipt(out, key=key, observation=obs, signer_cert_der=der)
     assert body is not None and "signer_cert" not in body["attestation"]
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: VM tier, observation binding, EKU, renewal, pinned-key verify
+# ---------------------------------------------------------------------------
+
+GOLDEN_VM = (
+    '{"alg":"ES256","engine":"authenticode","executor":"local","finished_at_ms":176400000'
+    '0000,"host":"fin-host","input_sha256":"80ee0afeab3aff35845dfc4fe4329209dc5cb02e102ed'
+    'e488713f546412108eb","issued_at_ms":1764000000000,"job_id":"golden-vm","key_id":"598'
+    '7d8fa88bfa0d1","metadata_sha256":"d884a79b91f3ef2cbdeea879081edd3424a8f347f3eb7ed6f2'
+    'cbd7662268683d","started_at_ms":1764000000000,"status":"done","v":1,"worker_runtime"'
+    ':"warm","worker_tier":"libvirt-vm"}')
+
+
+def _vm_doc(tmp_path, key) -> tuple[dict, bytes]:
+    from blastbox.host.runtime.vm_dispatch import VmJobDispatcher
+
+    store = InMemoryJobStore()
+    job = Job.new(engine="authenticode", filename="evil.dll")
+    job.job_id = "golden-vm"
+    root = tmp_path / "jobs" / job.job_id
+    (root / "input").mkdir(parents=True)
+    (root / "input" / "evil.dll").write_bytes(b"MZ-real-bytes")
+    job.result_dir = str(root)
+    store.create(job)
+    d = VmJobDispatcher(store, str(tmp_path / "jobs"), lambda p: ({"verdict": "ok"}, True),
+                        worker_tier="libvirt-vm",
+                        blob_store=LocalBlobStore(tmp_path / "jobs",
+                                                  blob_root=tmp_path / "blobs"),
+                        attest_key=key)
+    d._process(store.claim_next())
+    assert store.get(job.job_id).status is JobStatus.DONE
+    raw = receipt_bytes(tmp_path, job.job_id)
+    return json.loads(raw)["attestation"], raw
+
+
+@pytest.mark.parametrize("flag", [None, "0", "garbage"])
+def test_vm_flag_off_receipt_byte_identical(tmp_path, ca, monkeypatch, flag):
+    if flag is not None:
+        monkeypatch.setenv(FLAG, flag)
+    monkeypatch.setattr(attest, "now_ms", lambda: NOW)
+    key = _fixed_key()
+    monkeypatch.setenv(CERT_ENV, _signer_cert(tmp_path, ca, key))
+    doc, _ = _vm_doc(tmp_path, key)
+    assert attest.canonical(doc).decode() == GOLDEN_VM
+    _pre_change_check_doc(doc)
+
+
+def test_vm_flag_on_receipt_verifies_with_anchor_only(tmp_path, ca, monkeypatch):
+    key = attest.load_or_create_key(tmp_path / "keys" / "a.key")
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(CERT_ENV, _signer_cert(tmp_path, ca, key))
+    doc, raw = _vm_doc(tmp_path, key)
+    got = verify_receipt(raw, keys=[], anchors=ReceiptAnchors.from_pems(ca.cert_pem),
+                         expect_job_id="golden-vm")
+    assert got.signer_anchor_sha256 == _anchor_sha(ca)
+    assert got.worker_tier == "libvirt-vm"
+
+
+@pytest.mark.parametrize("tar", ["", "E" * 64, "e" * 63, "zz"])
+def test_malformed_marker_tar_hash_is_unbound(tmp_path, ca, node, monkeypatch, tar):
+    key = attest.load_or_create_key(tmp_path / "keys" / "a.key")
+    body = _finalise(tmp_path, ca, node, key, monkeypatch, flag=True, tar_sha256=tar,
+                     obs_tar_sha256=tar)
+    assert body["attestation"]["node_observed"] == {"dropped": "unbound"}
+
+
+def test_stored_cert_not_the_markers_cert_is_bad_signature(tmp_path, ca, node, monkeypatch):
+    """The observation must verify under the cert whose hash the receipt signs."""
+    key = attest.load_or_create_key(tmp_path / "keys" / "a.key")
+    body = _finalise(tmp_path, ca, node, key, monkeypatch, flag=True, cert_sha256="d" * 64)
+    assert body["attestation"]["node_observed"] == {"dropped": "bad_signature"}
+
+
+@pytest.mark.parametrize("field,value", [("input_sha256", "f" * 64), ("claim_id", "other"),
+                                         ("node_id", "beta")])
+def test_bound_field_mismatch_is_unbound(tmp_path, ca, node, monkeypatch, field, value):
+    key = attest.load_or_create_key(tmp_path / "keys" / "a.key")
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(CERT_ENV, _signer_cert(tmp_path, ca, key))
+    store, job, fin = build(tmp_path, key)
+    kw = dict(job_id=job.job_id, claim_id=job.claim_id, node_id="alpha", input_sha256=SHA,
+              output_tar_sha256=TAR_SHA, sandbox="nsjail", worker_runtime="nsjail",
+              started_at_ms=NOW - 5000, finished_at_ms=NOW - 10, net=NET)
+    kw[field] = value
+    spool(tmp_path, job, node, ca, header=sign_observation(node.key_pem, observation_doc(**kw)))
+    assert fin.run_once() == 1
+    assert store.get("job-1").status == JobStatus.DONE
+    doc = json.loads(receipt_bytes(tmp_path))["attestation"]
+    assert doc["node_observed"] == {"dropped": "unbound"}
+
+
+def test_receipt_with_signer_cert_verifies_under_pinned_key(tmp_path, ca, node, monkeypatch):
+    key = attest.load_or_create_key(tmp_path / "keys" / "a.key")
+    body = _finalise(tmp_path, ca, node, key, monkeypatch, flag=True)
+    assert "signer_cert" in body["attestation"]
+    got = verify_receipt(receipt_bytes(tmp_path), keys=[attest.VerifyKey.parse(
+        key.public_key_pem.encode(), "pin")], expect_job_id="job-1")
+    assert got.signer_cert == body["attestation"]["signer_cert"]
+    assert got.signer_anchor_sha256 is None        # pinned path: the cert is shape-checked only
+
+
+def _bump_mtime(path) -> None:
+    st = os.stat(path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+
+def test_running_dispatcher_picks_up_a_renewed_cert(tmp_path, ca, monkeypatch):
+    from tests.host.test_attest_dispatch import _dispatcher, _queue, _runner
+
+    key = attest.load_or_create_key(tmp_path / "keys" / "a.key")
+    other = attest.load_or_create_key(tmp_path / "keys" / "b.key")
+    monkeypatch.setenv(FLAG, "1")
+    path = _signer_cert(tmp_path, ca, other)          # wrong key at startup: nothing embedded
+    monkeypatch.setenv(CERT_ENV, path)
+    store = InMemoryJobStore()
+    job1 = _queue(tmp_path, store, job_id="renew-1")
+    d = _dispatcher(tmp_path, store, attest_key=key, runner=_runner(tmp_path, job1))
+    assert d.dispatch_once() is True
+    assert "signer_cert" not in json.loads(receipt_bytes(tmp_path, "renew-1"))["attestation"]
+    renewed = ca.issue_receipt_signer(key.public_key_pem.encode())
+    (tmp_path / "signer.crt").write_bytes(renewed)
+    _bump_mtime(path)
+    job2 = _queue(tmp_path, store, job_id="renew-2")
+    d._subprocess_runner = _runner(tmp_path, job2)
+    assert d.dispatch_once() is True
+    doc = json.loads(receipt_bytes(tmp_path, "renew-2"))["attestation"]
+    assert base64.b64decode(doc["signer_cert"]) == _der(renewed)
+
+
+def _cert_with_eku(ca, key: attest.AttestKey, eku, *, critical=True) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    b = (x509.CertificateBuilder()
+         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "s")]))
+         .issuer_name(x509.load_pem_x509_certificate(ca.cert_pem).subject)
+         .public_key(key.private_key.public_key())
+         .serial_number(x509.random_serial_number())
+         .not_valid_before(now - datetime.timedelta(minutes=5))
+         .not_valid_after(now + datetime.timedelta(days=1))
+         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True))
+    if eku is not None:
+        b = b.add_extension(x509.ExtendedKeyUsage(eku), critical=critical)
+    ca_key = serialization.load_pem_private_key(ca.key_pem, password=None)
+    return b.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.mark.parametrize("case", ["none", "non_critical", "extra", "server"])
+def test_load_signer_cert_requires_exactly_the_receipt_signer_eku(tmp_path, ca, caplog, case):
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+
+    from blastbox.receipt_signer import OID_RECEIPT_SIGNER
+
+    key = attest.load_or_create_key(tmp_path / "keys" / "a.key")
+    eku, crit = {"none": (None, True), "non_critical": ([OID_RECEIPT_SIGNER], False),
+                 "extra": ([OID_RECEIPT_SIGNER, ExtendedKeyUsageOID.SERVER_AUTH], True),
+                 "server": ([ExtendedKeyUsageOID.SERVER_AUTH], True)}[case]
+    pem = _cert_with_eku(ca, key, eku, critical=crit)
+    p = tmp_path / "signer.crt"
+    p.write_bytes(pem)
+    caplog.set_level(logging.ERROR, logger="blastbox.host.attest")
+    assert attest.load_signer_cert(key, {CERT_ENV: str(p)}) is None
+    assert "EKU" in caplog.text
+    _assert_no_cert_in_log(caplog, pem)

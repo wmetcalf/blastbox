@@ -9,12 +9,17 @@ for the node's (idempotent) PUT replay to read.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 import shutil
 import threading
 import time
 from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from blastbox.limits import Limits
 from blastbox.host import attest as _attest
@@ -26,6 +31,7 @@ from blastbox.host.jobs.retention import PENDING_UPLOAD_SENTINEL, retry_pending_
 from blastbox.host.node_observation import DroppedObservation, observed_facts, verify_observation
 
 _log = logging.getLogger(__name__)
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 # One lock PER JOB: every claim of a job stages into the same job_root/<job>/output, so two
 # replicas finalising different claims of one job (a stale one and its successor) must
@@ -118,10 +124,21 @@ def _node_observed(job: Job, marker: nr.UploadMarker, d: Path) -> dict[str, obje
     cert_pem = stored.get("cert_pem") if stored is not None else None
     if not isinstance(header, str) or not isinstance(cert_pem, str):
         return {"dropped": "malformed"}
+    # Bound to a tar hash the ingress actually recorded, or to nothing.
+    if not (isinstance(marker.tar_sha256, str) and _HEX64.fullmatch(marker.tar_sha256)):
+        return {"dropped": "unbound"}
+    # Verified only under the cert whose hash the receipt signs (node_cert_sha256).
+    try:
+        der = x509.load_pem_x509_certificate(
+            cert_pem.encode("ascii")).public_bytes(serialization.Encoding.DER)
+    except Exception:  # noqa: BLE001 - no usable cert verifies nothing
+        return {"dropped": "bad_signature"}
+    if hashlib.sha256(der).hexdigest() != marker.node_cert_sha256:
+        return {"dropped": "bad_signature"}
     v = verify_observation(header, cert_pem.encode("ascii", "replace"),
                            job_id=job.job_id, claim_id=marker.claim_id,
                            node_id=marker.node_id, input_sha256=job.input_sha256 or "",
-                           output_tar_sha256=marker.tar_sha256 or "")
+                           output_tar_sha256=marker.tar_sha256)
     if isinstance(v, DroppedObservation):
         return {"dropped": v.reason}
     return observed_facts(v.doc, v.sha256)

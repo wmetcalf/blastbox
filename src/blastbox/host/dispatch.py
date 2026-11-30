@@ -541,8 +541,8 @@ class Dispatcher:
         # BLASTBOX_RECEIPT_EMIT_PULL_FIELDS (off by default): only then is the receipt-signer
         # cert (BLASTBOX_ATTEST_CERT) loaded and embedded. Off, no receipt changes by a byte.
         self._emit_pull_fields = _attest.emit_pull_fields()
-        self._signer_cert_der: bytes | None = (
-            _attest.load_signer_cert(self._attest_key) if self._emit_pull_fields else None)
+        if self._emit_pull_fields:
+            _attest.load_signer_cert(self._attest_key)     # surface a bad cert at startup
         # Optional live cold-admission cap driven by the node autosizer. ONLY the cold path
         # acquires a permit (see _dispatch_claimed_job): a cold worker spawns footprint OUTSIDE
         # the warm pool, so the sizer sets the gate limit to the budget's cold headroom
@@ -3761,14 +3761,14 @@ class Dispatcher:
         landed but its marker did not, a fallback tombstone's marker failed, or nothing could be
         written there at all. The tree must then not ship: the job is FAILED and the tree retained
         for the pending-upload sweep (see seal_fresh_receipt)."""
-        if self._emit_pull_fields:
-            # Re-checked per seal: load_signer_cert re-reads a renewed file and re-judges the
-            # validity window, so an expired cert stops being embedded without a restart.
-            self._signer_cert_der = _attest.load_signer_cert(self._attest_key)
+        # Per seal, into a local (dispatch threads never share it): load_signer_cert re-reads a
+        # renewed file and re-judges the validity window, so no restart is needed.
+        signer_cert_der = (_attest.load_signer_cert(self._attest_key)
+                           if self._emit_pull_fields else None)
         return _attest.seal_fresh_receipt(output_dir, key=self._attest_key,
                                           observation=observation, job_id=job.job_id,
                                           reason=_attest.INPUT_UNHASHED_REASON,
-                                          signer_cert_der=self._signer_cert_der)
+                                          signer_cert_der=signer_cert_der)
 
     def _retained_reason(self, sealed: bool) -> str:
         """The FAILED job's error when its tree is retained for the pending-upload sweep: an

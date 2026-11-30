@@ -981,6 +981,8 @@ blastbox node-finalizer [--once] [--interval 1.0] [--no-receipts]
     verified here against the node cert and bound to the job's input hash, the uploaded tar's
     hash, the claim and the node id. A forged, unbound or malformed one never fails the job:
     the receipt carries `{"dropped": "<reason>"}` instead. Absent when the node sent none;
+    during a node-cert key rotation, observations signed with the old key in the overlap are
+    dropped as `bad_signature` (they are checked against the cert the receipt names);
   * `signer_cert` -- the receipt-signer certificate at `BLASTBOX_ATTEST_CERT` (a PEM path,
     issued by `blastbox pki issue-receipt-signer` for the attest key's public key), so a
     verifier that pins only the CA (`verify_receipt(keys=[], anchors=...)`) can verify it. It is embedded only
