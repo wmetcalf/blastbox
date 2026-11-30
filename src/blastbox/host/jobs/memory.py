@@ -15,6 +15,7 @@ from blastbox.host.jobs.base import (
     JobStatus,
     filter_sort_window,
     normalize_engine_filter,
+    normalize_tier_filter,
     untargeted_cutoff,
 )
 
@@ -174,7 +175,8 @@ class InMemoryJobStore:
     def claim_next(self, *, claimant_tier: str | None = None,
                    engine: "str | Collection[str] | None" = None,
                    exclude: "Collection[str]" = (),
-                   untargeted_min_age_s: float = 0.0) -> Job | None:
+                   untargeted_min_age_s: float = 0.0,
+                   claimant_tiers: "Collection[str] | None" = None) -> Job | None:
         """Atomically claim the oldest QUEUED job and flip it to RUNNING.
 
         ``claimant_tier`` routes: a job with ``target_tier`` set is claimable only by a
@@ -183,6 +185,7 @@ class InMemoryJobStore:
         ``untargeted_min_age_s`` delays UNTARGETED jobs only (see ``JobStore.claim_next``).
         """
         engines = normalize_engine_filter(engine)
+        tiers = normalize_tier_filter(claimant_tier, claimant_tiers)
         excluded = frozenset(exclude)
         now = time.time()
         cutoff = untargeted_cutoff(untargeted_min_age_s, now)
@@ -190,7 +193,7 @@ class InMemoryJobStore:
             queued = [
                 job for job in self._jobs.values()
                 if job.status == JobStatus.QUEUED
-                and (job.target_tier is None or job.target_tier == claimant_tier)
+                and (job.target_tier is None or job.target_tier in tiers)
                 and (engines is None or job.engine in engines)
                 and job.job_id not in excluded
                 # skip DEFERRED jobs (claimable_after in the future) so a capacity-blocked cold job

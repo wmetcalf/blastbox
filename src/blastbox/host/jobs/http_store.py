@@ -277,7 +277,10 @@ class HttpJobStore:
     def claim_next(self, *, claimant_tier: str | None = None,
                    engine: "str | Any | None" = None,
                    exclude: "Any" = (),
-                   untargeted_min_age_s: float = 0.0) -> "Job | None":
+                   untargeted_min_age_s: float = 0.0,
+                   claimant_tiers: "Any" = None) -> "Job | None":
+        # claimant_tiers is accepted for interface parity and NEVER sent: the request body's
+        # claimant_tier is a 400, and the control plane reads the runtimes from the certificate.
         # `exclude` IS SENT (the first _MAX_SENT_EXCLUDE ids, order kept: callers pass the
         # head of a wall first). It used to be dropped, so a node cooling down from jobs it
         # could not run locally (a bridge= inspect error) was handed those same jobs on every
@@ -604,8 +607,8 @@ class HttpJobStore:
           from a DIFFERENT question than the caller asked is worse than a refusal -- a sizer
           acting on a silently-wrong backlog has no symptom.
         * `claimant_tier` is DROPPED with one INFO line: the sizer passes it on every call, so
-          raising starved every credential-less node, and the control plane cannot authorise a
-          runtime tier anyway (it is not in the certificate).
+          raising starved every credential-less node, and the control plane takes a node's
+          runtimes from its certificate's `runtimes` grant, never from the caller.
         * `untargeted_only` is IGNORED because the count is ALWAYS of untargeted work -- see the
           request below. A pinned job is never handed over this path, so counting one would be
           reporting demand this node cannot drain.
@@ -631,20 +634,19 @@ class HttpJobStore:
         # (cli.py builds local_backlog_fn(store, served, claimant_tier=tier)), so refusing it
         # starved every credential-less node's sizer -- and my test passed only because it
         # called local_backlog_fn WITHOUT the arguments the real caller uses. The control plane
-        # cannot authorise a runtime tier, so the count is of unpinned work for the granted
-        # engines, which is exactly what this node can claim. untargeted_only=True narrows to
+        # reads runtimes from the certificate, never from this hint, so the count is of unpinned
+        # work for the granted engines (pinned work the node IS granted is not counted yet; a
+        # known follow-up). untargeted_only=True narrows to
         # unpinned work explicitly and is passed through: it is a SUBSET, never a widening.
         if claimant_tier and not self._tier_hint_noted:
             self._tier_hint_noted = True
             _log.info("http_store: claimant_tier=%r is not sent to the control plane for the "
                       "backlog count either; the count is of unpinned work for granted engines",
                       claimant_tier)
-        # ALWAYS untargeted, not only when the caller asks. `claim_next` over this path sends
-        # no tier, so the control plane never hands over a `target_tier`-pinned job -- and
+        # ALWAYS untargeted, not only when the caller asks: the backlog route counts unpinned
+        # work only (pinned work a node IS granted by `runtimes` is a known follow-up), and
         # `DispatcherSizer` takes TWO backlog callables, of which only `untargeted_backlog_fn`
-        # passes the flag. The other one therefore counted pinned work this node can never be
-        # given, and sized a pool for a queue it could not drain. The comment above already
-        # claimed this property; now the request carries it.
+        # passes the flag, so the request itself carries the property.
         params: list[tuple[str, str]] = [("engine", name) for name in _as_engine_list(engine)]
         params.append(("untargeted_only", "1"))
         status_code, body = self._call("GET", "/v1/nodes/backlog",

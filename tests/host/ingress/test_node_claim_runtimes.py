@@ -111,3 +111,42 @@ def test_claimant_tier_in_body_still_400(tmp_path, store):
     r = _claim(c, d, "fc", engine="clamav", claimant_tier="firecracker")
     assert r.status_code == 400
     assert "runtimes" in r.json()["detail"]
+
+
+def test_old_pinned_job_not_starved_by_fresh_untargeted(tmp_path, store):
+    """An older gvisor-pinned job is reached oldest-first by a (firecracker, gvisor) node while
+    fresh untargeted jobs keep arriving on every poll."""
+    d = _rig(tmp_path, both=("firecracker", "gvisor"))
+    c = client(store, d)
+    store.create(Job(job_id="old-gv", engine="clamav", filename="s.bin", status=JobStatus.QUEUED,
+                     created_at=time.time() - 1000, target_tier="gvisor"))
+    got = []
+    for i in range(3):
+        _queued(store, job_id=f"fresh-{i}")
+        r = _claim(c, d, "both", engine="clamav")
+        assert r.status_code == 200, r.text
+        got.append(r.json()["job"]["job_id"])
+    assert got[0] == "old-gv", got
+
+
+def test_walk_refuses_pinned_job_the_store_hands_over(tmp_path, store, monkeypatch):
+    """Pins the in-walk refusal(target_tier=): a store that returns a gvisor-pinned job to a
+    firecracker-only node must not result in a hand-over."""
+    d = _rig(tmp_path, fc=("firecracker",))
+    c = client(store, d)
+    _queued(store, target_tier="gvisor")
+    real = store.claim_next
+    calls = []
+
+    def lying(**kw):
+        calls.append(kw)
+        kw.pop("claimant_tier", None)
+        kw.pop("claimant_tiers", None)
+        if len(calls) > 1:
+            return None
+        return real(claimant_tier="gvisor", **kw)
+    monkeypatch.setattr(store, "claim_next", lying)
+    r = _claim(c, d, "fc", engine="clamav")
+    assert r.status_code == 204, r.text
+    j = store.get("job-1")
+    assert j.status == JobStatus.QUEUED and j.claim_id is None

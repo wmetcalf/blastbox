@@ -1070,20 +1070,14 @@ def register_node_claim_routes(
         if req.claimant_tier:
             # REFUSED, not ignored, and not honoured.
             #
-            # `claim_next(claimant_tier=...)` decides which target_tier-PINNED jobs a caller may
-            # take, and pinning is an operator containment control -- dispatch pins work so "a
-            # BLASTBOX_POOL_RUNTIME drift can't silently route it onto a public-AWS/remote worker
-            # with a different egress posture". Taken from the request it was exactly the defect
-            # ClaimRequest's docstring says it fixed by deleting `tier`: a caller selecting its
-            # own authorisation predicate. Measured: a node running a plain cold pool asked for
-            # claimant_tier="firecracker" and received the hardware-isolated job.
-            #
-            # It cannot be authorised here either, because a node's RUNTIME tier is not in its
-            # certificate -- `NodeGrants` carries engines, netpolicy tiers and credentials, and
-            # none of those is "this node runs firecracker". So it is refused with a reason
-            # instead of silently dropped, which would leave a node believing it was routing.
-            # Binding runtime tier to identity needs a NodeGrants field and an issuance change;
-            # until then pinned work stays with dispatchers that hold the queue.
+            # Which target_tier-PINNED jobs a node may take is decided by the `runtimes` grant in
+            # its certificate (`grants.runtimes`), never by the request. Pinning is an operator
+            # containment control -- dispatch pins work so "a BLASTBOX_POOL_RUNTIME drift can't
+            # silently route it onto a public-AWS/remote worker with a different egress posture".
+            # Taken from the request it was exactly the defect ClaimRequest's docstring says it
+            # fixed by deleting `tier`: a caller selecting its own authorisation predicate.
+            # Refused with a reason rather than silently dropped, which would leave a node
+            # believing it was routing.
             _log.warning("node_claim: refused node=%s claimant_tier=%r: a node cannot assert "
                          "its own runtime tier", node_id, req.claimant_tier)
             raise HTTPException(
@@ -1123,12 +1117,10 @@ def register_node_claim_routes(
         # mechanism.
         skipped: list[Any] = []
         job = None
-        # target_tier-PINNED work goes only to a node whose certificate grants that runtime. The
-        # walk asks the store once per granted runtime, in grant order (each ask also returns
-        # untargeted jobs, so those still flow); a node with no `runtimes` asks once with None,
-        # which is today's behaviour: pinned jobs are never offered.
-        tiers: "list[str | None]" = list(grants.runtimes) or [None]
-        tier_i = 0
+        # target_tier-PINNED work goes only to a node whose certificate grants that runtime. ONE
+        # ordered pass over the granted runtimes (a pass per runtime starved the later ones while
+        # untargeted work kept arriving); no `runtimes` = None = untargeted only, as before.
+        tiers = tuple(grants.runtimes) or None
         probes = 0
         skips = 0
         # The refusal memo is per (node, ORG, GRANTS): see _REFUSAL_MEMO_TTL_S. The org because a
@@ -1145,7 +1137,7 @@ def register_node_claim_routes(
                 # privilege. With the exclusion the store simply does not offer them: nothing
                 # to release, nothing to re-stamp, and nothing in the way.
                 candidate = job_store.claim_next(
-                    claimant_tier=tiers[tier_i],
+                    claimant_tiers=tiers,
                     engine=frozenset(allowed),
                     # FLEET SET FIRST: it never expires and holds the head of any wall no node
                     # can run, so if a store must trim the exclusion it keeps these. Then this
@@ -1158,10 +1150,7 @@ def register_node_claim_routes(
                         # one it was not.
                         + tuple(req.exclude))))
                 if candidate is None:
-                    tier_i += 1
-                    if tier_i >= len(tiers):
-                        break
-                    continue
+                    break
                 # STAMP THE PREFIX FIRST, before judging and before the memo check. The prefix
                 # is what tells `reclaim_stale_claims` "this claim is mine to judge", so every
                 # way this walk could leave a job behind -- a release that raises, a killed

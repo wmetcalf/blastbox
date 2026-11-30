@@ -424,6 +424,20 @@ WARM_TIERS = ("firecracker", "gvisor", "libvirt-vm", *NETWORK_ENDPOINT_TIERS)
 VALID_TIERS = ("cold", *WARM_TIERS)
 
 
+def normalize_tier_filter(claimant_tier: "str | None",
+                          claimant_tiers: "Collection[str] | None") -> frozenset[str]:
+    """The target_tier values a claimant may take, besides untargeted jobs (always eligible).
+
+    ``claimant_tier`` is one runtime; ``claimant_tiers`` is a SET of them, matched in ONE
+    oldest-first pass (a pass per runtime starves the later ones whenever untargeted work keeps
+    arriving). They are mutually exclusive. Neither = untargeted jobs only."""
+    if claimant_tier is not None and claimant_tiers is not None:
+        raise ValueError("claim_next: claimant_tier and claimant_tiers are mutually exclusive")
+    if claimant_tiers is not None:
+        return frozenset(claimant_tiers)
+    return frozenset() if claimant_tier is None else frozenset({claimant_tier})
+
+
 def normalize_engine_filter(engine: "str | Collection[str] | None") -> tuple[str, ...] | None:
     """Normalize a ``claim_next`` engine filter to a tuple of engine names, or None for "any engine".
     Accepts a single engine name or a collection (the set of engines a claimant handles). An empty
@@ -599,13 +613,17 @@ class JobStore(Protocol):
     def claim_next(self, *, claimant_tier: str | None = None,
                    engine: str | Collection[str] | None = None,
                    exclude: Collection[str] = (),
-                   untargeted_min_age_s: float = 0.0) -> Job | None:
+                   untargeted_min_age_s: float = 0.0,
+                   claimant_tiers: Collection[str] | None = None) -> Job | None:
         """Atomically claim the oldest eligible QUEUED job → RUNNING. ``claimant_tier`` routes by
         ``target_tier``; ``engine`` (when set) restricts the claim to jobs for that engine — a single
         name OR the SET of engines this claimant handles. So a VM dispatcher (``engine="authenticode"``)
         and a cold dispatcher (``engine=set(self._engines)``) sharing one store each claim only their
         own jobs, instead of the cold one grabbing a VM-engine job first and failing it ``unknown
         engine``. ``engine=None`` = any engine (default; unchanged behaviour).
+
+        ``claimant_tiers`` is the SET form of ``claimant_tier`` (mutually exclusive with it): it
+        matches ``target_tier IS NULL OR target_tier IN (...)`` in ONE oldest-first pass.
 
         ``exclude`` names jobs this claimant must NOT be handed, even when they are the oldest
         eligible. The ingress control plane passes the jobs a node has already been refused

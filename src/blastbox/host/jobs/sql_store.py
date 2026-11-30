@@ -21,6 +21,7 @@ from blastbox.host.jobs.base import (
     Job,
     JobStatus,
     normalize_engine_filter,
+    normalize_tier_filter,
     untargeted_cutoff,
 )
 
@@ -834,11 +835,20 @@ class SqlJobStore:
     def claim_next(self, *, claimant_tier: str | None = None,
                    engine: "str | Collection[str] | None" = None,
                    exclude: "Collection[str]" = (),
-                   untargeted_min_age_s: float = 0.0) -> Job | None:
+                   untargeted_min_age_s: float = 0.0,
+                   claimant_tiers: "Collection[str] | None" = None) -> Job | None:
         engines = normalize_engine_filter(engine)
+        tiers = tuple(sorted(normalize_tier_filter(claimant_tier, claimant_tiers)))
         if self._driver == "sqlite":
-            return self._claim_next_sqlite(claimant_tier, engines, exclude, untargeted_min_age_s)
-        return self._claim_next_postgres(claimant_tier, engines, exclude, untargeted_min_age_s)
+            return self._claim_next_sqlite(tiers, engines, exclude, untargeted_min_age_s)
+        return self._claim_next_postgres(tiers, engines, exclude, untargeted_min_age_s)
+
+    def _tier_clause(self, tiers: "tuple[str, ...]") -> tuple[str, _list[str]]:
+        """``target_tier IS NULL`` alone for no tiers, else ``... OR target_tier IN (...)``."""
+        if not tiers:
+            return "target_tier IS NULL", []
+        marks = ", ".join([self._param] * len(tiers))
+        return f"(target_tier IS NULL OR target_tier IN ({marks}))", list(tiers)
 
     def _untargeted_age_clause(self, untargeted_min_age_s: float,
                                now: float) -> tuple[str, _list[float]]:
@@ -856,7 +866,7 @@ class SqlJobStore:
             return "", []
         return f"AND (target_tier IS NOT NULL OR created_at <= {self._param}) ", [cutoff]
 
-    def _claim_next_sqlite(self, claimant_tier: str | None = None,
+    def _claim_next_sqlite(self, tiers: "tuple[str, ...]" = (),
                            engines: tuple[str, ...] | None = None,
                            exclude: "Collection[str]" = (),
                            untargeted_min_age_s: float = 0.0) -> Job | None:
@@ -867,6 +877,7 @@ class SqlJobStore:
         # `engines`: when set, restrict to `engine IN (...)`; absent = no engine filter.
         eng_clause, eng_params = self._engine_clause(engines)
         exc_clause, exc_params = self._exclude_clause(exclude)
+        tier_clause, tier_params = self._tier_clause(tiers)
         # Eligibility: skip jobs a dispatcher DEFERRED (claimable_after in the future) so a
         # capacity-blocked cold job doesn't get reclaimed in a loop ahead of claimable work.
         now = time.time()
@@ -874,7 +885,7 @@ class SqlJobStore:
         select_sql = (
             f"SELECT {', '.join(_COLUMNS)} FROM jobs "
             f"WHERE status = {self._param} "
-            f"AND (target_tier IS NULL OR target_tier = {self._param}) "
+            f"AND {tier_clause} "
             f"AND (claimable_after IS NULL OR claimable_after <= {self._param}) "
             f"{age_clause}"
             f"{eng_clause}"
@@ -895,7 +906,7 @@ class SqlJobStore:
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                select_sql, (JobStatus.QUEUED.value, claimant_tier, now, *age_params,
+                select_sql, (JobStatus.QUEUED.value, *tier_params, now, *age_params,
                              *eng_params, *exc_params)
             ).fetchone()
             if row is None:
@@ -923,7 +934,7 @@ class SqlJobStore:
             job.claim_id = claim_id
             return job
 
-    def _claim_next_postgres(self, claimant_tier: str | None = None,
+    def _claim_next_postgres(self, tiers: "tuple[str, ...]" = (),
                              engines: tuple[str, ...] | None = None,
                              exclude: "Collection[str]" = (),
                              untargeted_min_age_s: float = 0.0) -> Job | None:
@@ -933,6 +944,7 @@ class SqlJobStore:
         # `engines`: when set, restrict to `engine IN (...)`; absent = no engine filter.
         eng_clause, eng_params = self._engine_clause(engines)
         exc_clause, exc_params = self._exclude_clause(exclude)
+        tier_clause, tier_params = self._tier_clause(tiers)
         # Eligibility: skip DEFERRED jobs (claimable_after in the future) — see _claim_next_sqlite.
         now = time.time()
         age_clause, age_params = self._untargeted_age_clause(untargeted_min_age_s, now)
@@ -941,7 +953,7 @@ class SqlJobStore:
             SELECT job_id
             FROM jobs
             WHERE status = {self._param}
-            AND (target_tier IS NULL OR target_tier = {self._param})
+            AND {tier_clause}
             AND (claimable_after IS NULL OR claimable_after <= {self._param})
             {age_clause}
             {eng_clause}
@@ -958,7 +970,7 @@ class SqlJobStore:
         """
         params = (
             JobStatus.QUEUED.value,
-            claimant_tier,
+            *tier_params,
             now,
             *age_params,
             *eng_params,
