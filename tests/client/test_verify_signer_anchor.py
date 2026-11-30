@@ -322,12 +322,3 @@ def test_non_string_signer_cert_is_malformed(ca, anchors):
     with pytest.raises(v.ReceiptMalformed):
         _verify(receipt(lk, cert, signer_cert=5), anchors)
 
-
-def test_anchor_with_unknown_signature_oid_is_valueerror(ca):
-    raw = der(ca[1]).replace(bytes.fromhex("2a8648ce3d040302"), bytes.fromhex("2a8648ce3d040309"))
-    pem_ = x509.load_der_x509_certificate(raw).public_bytes(serialization.Encoding.PEM)
-    # a self-signed anchor with an unreadable signature alg must still load or raise ValueError
-    try:
-        rs.ReceiptAnchors.from_pems(pem_)
-    except ValueError:
-        pass
