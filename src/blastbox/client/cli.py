@@ -131,6 +131,24 @@ def _print_human(receipt) -> None:  # noqa: ANN001 - VerifiedReceipt, imported l
         print(f"  network            policy {_show(net.policy_effective)}, exit "
               f"{_show(net.exit)}, downgraded {_show(net.downgraded)}, inspect "
               f"{_show(net.inspect)}")
+        filters = getattr(net, "filters", None)
+        if filters is None:
+            print("  net_filters        NOT RECORDED (this receipt does not state the destination "
+                  "filters)")
+        else:
+            print(f"  net_filters        egress_ports {_show(list(filters.egress_ports))}, "
+                  f"block_internal {_show(filters.block_internal)}")
+        up = getattr(net, "net_up", None)
+        if up is None:
+            print("  net_up             NOT RECORDED (no jail net_up evidence in this receipt)")
+        else:
+            print(f"  net_up             uplink {_show(up.uplink)} gen {up.gen}, allow "
+                  f"{_show(list(up.allow))}, blackholes_sha256 {up.blackholes_sha256}")
+    node = getattr(receipt, "node_id", None)
+    if node is not None:
+        # Only on a node-agent receipt, so every other receipt prints exactly as before.
+        print(f"  node               {_show(node)} (cert sha256 "
+              f"{getattr(receipt, 'node_cert_sha256', None) or 'not stated'})")
     conf = getattr(receipt, "confinement", None)
     if conf is None:
         print("  confinement        NOT RECORDED (no host-LSM record in this receipt)")

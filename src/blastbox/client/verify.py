@@ -38,6 +38,7 @@ import dataclasses
 import functools
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -79,6 +80,8 @@ __all__ = [
     "ALG",
     "VERSION",
     "AttestedConfinement",
+    "AttestedNetFilters",
+    "AttestedNetUp",
     "AttestedNetwork",
     "BadSignature",
     "FetchError",
@@ -122,6 +125,10 @@ _ERROR_BODY_MAX_BYTES = 4096
 _MAX_TIMESTAMP_MS = (1 << 63) - 1
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+#: The FC jail helper's uplink-name grammar (fc_jail_helper.UPLINK_NAME_RE): the only names its
+#: --uplink config accepts, so the only ones a net_up record can carry. Kept literal here: this
+#: module never imports the host stack.
+_UPLINK_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 _KEY_ID = re.compile(rf"[0-9a-f]{{{KEY_ID_HEX_LEN}}}")
 _B64URL_PADDED = re.compile(r"(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}==|[A-Za-z0-9_-]{3}=)?")
 # `blastbox attest-key` prints "key_id: <hex>" and "alg: ES256" above the PEM.
@@ -401,6 +408,43 @@ class AttestedConfinement:
 
 
 @dataclass(frozen=True)
+class AttestedNetFilters:
+    """The destination filters the signing dispatcher ENFORCED for the run (``net_filters``).
+    Accepted ahead of the signers: dispatchers sign it from the EMIT release onward (the cold
+    path only on its netd's filter report). An empty ``egress_ports``
+    and a false ``block_internal`` means no destination filter applied -- a warm run signs it
+    (filtered personalities never run warm), and so does a run with exit none/drop (nothing to
+    filter). That is NOT the same as the record being absent (not attested)."""
+
+    #: The destination ports egress was limited to, ascending; ``()`` = no port filter.
+    egress_ports: tuple[int, ...]
+    #: Whether netd's destination filter blocked internal destinations. False = no internal
+    #: filter applied by netd, NOT reachability: a networked warm FC jail still blackholes
+    #: internal ranges (see ``net_up``).
+    block_internal: bool
+
+
+@dataclass(frozen=True)
+class AttestedNetUp:
+    """The jail helper's ``net_up`` evidence for a networked warm restore (``net_up``): what was
+    installed in the jail's network namespace when its path to the uplink opened. Accepted ahead
+    of the signers: dispatchers sign it from the EMIT release onward, for a networked warm
+    Firecracker restore whose helper reports the evidence."""
+
+    #: The operator-defined uplink name the jail was routed to ([a-z][a-z0-9-]{0,15}, the jail
+    #: helper's grammar; anything else is refused).
+    uplink: str
+    #: The uplink gateway's generation (its kernel netns id) at net_up.
+    gen: int
+    #: sha256 (lowercase hex) of canonical(sorted list of the jail's blackholed IPv4 prefixes).
+    blackholes_sha256: str
+    #: The prefixes actually routed to the gateway (ascending), after the host blackholes won.
+    #: The jail helper accepts only RFC1918 sub-prefixes at config; this verifier checks
+    #: spelling (canonical IPv4 CIDR) and order, NOT range -- judge the range yourself.
+    allow: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AttestedNetwork:
     """The network posture the signing dispatcher ENFORCED (and, for a containment claim,
     verified) for this run. Only present when the receipt carries it."""
@@ -415,6 +459,10 @@ class AttestedNetwork:
     downgraded: bool
     #: True when the run was routed through the TLS-MITM inspect gateway.
     inspect: bool
+    #: The destination filters enforced; ``None`` when the receipt carries none (not attested).
+    filters: AttestedNetFilters | None = None
+    #: The jail helper's net_up evidence; ``None`` when the receipt carries none.
+    net_up: AttestedNetUp | None = None
 
 
 @dataclass(frozen=True)
@@ -447,6 +495,11 @@ class VerifiedReceipt:
     signed: Mapping[str, object] = field(repr=False, compare=False, hash=False)
     #: Host-LSM confinement record; ``None`` when the receipt carries none.
     confinement: AttestedConfinement | None = None
+    #: The credential-less pull node that ran the job (the node-finalizer signs these for a
+    #: ``worker_tier: node-agent`` result); ``None`` on every other receipt.
+    node_id: str | None = None
+    #: sha256 (lowercase hex) of that node's verifying certificate (DER) at upload time.
+    node_cert_sha256: str | None = None
 
     @property
     def network_attested(self) -> bool:
@@ -478,8 +531,19 @@ class VerifiedReceipt:
                 "exit": net.exit,
                 "downgraded": net.downgraded,
                 "inspect": net.inspect,
+                # Only when signed, so a receipt without them renders exactly as before.
+                **({} if net.filters is None else {"filters": {
+                    "egress_ports": list(net.filters.egress_ports),
+                    "block_internal": net.filters.block_internal}}),
+                **({} if net.net_up is None else {"net_up": {
+                    "uplink": net.net_up.uplink, "gen": net.net_up.gen,
+                    "blackholes_sha256": net.net_up.blackholes_sha256,
+                    "allow": list(net.net_up.allow)}}),
             },
             # Only when signed, so a receipt without it renders exactly as before.
+            **({} if self.node_id is None else {"node_id": self.node_id}),
+            **({} if self.node_cert_sha256 is None
+               else {"node_cert_sha256": self.node_cert_sha256}),
             **({} if self.confinement is None else {"confinement": {
                 "mode": self.confinement.mode, "available": self.confinement.available,
                 "applied": self.confinement.applied}}),
@@ -559,18 +623,41 @@ _REQUIRED_FIELDS: dict[str, type | tuple[type, ...]] = {
     "worker_runtime": _OPT_STR, "worker_tier": _OPT_STR,
     "started_at_ms": int, "finished_at_ms": int, "issued_at_ms": int,
 }
-#: Present only where the signer enforced the posture, and then together.
-_NET_FIELDS = ("net_policy_effective", "net_exit", "net_downgraded", "net_inspect")
+#: Present only where the signer enforced the posture, and then together. ``net_filters`` and
+#: ``net_up`` are optional, accepted ahead of the dispatchers that sign them (from the EMIT
+#: release onward), and -- like the flags -- only ever beside ``net_policy_effective``.
+_NET_FIELDS = ("net_policy_effective", "net_exit", "net_downgraded", "net_inspect",
+               "net_filters", "net_up")
+_NET_FILTERS_KEYS = frozenset({"egress_ports", "block_internal"})
+_NET_UP_KEYS = frozenset({"uplink", "gen", "blackholes_sha256", "allow"})
+#: The uplink generation is a kernel netns id or cookie: an unsigned 64-bit integer.
+_MAX_GEN = (1 << 64) - 1
+#: Optional: the node-finalizer signs them on a node-agent receipt, each only when it has it.
+_NODE_FIELDS = ("node_id", "node_cert_sha256")
 #: Optional, accepted ahead of the dispatchers that will sign it (none does yet).
 _CONFINEMENT_KEYS = frozenset({"mode", "available", "applied"})
 
 
 def _check_doc(doc: Mapping[str, object]) -> dict[str, object]:
-    """Validate a v1 receipt document's shape (after v/alg). Returns a plain dict copy."""
+    """Validate a v1 receipt document's shape (after v/alg). Returns a plain dict copy.
+
+    COPY FIRST, then validate the copy and return it: the record checked is the record whose
+    signature is verified, with nothing nested (confinement, net_filters, net_up) left aliased
+    to the caller's object -- whatever that object's own iteration or item access says."""
+    try:
+        copied = _plain_copy(doc)
+    except RecursionError as exc:
+        # Typed, like the parser's own depth refusal (_strict_loads): a body nested just under
+        # the parser's limit still overflows a recursive copy at a deeper caller stack.
+        raise ReceiptMalformed("receipt attestation nests too deeply") from exc
+    if not isinstance(copied, dict):   # doc is a Mapping, so never; not an assert (python -O)
+        raise ReceiptMalformed("receipt attestation is not an object")
+    doc = copied
     for k in doc:
         if not isinstance(k, str):
             raise ReceiptMalformed(f"receipt field name {_shown(k)} is not a string")
-    unknown = set(doc) - set(_REQUIRED_FIELDS) - set(_NET_FIELDS) - {"confinement"}
+    unknown = (set(doc) - set(_REQUIRED_FIELDS) - set(_NET_FIELDS) - set(_NODE_FIELDS)
+               - {"confinement"})
     if unknown:
         raise ReceiptMalformed(
             f"receipt v{VERSION} carries unknown field(s) "
@@ -599,17 +686,106 @@ def _check_doc(doc: Mapping[str, object]) -> dict[str, object]:
             # The signer writes these only as `true`, only when they hold.
             if flag in doc and doc[flag] is not True:
                 raise ReceiptMalformed(f"receipt field {flag} is present but not true")
+        if "net_filters" in doc:
+            _check_net_filters(doc["net_filters"])
+        if "net_up" in doc:
+            _check_net_up(doc["net_up"])
     else:
         stray = [n for n in _NET_FIELDS if n in doc]
         if stray:
             raise ReceiptMalformed(f"receipt carries {stray[0]} without net_policy_effective")
+    if "node_id" in doc and (not isinstance(doc["node_id"], str) or not doc["node_id"]):
+        raise ReceiptMalformed("receipt field node_id is not a non-empty string")
+    if "node_cert_sha256" in doc and not (isinstance(doc["node_cert_sha256"], str)
+                                          and _HEX64.fullmatch(doc["node_cert_sha256"])):
+        raise ReceiptMalformed("receipt field node_cert_sha256 is not 64 lowercase hex digits")
     if "confinement" in doc:
         conf = doc["confinement"]
         if not isinstance(conf, Mapping) or set(conf) != _CONFINEMENT_KEYS or not all(
                 isinstance(conf[k], str) for k in _CONFINEMENT_KEYS):
             raise ReceiptMalformed("receipt field confinement must be an object of exactly "
                                    "string mode, available and applied")
-    return dict(doc)
+    return copied
+
+
+def _ascending(items: list[Any]) -> bool:
+    """Strictly ascending: no duplicates, and one accepted spelling per set (as the signer
+    writes it), so two different signed lists never mean the same filter."""
+    return all(a < b for a, b in zip(items, items[1:], strict=False))
+
+
+def _check_net_filters(value: object) -> None:
+    if not isinstance(value, Mapping) or set(value) != _NET_FILTERS_KEYS:
+        raise ReceiptMalformed("receipt field net_filters must be an object of exactly "
+                               "egress_ports and block_internal")
+    ports, block = value["egress_ports"], value["block_internal"]
+    if type(block) is not bool:
+        raise ReceiptMalformed("receipt field net_filters.block_internal is not a boolean")
+    if not isinstance(ports, list) or not all(
+            type(p) is int and 1 <= p <= 65535 for p in ports) or not _ascending(ports):
+        raise ReceiptMalformed("receipt field net_filters.egress_ports must be a strictly "
+                               "ascending list of ports 1-65535")
+
+
+def _canonical_ipv4_prefix(text: object) -> bool:
+    if not isinstance(text, str) or "/" not in text:
+        return False
+    try:
+        return str(ipaddress.IPv4Network(text, strict=True)) == text
+    except ValueError:
+        return False
+
+
+def _check_net_up(value: object) -> None:
+    if not isinstance(value, Mapping) or set(value) != _NET_UP_KEYS:
+        raise ReceiptMalformed("receipt field net_up must be an object of exactly uplink, gen, "
+                               "blackholes_sha256 and allow")
+    if not isinstance(value["uplink"], str) or not _UPLINK_NAME.fullmatch(value["uplink"]):
+        raise ReceiptMalformed("receipt field net_up.uplink is not an uplink name "
+                               f"({_UPLINK_NAME.pattern})")
+    gen = value["gen"]
+    if type(gen) is not int or not 0 <= gen <= _MAX_GEN:
+        raise ReceiptMalformed("receipt field net_up.gen is not an unsigned 64-bit integer")
+    if not isinstance(value["blackholes_sha256"], str) or not _HEX64.fullmatch(
+            value["blackholes_sha256"]):
+        raise ReceiptMalformed("receipt field net_up.blackholes_sha256 is not 64 lowercase "
+                               "hex digits")
+    allow = value["allow"]
+    if not isinstance(allow, list) or not all(_canonical_ipv4_prefix(a) for a in allow) \
+            or not _ascending(allow):
+        raise ReceiptMalformed("receipt field net_up.allow must be a strictly ascending list "
+                               "of canonical IPv4 prefixes")
+
+
+def _net_filters(doc: Mapping[str, object]) -> AttestedNetFilters | None:
+    value = doc.get("net_filters")
+    if not isinstance(value, Mapping):   # shape checked by _check_doc
+        return None
+    ports = value["egress_ports"]
+    return AttestedNetFilters(
+        egress_ports=tuple(int(p) for p in ports) if isinstance(ports, list) else (),
+        block_internal=value["block_internal"] is True)
+
+
+def _net_up(doc: Mapping[str, object]) -> AttestedNetUp | None:
+    value = doc.get("net_up")
+    if not isinstance(value, Mapping):   # shape checked by _check_doc
+        return None
+    allow, gen = value["allow"], value["gen"]
+    if type(gen) is not int:   # checked by _check_doc; never an assert (python -O)
+        raise ReceiptMalformed("receipt field net_up.gen is not an integer")
+    return AttestedNetUp(uplink=str(value["uplink"]), gen=gen,
+                         blackholes_sha256=str(value["blackholes_sha256"]),
+                         allow=tuple(str(a) for a in allow) if isinstance(allow, list) else ())
+
+
+def _plain_copy(value: object) -> object:
+    """A deep copy of a parsed JSON value (dicts and lists), sharing nothing with the input."""
+    if isinstance(value, Mapping):
+        return {k: _plain_copy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain_copy(v) for v in value]
+    return value
 
 
 def _confinement(doc: Mapping[str, object]) -> AttestedConfinement | None:
@@ -818,6 +994,8 @@ def verify_receipt(
             exit=None if net_exit is None else str(net_exit),
             downgraded=doc.get("net_downgraded") is True,
             inspect=doc.get("net_inspect") is True,
+            filters=_net_filters(doc),
+            net_up=_net_up(doc),
         )
 
     def _opt(name: str) -> str | None:
@@ -840,12 +1018,15 @@ def verify_receipt(
         issued_at_ms=_int("issued_at_ms"),
         network=network,
         confinement=_confinement(doc),
+        node_id=None if doc.get("node_id") is None else str(doc["node_id"]),
+        node_cert_sha256=(None if doc.get("node_cert_sha256") is None
+                          else str(doc["node_cert_sha256"])),
         input_bound=want_input is not None,
         metadata_bound=want_metadata is not None,
-        # Nested values copied, so the view is not shared with the caller's body (and stays
-        # plain dicts, JSON-serialisable like every other field).
-        signed=MappingProxyType({k: dict(val) if isinstance(val, Mapping) else val
-                                 for k, val in doc.items()}),
+        # Nested values copied (deeply: net_filters and net_up hold lists), so the view is not
+        # shared with the caller's body (and stays plain dicts and lists, JSON-serialisable like
+        # every other field).
+        signed=MappingProxyType({k: _plain_copy(val) for k, val in doc.items()}),
     )
 
 
