@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"flag"
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -190,26 +189,11 @@ func setGoSigned(t *testing.T, rel string, goSigned any) {
 // pyDumps is json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n".
 func pyDumps(t *testing.T, doc any) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(doc); err != nil {
+	out, err := conformance.Dumps(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var out strings.Builder
-	for _, r := range buf.String() {
-		switch {
-		case r < 0x80:
-			out.WriteRune(r)
-		case r > 0xffff:
-			r -= 0x10000
-			fmt.Fprintf(&out, "\\u%04x\\u%04x", 0xd800+(r>>10), 0xdc00+(r&0x3ff))
-		default:
-			fmt.Fprintf(&out, "\\u%04x", r)
-		}
-	}
-	return []byte(out.String())
+	return out
 }
 
 func TestSignRefusesNonP256(t *testing.T) {

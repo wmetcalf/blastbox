@@ -1,12 +1,15 @@
-// Package conformance loads the committed conformance/v1 vectors for tests.
+// Package conformance loads the committed conformance vectors for tests: conformance/v1 for
+// everything except the few v2-only files, read through the *V2 helpers.
 package conformance
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // Dir returns the absolute path of conformance/v1 (walks up from this source file to go.mod,
@@ -32,12 +35,29 @@ func Dir() string {
 	}
 }
 
+// DirV2 returns the absolute path of conformance/v2: BLASTBOX_CONFORMANCE_V2_DIR if set, else
+// the sibling "v2" of Dir().
+func DirV2() string {
+	if d := os.Getenv("BLASTBOX_CONFORMANCE_V2_DIR"); d != "" {
+		return d
+	}
+	return filepath.Join(filepath.Dir(Dir()), "v2")
+}
+
 // Path joins elements under Dir().
 func Path(elem ...string) string { return filepath.Join(append([]string{Dir()}, elem...)...) }
 
+// PathV2 joins elements under DirV2().
+func PathV2(elem ...string) string { return filepath.Join(append([]string{DirV2()}, elem...)...) }
+
 // ReadJSON decodes a vector file into v.
-func ReadJSON(rel string, v any) error {
-	raw, err := os.ReadFile(Path(rel))
+func ReadJSON(rel string, v any) error { return readJSON(Path(rel), rel, v) }
+
+// ReadJSONV2 decodes a conformance/v2 vector file into v.
+func ReadJSONV2(rel string, v any) error { return readJSON(PathV2(rel), rel, v) }
+
+func readJSON(path, rel string, v any) error {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -45,6 +65,31 @@ func ReadJSON(rel string, v any) error {
 		return fmt.Errorf("%s: %w", rel, err)
 	}
 	return nil
+}
+
+// Dumps is Python's json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n", the
+// generator's file format, for the Go-written halves of committed-once vectors.
+func Dumps(doc any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	var out strings.Builder
+	for _, r := range buf.String() {
+		switch {
+		case r < 0x80:
+			out.WriteRune(r)
+		case r > 0xffff:
+			r -= 0x10000
+			fmt.Fprintf(&out, "\\u%04x\\u%04x", 0xd800+(r>>10), 0xdc00+(r&0x3ff))
+		default:
+			fmt.Fprintf(&out, "\\u%04x", r)
+		}
+	}
+	return []byte(out.String()), nil
 }
 
 type SigningCase struct {
