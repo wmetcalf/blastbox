@@ -78,11 +78,13 @@ from blastbox.attest_wire import (
 
 __all__ = [
     "ALG",
+    "DROPPED_REASONS",
     "VERSION",
     "AttestedConfinement",
     "AttestedNetFilters",
     "AttestedNetUp",
     "AttestedNetwork",
+    "AttestedNodeObservation",
     "BadSignature",
     "FetchError",
     "KeyIdCollision",
@@ -117,6 +119,8 @@ DEFAULT_TIMEOUT_S = 30.0
 #: The largest per-request budget :func:`fetch_and_verify` accepts (a day). Far past any real
 #: request, and well inside what socket timeouts and timers can represent.
 MAX_TIMEOUT_S = 86400.0
+#: Why a node's own observation was left out of a receipt (``node_observed`` = ``{"dropped": r}``).
+DROPPED_REASONS = ("bad_signature", "unbound", "malformed", "unknown_version")
 #: How far a receipt's issued_at_ms may lie in the verifier's future when ``max_age`` is checked.
 DEFAULT_MAX_CLOCK_SKEW_S = 300.0
 #: The most of an HTTP error body read for its ``detail``.
@@ -466,6 +470,21 @@ class AttestedNetwork:
 
 
 @dataclass(frozen=True)
+class AttestedNodeObservation:
+    """What the pull node itself observed and signed about the run (``node_observed``), carried
+    in the receipt by the finalizer. Accepted ahead of the producers; shape-checked only."""
+
+    #: sha256 (lowercase hex) of the node's observation record.
+    sha256: str
+    sandbox: str
+    worker_runtime: str
+    started_at_ms: int
+    finished_at_ms: int
+    #: The node's own network posture; ``None`` when it stated none.
+    network: AttestedNetwork | None = None
+
+
+@dataclass(frozen=True)
 class VerifiedReceipt:
     """A receipt whose signature verified under a pinned key and whose bindings held.
 
@@ -500,6 +519,16 @@ class VerifiedReceipt:
     node_id: str | None = None
     #: sha256 (lowercase hex) of that node's verifying certificate (DER) at upload time.
     node_cert_sha256: str | None = None
+    #: The org that owns the node, and the sha256 of the trust anchor it chains to; together.
+    node_org: str | None = None
+    node_anchor_sha256: str | None = None
+    #: The node's own signed observation, or why it was dropped (at most one is set).
+    node_observed: AttestedNodeObservation | None = None
+    node_observation_dropped: str | None = None
+    #: The signer's certificate (base64 DER), shape-checked only.
+    signer_cert: str | None = None
+    #: sha256 of the anchor the signer cert chains to; filled by anchor-chain trust, not yet.
+    signer_anchor_sha256: str | None = None
 
     @property
     def network_attested(self) -> bool:
@@ -526,28 +555,48 @@ class VerifiedReceipt:
             "finished_at_ms": self.finished_at_ms,
             "issued_at_ms": self.issued_at_ms,
             "network_attested": net is not None,
-            "network": None if net is None else {
-                "policy_effective": net.policy_effective,
-                "exit": net.exit,
-                "downgraded": net.downgraded,
-                "inspect": net.inspect,
-                # Only when signed, so a receipt without them renders exactly as before.
-                **({} if net.filters is None else {"filters": {
-                    "egress_ports": list(net.filters.egress_ports),
-                    "block_internal": net.filters.block_internal}}),
-                **({} if net.net_up is None else {"net_up": {
-                    "uplink": net.net_up.uplink, "gen": net.net_up.gen,
-                    "blackholes_sha256": net.net_up.blackholes_sha256,
-                    "allow": list(net.net_up.allow)}}),
-            },
+            "network": None if net is None else _network_dict(net),
             # Only when signed, so a receipt without it renders exactly as before.
             **({} if self.node_id is None else {"node_id": self.node_id}),
             **({} if self.node_cert_sha256 is None
                else {"node_cert_sha256": self.node_cert_sha256}),
+            **({} if self.node_org is None else {"node_org": self.node_org}),
+            **({} if self.node_anchor_sha256 is None
+               else {"node_anchor_sha256": self.node_anchor_sha256}),
+            **({} if self.node_observed is None
+               else {"node_observed": _observed_dict(self.node_observed)}),
+            **({} if self.node_observation_dropped is None
+               else {"node_observation_dropped": self.node_observation_dropped}),
+            **({} if self.signer_cert is None else {"signer_cert": self.signer_cert}),
+            **({} if self.signer_anchor_sha256 is None
+               else {"signer_anchor_sha256": self.signer_anchor_sha256}),
             **({} if self.confinement is None else {"confinement": {
                 "mode": self.confinement.mode, "available": self.confinement.available,
                 "applied": self.confinement.applied}}),
         }
+
+
+def _network_dict(net: AttestedNetwork) -> dict[str, object]:
+    return {
+        "policy_effective": net.policy_effective,
+        "exit": net.exit,
+        "downgraded": net.downgraded,
+        "inspect": net.inspect,
+        # Only when signed, so a receipt without them renders exactly as before.
+        **({} if net.filters is None else {"filters": {
+            "egress_ports": list(net.filters.egress_ports),
+            "block_internal": net.filters.block_internal}}),
+        **({} if net.net_up is None else {"net_up": {
+            "uplink": net.net_up.uplink, "gen": net.net_up.gen,
+            "blackholes_sha256": net.net_up.blackholes_sha256,
+            "allow": list(net.net_up.allow)}}),
+    }
+
+
+def _observed_dict(o: AttestedNodeObservation) -> dict[str, object]:
+    return {"sha256": o.sha256, "sandbox": o.sandbox, "worker_runtime": o.worker_runtime,
+            "started_at_ms": o.started_at_ms, "finished_at_ms": o.finished_at_ms,
+            **({} if o.network is None else {"network": _network_dict(o.network)})}
 
 
 @dataclass(frozen=True)
@@ -633,7 +682,15 @@ _NET_UP_KEYS = frozenset({"uplink", "gen", "blackholes_sha256", "allow"})
 #: The uplink generation is a kernel netns id or cookie: an unsigned 64-bit integer.
 _MAX_GEN = (1 << 64) - 1
 #: Optional: the node-finalizer signs them on a node-agent receipt, each only when it has it.
-_NODE_FIELDS = ("node_id", "node_cert_sha256")
+_NODE_FIELDS = ("node_id", "node_cert_sha256", "node_org", "node_anchor_sha256",
+                "node_observed")
+#: Optional: the signer's certificate, base64 DER (shape only here), capped in length.
+_SIGNER_FIELDS = ("signer_cert",)
+_MAX_SIGNER_CERT = 8192
+_OBSERVED_KEYS = frozenset({"sha256", "v", "sandbox", "worker_runtime", "started_at_ms",
+                            "finished_at_ms"})
+_OBSERVED_VERSION = 2
+_OBSERVED_STR_MAX = 64
 #: Optional, accepted ahead of the dispatchers that will sign it (none does yet).
 _CONFINEMENT_KEYS = frozenset({"mode", "available", "applied"})
 
@@ -657,7 +714,7 @@ def _check_doc(doc: Mapping[str, object]) -> dict[str, object]:
         if not isinstance(k, str):
             raise ReceiptMalformed(f"receipt field name {_shown(k)} is not a string")
     unknown = (set(doc) - set(_REQUIRED_FIELDS) - set(_NET_FIELDS) - set(_NODE_FIELDS)
-               - {"confinement"})
+               - set(_SIGNER_FIELDS) - {"confinement"})
     if unknown:
         raise ReceiptMalformed(
             f"receipt v{VERSION} carries unknown field(s) "
@@ -675,30 +732,22 @@ def _check_doc(doc: Mapping[str, object]) -> dict[str, object]:
     for name in ("input_sha256", "metadata_sha256"):
         if not _HEX64.fullmatch(str(doc[name])):
             raise ReceiptMalformed(f"receipt field {name} is not 64 lowercase hex digits")
-    if "net_policy_effective" in doc:
-        if not isinstance(doc["net_policy_effective"], str):
-            raise ReceiptMalformed("receipt field net_policy_effective is not a string")
-        if "net_exit" not in doc:
-            raise ReceiptMalformed("receipt carries net_policy_effective without net_exit")
-        if not isinstance(doc["net_exit"], _OPT_STR):
-            raise ReceiptMalformed("receipt field net_exit has the wrong type")
-        for flag in ("net_downgraded", "net_inspect"):
-            # The signer writes these only as `true`, only when they hold.
-            if flag in doc and doc[flag] is not True:
-                raise ReceiptMalformed(f"receipt field {flag} is present but not true")
-        if "net_filters" in doc:
-            _check_net_filters(doc["net_filters"])
-        if "net_up" in doc:
-            _check_net_up(doc["net_up"])
-    else:
-        stray = [n for n in _NET_FIELDS if n in doc]
-        if stray:
-            raise ReceiptMalformed(f"receipt carries {stray[0]} without net_policy_effective")
+    _check_net_block(doc)
     if "node_id" in doc and (not isinstance(doc["node_id"], str) or not doc["node_id"]):
         raise ReceiptMalformed("receipt field node_id is not a non-empty string")
     if "node_cert_sha256" in doc and not (isinstance(doc["node_cert_sha256"], str)
                                           and _HEX64.fullmatch(doc["node_cert_sha256"])):
         raise ReceiptMalformed("receipt field node_cert_sha256 is not 64 lowercase hex digits")
+    _check_node_extras(doc)
+    if "signer_cert" in doc:
+        cert = doc["signer_cert"]
+        if not isinstance(cert, str) or not cert or len(cert) > _MAX_SIGNER_CERT:
+            raise ReceiptMalformed("receipt field signer_cert is not a base64 string of at "
+                                   f"most {_MAX_SIGNER_CERT} characters")
+        try:
+            base64.b64decode(cert, validate=True)
+        except ValueError as exc:
+            raise ReceiptMalformed("receipt field signer_cert is not base64") from exc
     if "confinement" in doc:
         conf = doc["confinement"]
         if not isinstance(conf, Mapping) or set(conf) != _CONFINEMENT_KEYS or not all(
@@ -706,6 +755,84 @@ def _check_doc(doc: Mapping[str, object]) -> dict[str, object]:
             raise ReceiptMalformed("receipt field confinement must be an object of exactly "
                                    "string mode, available and applied")
     return copied
+
+
+def _check_net_block(net: Mapping[str, object]) -> None:
+    """The network-posture rules, on a receipt or on a node's observation: ``net_*`` fields come
+    only beside ``net_policy_effective``, which needs ``net_exit``."""
+    if "net_policy_effective" in net:
+        if not isinstance(net["net_policy_effective"], str):
+            raise ReceiptMalformed("receipt field net_policy_effective is not a string")
+        if "net_exit" not in net:
+            raise ReceiptMalformed("receipt carries net_policy_effective without net_exit")
+        if not isinstance(net["net_exit"], _OPT_STR):
+            raise ReceiptMalformed("receipt field net_exit has the wrong type")
+        for flag in ("net_downgraded", "net_inspect"):
+            # The signer writes these only as `true`, only when they hold.
+            if flag in net and net[flag] is not True:
+                raise ReceiptMalformed(f"receipt field {flag} is present but not true")
+        if "net_filters" in net:
+            _check_net_filters(net["net_filters"])
+        if "net_up" in net:
+            _check_net_up(net["net_up"])
+    else:
+        stray = [n for n in _NET_FIELDS if n in net]
+        if stray:
+            raise ReceiptMalformed(f"receipt carries {stray[0]} without net_policy_effective")
+
+
+def _check_node_extras(doc: Mapping[str, object]) -> None:
+    present = [n for n in ("node_org", "node_anchor_sha256", "node_observed") if n in doc]
+    if present and "node_id" not in doc:
+        raise ReceiptMalformed(f"receipt carries {present[0]} without node_id")
+    if ("node_org" in doc) != ("node_anchor_sha256" in doc):
+        raise ReceiptMalformed("receipt carries node_org and node_anchor_sha256 only together")
+    if "node_org" in doc and (not isinstance(doc["node_org"], str) or not doc["node_org"]
+                              or len(doc["node_org"]) > _OBSERVED_STR_MAX):
+        raise ReceiptMalformed("receipt field node_org is not a non-empty string of at most "
+                               f"{_OBSERVED_STR_MAX} characters")
+    if "node_anchor_sha256" in doc and not (isinstance(doc["node_anchor_sha256"], str)
+                                            and _HEX64.fullmatch(doc["node_anchor_sha256"])):
+        raise ReceiptMalformed("receipt field node_anchor_sha256 is not 64 lowercase hex digits")
+    if "node_observed" in doc:
+        _check_node_observed(doc["node_observed"])
+
+
+def _check_node_observed(value: object) -> None:
+    bad = ReceiptMalformed("receipt field node_observed must be {dropped: <reason>} or exactly "
+                           "sha256, v, sandbox, worker_runtime, started_at_ms, finished_at_ms "
+                           "(and optionally net)")
+    if not isinstance(value, Mapping):
+        raise bad
+    if set(value) == {"dropped"}:
+        if value["dropped"] not in DROPPED_REASONS:
+            raise ReceiptMalformed("receipt field node_observed.dropped is not one of "
+                                   f"{', '.join(DROPPED_REASONS)}")
+        return
+    if set(value) - {"net"} != _OBSERVED_KEYS:
+        raise bad
+    if type(value["v"]) is not int or value["v"] != _OBSERVED_VERSION:
+        raise ReceiptMalformed(f"receipt field node_observed.v is not {_OBSERVED_VERSION}")
+    if not (isinstance(value["sha256"], str) and _HEX64.fullmatch(value["sha256"])):
+        raise ReceiptMalformed("receipt field node_observed.sha256 is not 64 lowercase hex "
+                               "digits")
+    for name in ("sandbox", "worker_runtime"):
+        text = value[name]
+        if not isinstance(text, str) or not text or len(text) > _OBSERVED_STR_MAX:
+            raise ReceiptMalformed(f"receipt field node_observed.{name} is not a non-empty "
+                                   f"string of at most {_OBSERVED_STR_MAX} characters")
+    for name in ("started_at_ms", "finished_at_ms"):
+        ms = value[name]
+        if type(ms) is not int or not 0 <= ms <= _MAX_TIMESTAMP_MS:
+            raise ReceiptMalformed(f"receipt field node_observed.{name} is not a non-negative "
+                                   "integer")
+    if "net" in value:
+        net = value["net"]
+        if not isinstance(net, Mapping) or "net_policy_effective" not in net \
+                or set(net) - set(_NET_FIELDS):
+            raise ReceiptMalformed("receipt field node_observed.net must be an object of net_* "
+                                   "fields including net_policy_effective")
+        _check_net_block(net)
 
 
 def _ascending(items: list[Any]) -> bool:
@@ -777,6 +904,21 @@ def _net_up(doc: Mapping[str, object]) -> AttestedNetUp | None:
     return AttestedNetUp(uplink=str(value["uplink"]), gen=gen,
                          blackholes_sha256=str(value["blackholes_sha256"]),
                          allow=tuple(str(a) for a in allow) if isinstance(allow, list) else ())
+
+
+def _attested_network(src: Mapping[str, object]) -> AttestedNetwork | None:
+    """The network posture a receipt (or a node's observation) states; shape checked already."""
+    if "net_policy_effective" not in src:
+        return None
+    net_exit = src["net_exit"]
+    return AttestedNetwork(
+        policy_effective=str(src["net_policy_effective"]),
+        exit=None if net_exit is None else str(net_exit),
+        downgraded=src.get("net_downgraded") is True,
+        inspect=src.get("net_inspect") is True,
+        filters=_net_filters(src),
+        net_up=_net_up(src),
+    )
 
 
 def _plain_copy(value: object) -> object:
@@ -986,17 +1128,19 @@ def verify_receipt(
     if max_age_s is not None:
         _check_age(issued, max_age_s, skew_s, now_ms)
 
-    network = None
-    if "net_policy_effective" in doc:
-        net_exit = doc["net_exit"]
-        network = AttestedNetwork(
-            policy_effective=str(doc["net_policy_effective"]),
-            exit=None if net_exit is None else str(net_exit),
-            downgraded=doc.get("net_downgraded") is True,
-            inspect=doc.get("net_inspect") is True,
-            filters=_net_filters(doc),
-            net_up=_net_up(doc),
-        )
+    network = _attested_network(doc)
+    observed = doc.get("node_observed")
+    node_observed = dropped = None
+    if isinstance(observed, Mapping):
+        if "dropped" in observed:
+            dropped = str(observed["dropped"])
+        else:
+            node_observed = AttestedNodeObservation(
+                sha256=str(observed["sha256"]), sandbox=str(observed["sandbox"]),
+                worker_runtime=str(observed["worker_runtime"]),
+                started_at_ms=int(observed["started_at_ms"]),
+                finished_at_ms=int(observed["finished_at_ms"]),
+                network=_attested_network(observed.get("net") or {}))
 
     def _opt(name: str) -> str | None:
         value = doc[name]
@@ -1021,6 +1165,12 @@ def verify_receipt(
         node_id=None if doc.get("node_id") is None else str(doc["node_id"]),
         node_cert_sha256=(None if doc.get("node_cert_sha256") is None
                           else str(doc["node_cert_sha256"])),
+        node_org=None if doc.get("node_org") is None else str(doc["node_org"]),
+        node_anchor_sha256=(None if doc.get("node_anchor_sha256") is None
+                            else str(doc["node_anchor_sha256"])),
+        node_observed=node_observed,
+        node_observation_dropped=dropped,
+        signer_cert=None if doc.get("signer_cert") is None else str(doc["signer_cert"]),
         input_bound=want_input is not None,
         metadata_bound=want_metadata is not None,
         # Nested values copied (deeply: net_filters and net_up hold lists), so the view is not
