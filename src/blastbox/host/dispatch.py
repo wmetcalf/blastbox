@@ -3504,10 +3504,10 @@ class Dispatcher:
         try:
             self._requeue_claimed(job, reason="node error before launch",
                                   defer=True, backoff=False)
-        except Exception as rexc:  # noqa: BLE001 - the ingress reclaim bounds it
-            _log.error("job %s: release after a pre-launch error raised %s; abandoning the "
-                       "claim", job.job_id, type(rexc).__name__)
-            store.abandon(job.job_id, generation)
+        except Exception as rexc:  # noqa: BLE001 - retried as an orphan
+            _log.error("job %s: release after a pre-launch error raised %s; leaving it to the "
+                       "orphan retry", job.job_id, type(rexc).__name__)
+            self._pull_orphan_release(job, generation)
 
     def _net_budget_before(self, job: Job) -> "tuple[int, Any]":
         """The job's pre-GO network budget so far: (attempts, guest refused). The row's own

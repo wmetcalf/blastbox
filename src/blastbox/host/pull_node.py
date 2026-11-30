@@ -252,8 +252,11 @@ def _settle_one(dispatcher: "Dispatcher", store: "HttpJobStore",
         _log.info("pull_node: orphaned claim on job=%s was superseded; dropping it",
                   pc.job_id)
         return "superseded"
-    sandboxed = pc.sandboxed or _marker_says_sandboxed(
-        dispatcher._job_root, pc.job_id, _D.SANDBOXED_MARKER)
+    # The claim FILE, re-read now, is the source of truth (it may have been marked since `pc`
+    # was taken); an unreadable one reads as sandboxed: fail, never release.
+    sandboxed = bool(pc.sandboxed or store.persisted_sandboxed(pc.job_id)
+                     or _marker_says_sandboxed(dispatcher._job_root, pc.job_id,
+                                               _D.SANDBOXED_MARKER))
     store_ = dispatcher._job_store
     try:
         if sandboxed:

@@ -1203,6 +1203,23 @@ class HttpJobStore:
                 return False
         return True
 
+    def persisted_sandboxed(self, job_id: str) -> "bool | None":
+        """What this job's claim FILE says about ``sandboxed``, read from disk now.
+
+        None only when nothing is persisted (no claims_dir). A missing, unreadable or
+        malformed file is True: the caller must FAIL the claim, never release it -- a
+        release of a sample that ran is a re-detonation.
+        """
+        if self._claims_dir is None:
+            return None
+        path = self._claim_file(job_id)
+        if path is None:
+            return True
+        try:
+            return _read_claim_file(path).sandboxed
+        except (OSError, ValueError, KeyError, TypeError):
+            return True
+
     def abandon(self, job_id: str, generation: "tuple[str, str] | None") -> None:
         """Stop leasing this claim: it is settled as far as this node's heartbeats go, so the
         ingress's own reclaim bounds it from here. The claim FILE is left alone (a restart may

@@ -882,3 +882,65 @@ def test_failed_pre_launch_release_is_abandoned_and_retried(tmp_path, fleet, mon
     assert row.status == JobStatus.QUEUED and row.claim_id is None
     assert _claim_files(tmp_path) == []
     assert d._pull_orphans == {}
+
+
+# ------------------------------------------------- follow-ups (re-review)
+
+def _queued_release_503(method, path, body):
+    if (method == "POST" and path == "/v1/nodes/jobs/job-pull-1" and body
+            and body.get("fields", {}).get("status") == "queued"):
+        return 503, None
+    return None
+
+
+def test_pre_launch_exception_with_failed_release_goes_to_orphan_retry(tmp_path, fleet,
+                                                                      monkeypatch):
+    from blastbox.host import pull_node
+
+    broken = {"on": True}
+    rig = _rig(tmp_path, fleet, monkeypatch,
+               hook=lambda m, p, b: _queued_release_503(m, p, b) if broken["on"] else None)
+    d = rig.dispatcher
+    monkeypatch.setattr(d, "_receipt_input_sha256",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert d.dispatch_once() is True
+    assert rig.job.job_id not in rig.store.leased_job_ids()
+    assert rig.job.job_id in d._pull_orphans
+    broken["on"] = False
+    assert pull_node.retry_orphaned_claims(d, rig.store) == (1, 0)
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.QUEUED
+
+
+def _orphan_with_file(tmp_path, fleet, monkeypatch, mutate):
+    """A live claim queued as an UNSANDBOXED orphan, whose claim file then says otherwise."""
+    from blastbox.host import pull_node
+    from blastbox.host.jobs.http_store import PersistedClaim
+
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    d = rig.dispatcher
+    job = rig.store.claim_next(claimant_tier="cold")
+    assert job is not None
+    gen = rig.store.claim_generation(job.job_id)
+    mutate(rig, gen)
+    pull_node.queue_orphan(d, PersistedClaim(job_id=job.job_id, claim_id=gen[0],
+                                             receipt=gen[1], claimed_at=time.time(),
+                                             sandboxed=False))
+    return rig, pull_node.retry_orphaned_claims(d, rig.store)
+
+
+def test_orphan_settle_trusts_the_files_sandboxed_flag(tmp_path, fleet, monkeypatch):
+    rig, (released, failed) = _orphan_with_file(
+        tmp_path, fleet, monkeypatch, lambda rig, gen: rig.store.mark_sandboxed(
+            rig.job.job_id, gen))
+    assert (released, failed) == (0, 1)
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.FAILED
+
+
+def test_orphan_settle_with_an_unreadable_file_fails_never_releases(tmp_path, fleet,
+                                                                     monkeypatch):
+    def corrupt(rig, gen):
+        (tmp_path / "claims" / f"{rig.job.job_id}.json").write_text("{not json")
+
+    rig, (released, failed) = _orphan_with_file(tmp_path, fleet, monkeypatch, corrupt)
+    assert released == 0 and failed == 1
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.FAILED
