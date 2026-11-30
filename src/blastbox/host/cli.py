@@ -1630,18 +1630,33 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 - no CA key here is an operator error
             print(f"error: cannot load the CA (this needs the CA key): {exc}", file=sys.stderr)
             return 1
+        rc = 0
+        outcomes: list[tuple[str, str]] = []
         try:
             outcomes = sign_pending(ca, pki_dir, days=args.days,
                                     node_dirs=[Path(p) for p in args.node_dir] or None)
         except (ValueError, OSError) as exc:   # bad --days / unreachable node dir: nothing touched
             print(f"error: {exc}", file=sys.stderr)
-            return 1
+            rc = 1
         for node_id, outcome in outcomes:
             print(f"{node_id}: {outcome}")
+        # Receipt-signer renewals are independent of the node queue: a failure of one must
+        # not stop the other, and the exit codes are combined.
+        from blastbox.host.node_renew import renew_receipt_signer
+        for rs_path in args.receipt_signer:
+            try:
+                verdict = renew_receipt_signer(ca, Path(rs_path), days=args.days)
+            except (ValueError, OSError) as exc:
+                print(f"receipt-signer {rs_path}: error: {exc}", file=sys.stderr)
+                rc = 1
+                continue
+            print(f"receipt-signer {rs_path}: {verdict}")
+        if rc:
+            return rc
         # A deferral repeats every run until someone fixes its cause; exit 2 so the timer
         # unit shows it, instead of staying green while the node's cert runs out.
         return 2 if any(o.startswith("deferred") for _, o in outcomes) else 0
-    if args.pki_action == "sign-node-csr":
+    if args.pki_action in ("sign-node-csr", "issue-receipt-signer"):
         # LOAD, never generate: a mistyped --dir must not mint a rogue CA and sign with it.
         from blastbox.host.pki import load_ca
         try:
@@ -1680,10 +1695,26 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         out.write_bytes(cert_pem)
         print(f"signed server cert ({args.days}d) -> {out}")
         return 0
+    if args.pki_action == "issue-receipt-signer":
+        from blastbox.host.node_renew import _replace_file
+        try:
+            pem = ca.issue_receipt_signer(Path(args.pubkey).read_bytes(), cn=args.cn,
+                                          days=args.days)
+            out = Path(args.out)
+            _replace_file(out, pem)
+        except (ValueError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        from cryptography import x509 as _x509
+        rs_not_after = _x509.load_pem_x509_certificate(pem).not_valid_after_utc.isoformat()
+        print(f"receipt-signer cert -> {out}")
+        print(f"not_after: {rs_not_after}")
+        return 0
     if args.pki_action == "issue-node":
         from blastbox.host.pki import NodeGrants
         grants = NodeGrants(engines=tuple(args.engine), tiers=tuple(args.tier),
-                            credentials=bool(args.credentials))
+                            credentials=bool(args.credentials),
+                            runtimes=tuple(args.runtime))
         try:
             issued = ca.issue_node(args.node_id, wg_pubkey=args.wg_pubkey,
                                    grants=grants, days=args.days)
@@ -1704,20 +1735,21 @@ def _pki_cmd(args: argparse.Namespace) -> int:
               f"same --node-id (and the same --wg-pubkey, if it has one); a node on the "
               f"overlay then needs `egress peer-add --cert {crt}`; at "
               f"{args.days}d it is a recurring step, not a one-off enrolment.")
-        if not grants.engines and not grants.tiers:
+        if not grants.engines and not grants.tiers and not grants.runtimes:
             # Fail-closed defaults are correct but silently useless; say so once here
             # rather than let an operator debug an idle node.
-            print("  NOTE: no --engine/--tier granted, so this node is authorised for "
+            print("  NOTE: no --engine/--tier/--runtime granted, so this node is authorised for "
                   "nothing. Reissue with grants when you want it to take work.")
         print(f"  grants: engines={list(grants.engines)} tiers={list(grants.tiers)} "
-              f"credentials={grants.credentials}")
+              f"runtimes={list(grants.runtimes)} credentials={grants.credentials}")
         return 0
     if args.pki_action == "sign-node-csr":
         from cryptography import x509 as _x509
 
         from blastbox.host.pki import NodeGrants
         grants = NodeGrants(engines=tuple(args.engine), tiers=tuple(args.tier),
-                            credentials=bool(args.credentials))
+                            credentials=bool(args.credentials),
+                            runtimes=tuple(args.runtime))
         try:
             cert_pem = ca.sign_node_csr(Path(args.csr).read_bytes(), node_id=args.node_id,
                                         grants=grants, days=args.days)
@@ -1749,7 +1781,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         print(f"node cert for {args.node_id} -> {out}")
         print(f"  not_after: {not_after.isoformat()}")
         print(f"  grants: engines={list(grants.engines)} tiers={list(grants.tiers)} "
-              f"credentials={grants.credentials}")
+              f"runtimes={list(grants.runtimes)} credentials={grants.credentials}")
         return 0
     if args.pki_action == "show-node":
         from blastbox.host.pki import node_identity
@@ -1762,6 +1794,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             "node_id": ident.node_id, "wg_pubkey": ident.wg_pubkey,
             "info_version": ident.info_version,
             "engines": list(ident.grants.engines), "tiers": list(ident.grants.tiers),
+            "runtimes": list(ident.grants.runtimes),
             "credentials": ident.grants.credentials,
             "not_after": ident.not_after.isoformat(), "expired": ident.expired,
         }, indent=2))
@@ -1816,6 +1849,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             status["node_id"] = gate.node_id
             status["engines"] = list(value.engines)
             status["tiers"] = list(value.tiers)
+            status["runtimes"] = list(value.runtimes)
             status["credentials"] = value.credentials
             # What this node would do with the COMMONEST job, which is the thing the
             # grant list does not make obvious: a sealed job needs no tier at all.
@@ -2454,6 +2488,10 @@ def build_parser() -> argparse.ArgumentParser:
                          help="engine this node may be assigned (repeatable; default none)")
     pk_node.add_argument("--tier", action="append", default=[],
                          help="netpolicy tier this node may be assigned (repeatable)")
+    pk_node.add_argument("--runtime", action="append", default=[],
+                         help="execution runtime (target_tier) this node may claim "
+                              "pinned jobs for (repeatable; default none). Upgrade nodes "
+                              "before issuing runtime grants: older binaries refuse v3")
     pk_node.add_argument("--credentials", action="store_true",
                          help="this node may hold provider credentials (a local VPN/proxy "
                               "sidecar). Leave OFF for a global-mode worker node.")
@@ -2465,6 +2503,14 @@ def build_parser() -> argparse.ArgumentParser:
              "stripped, so --out /tmp/toolz3.crt writes /tmp/toolz3.crt and .key rather "
              "than toolz3.crt.crt. Default: <pki-dir>/node-<node-id>.{crt,key} — this "
              "command ALWAYS writes a private key to disk, it never prints to stdout")
+    pk_rs = pks.add_parser(
+        "issue-receipt-signer",
+        help="mint a receipt-signer cert for a public key (the private key never reaches "
+             "the CA)")
+    pk_rs.add_argument("--pubkey", required=True, help="path to the signer's EC P-256 public key PEM")
+    pk_rs.add_argument("--cn", default="blastbox-receipt-signer")
+    pk_rs.add_argument("--days", type=int, default=7)
+    pk_rs.add_argument("--out", required=True, help="cert path to write (atomically)")
     pk_sc = pks.add_parser(
         "sign-node-csr",
         help="sign a node-generated CSR into a node cert (the key never leaves the node)")
@@ -2475,6 +2521,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="engine this node may be assigned (repeatable)")
     pk_sc.add_argument("--tier", action="append", default=[],
                        help="netpolicy tier this node may be assigned (repeatable)")
+    pk_sc.add_argument("--runtime", action="append", default=[],
+                       help="execution runtime (target_tier) this node may claim pinned "
+                            "jobs for (repeatable; default none). Upgrade nodes before "
+                            "issuing runtime grants: older binaries refuse v3 certs")
     pk_sc.add_argument("--credentials", action="store_true",
                        help="this node may hold provider credentials")
     pk_sc.add_argument("--days", type=int, default=7)
@@ -2485,6 +2535,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="sign the CSRs nodes queued through POST /v1/nodes/renew, with the grants of "
              "each node's CURRENT cert (CA host only; run from a timer)")
     pk_rp.add_argument("--days", type=int, default=7)
+    pk_rp.add_argument(
+        "--receipt-signer", action="append", default=[], metavar="PATH",
+        help="a receipt-signer cert to renew in place when under half its lifetime "
+             "remains (repeatable)")
     pk_rp.add_argument(
         "--node-dir", action="append", default=[],
         help="an ingress host's PKI dir, reachable here (repeatable): drain its renew/ "

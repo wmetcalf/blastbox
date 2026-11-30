@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from blastbox.receipt_signer import OID_ARC, OID_NODE_AUTH
+from blastbox.receipt_signer import OID_ARC, OID_NODE_AUTH, OID_RECEIPT_SIGNER
 
 _CA_CN = "blastbox-worker-ca"
 
@@ -106,6 +106,21 @@ class NodeGrants:
     #: global-mode worker node should be issued False — it forwards over the overlay and
     #: has no business holding a profile.
     credentials: bool = False
+    #: Execution runtimes (target_tier values, plus nsjail/seatbelt) this node may claim
+    #: target_tier-pinned jobs for. NOT ``tiers`` (network exit drivers). Empty = none.
+    runtimes: tuple[str, ...] = ()
+
+    def allows_runtime(self, rt: str) -> bool:
+        return rt in self.runtimes
+
+    def intersect(self, other: "NodeGrants") -> "NodeGrants":
+        """What BOTH grant sets permit. Never widens; every field is covered."""
+        return NodeGrants(
+            engines=tuple(sorted(set(self.engines) & set(other.engines))),
+            tiers=tuple(sorted(set(self.tiers) & set(other.tiers))),
+            credentials=self.credentials and other.credentials,
+            runtimes=tuple(sorted(set(self.runtimes) & set(other.runtimes))),
+        )
 
     def allows_engine(self, engine: str) -> bool:
         return engine in self.engines
@@ -131,12 +146,20 @@ class NodeIdentity:
     #: the monotonic validity deadline, so a rolled-back clock cannot manufacture
     #: validity the CA never granted.
     not_before: datetime.datetime
-    #: node-info schema version (1 = WireGuard key mandatory, 2 = optional).
+    #: node-info schema version (1 = WireGuard key mandatory, 2 = optional, 3 = + runtimes grant).
     info_version: int = 1
 
     @property
     def expired(self) -> bool:
         return _now() >= self.not_after
+
+
+def _runtime_grant_names() -> tuple[str, ...]:
+    from blastbox.host.jobs.base import VALID_TIERS
+    return (*VALID_TIERS, "nsjail", "seatbelt")
+
+
+RUNTIME_GRANT_NAMES = _runtime_grant_names()
 
 
 def _node_info_bytes(node_id: str, wg_pubkey: str | None, grants: NodeGrants) -> bytes:
@@ -145,7 +168,7 @@ def _node_info_bytes(node_id: str, wg_pubkey: str | None, grants: NodeGrants) ->
     # is omitted rather than null so a v1-only reader fails on the version, not on a
     # confusing null key.
     info: dict[str, object] = {
-        "v": 1 if wg_pubkey is not None else 2,
+        "v": 3 if grants.runtimes else (1 if wg_pubkey is not None else 2),
         "node_id": node_id,
         "engines": list(grants.engines),
         "tiers": list(grants.tiers),
@@ -153,6 +176,9 @@ def _node_info_bytes(node_id: str, wg_pubkey: str | None, grants: NodeGrants) ->
     }
     if wg_pubkey is not None:
         info["wg"] = wg_pubkey
+    if grants.runtimes:
+        # v3 only when granted, so a cert without runtimes keeps its v1/v2 bytes.
+        info["runtimes"] = list(grants.runtimes)
     return json.dumps(info, separators=(",", ":"), sort_keys=True).encode()
 _UTC = datetime.timezone.utc
 
@@ -272,6 +298,12 @@ class CertAuthority:
                     "wg_pubkey is not a 32-byte base64 WireGuard public key")
             wg_pubkey = wg_pubkey.strip()
         grants = grants or NodeGrants()
+        if len(set(grants.runtimes)) != len(grants.runtimes):
+            raise ValueError(f"duplicate runtime grant(s) in {list(grants.runtimes)}")
+        bad = sorted(set(grants.runtimes) - set(RUNTIME_GRANT_NAMES))
+        if bad:
+            raise ValueError(
+                f"unknown runtime grant(s) {bad}; valid: {'/'.join(RUNTIME_GRANT_NAMES)}")
         builder = (
             x509.CertificateBuilder()
             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, node_id)]))
@@ -291,6 +323,38 @@ class CertAuthority:
                 critical=False)
         )
         return builder.sign(self._key, hashes.SHA256())
+
+    def issue_receipt_signer(self, public_key_pem: bytes, *,
+                             cn: str = "blastbox-receipt-signer", days: int = 7) -> bytes:
+        """A RECEIPT-SIGNER cert for a key the caller holds (the private key never reaches
+        the CA). EC P-256 only; the sole EKU is the critical :data:`OID_RECEIPT_SIGNER`, so
+        it is neither a node identity nor a transport cert, and it carries no node-info
+        extension. Returns PEM."""
+        try:
+            pub = serialization.load_pem_public_key(public_key_pem)
+        except Exception as exc:  # noqa: BLE001 - any parse failure is a refusal
+            raise ValueError("receipt-signer public key is not a readable PEM public key") from exc
+        if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(
+                pub.curve, ec.SECP256R1):
+            raise ValueError("receipt-signer key must be EC P-256")
+        if not 1 <= days <= MAX_NODE_CERT_DAYS:
+            raise ValueError(
+                f"receipt-signer cert lifetime must be 1..{MAX_NODE_CERT_DAYS} days, got {days}")
+        if not cn or len(cn) > 64:
+            raise ValueError("receipt-signer CN must be 1..64 characters")
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
+            .issuer_name(self._cert.subject)
+            .public_key(pub)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(_now() - datetime.timedelta(minutes=5))
+            .not_valid_after(_now() + datetime.timedelta(days=days))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([OID_RECEIPT_SIGNER]), critical=True)
+            .sign(self._key, hashes.SHA256())
+        )
+        return cert.public_bytes(serialization.Encoding.PEM)
 
     def issue_node(self, node_id: str, *, wg_pubkey: str | None = None,
                    grants: NodeGrants | None = None, days: int = 7) -> IssuedCert:
@@ -474,6 +538,10 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
         eku_ext = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
     except x509.ExtensionNotFound:
         eku_ext = None
+    if eku_ext is not None and OID_RECEIPT_SIGNER in list(eku_ext.value):
+        raise ValueError(
+            "certificate carries the receipt-signer extended key usage — it is a receipt "
+            "signer, never a node identity")
     if eku_ext is None or OID_NODE_AUTH not in list(eku_ext.value):
         raise ValueError(
             "certificate does not carry the node extended key usage — it is a transport "
@@ -496,7 +564,7 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
     except json.JSONDecodeError as exc:
         raise ValueError(f"node-info extension is not valid JSON: {exc}") from exc
     version = info.get("v")
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         raise ValueError(f"unsupported node-info version {version!r}")
 
     cn = next((str(a.value) for a in cert.subject
@@ -506,12 +574,22 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
         raise ValueError(
             f"subject CN {cn!r} does not match the node id {node_id!r} in the extension")
     wg: str | None
-    if version == 2 and "wg" not in info:
+    if version in (2, 3) and "wg" not in info:
         wg = None          # v2 may omit the key; if present it is still validated
     else:
         wg = str(info.get("wg", ""))
         if not _is_wg_key(wg):
             raise ValueError("node-info extension carries no valid WireGuard public key")
+    runtimes: tuple[str, ...] = ()
+    if version == 3:
+        raw_rt = info.get("runtimes")
+        if (not isinstance(raw_rt, list) or not raw_rt
+                or not all(isinstance(r, str) and r in RUNTIME_GRANT_NAMES for r in raw_rt)
+                or len(set(raw_rt)) != len(raw_rt)):
+            raise ValueError(
+                "node-info v3 runtimes must be a non-empty list of distinct valid "
+                f"runtime names, got {raw_rt!r}")
+        runtimes = tuple(raw_rt)
     return NodeIdentity(
         node_id=node_id, wg_pubkey=wg, info_version=version,
         not_after=not_after, not_before=not_before,
@@ -519,6 +597,7 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
             engines=tuple(info.get("engines") or ()),
             tiers=tuple(info.get("tiers") or ()),
             credentials=bool(info.get("credentials", False)),
+            runtimes=runtimes,
         ),
     )
 

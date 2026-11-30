@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
@@ -47,6 +47,7 @@ from blastbox.host.pki import (
     CertAuthority,
     NodeGrants,
     NodeIdentity,
+    OID_RECEIPT_SIGNER,
     TrustAnchor,
     load_trust_anchor,
     node_identity,
@@ -289,9 +290,7 @@ def _read_capped(path: Path, limit: int, *, dir_fd: int | None = None) -> bytes:
 def _intersect(a: NodeGrants | None, b: NodeGrants) -> NodeGrants:
     if a is None:
         return b
-    return NodeGrants(engines=tuple(sorted(set(a.engines) & set(b.engines))),
-                      tiers=tuple(sorted(set(a.tiers) & set(b.tiers))),
-                      credentials=a.credentials and b.credentials)
+    return a.intersect(b)
 
 
 @dataclasses.dataclass
@@ -420,6 +419,65 @@ def _replace_file(path: Path, data: bytes) -> None:
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+def renew_receipt_signer(ca: CertAuthority, cert_path: Path, *, days: int = 7,
+                         now: float | None = None) -> str:
+    """Re-issue a receipt-signer cert in place once under half its lifetime remains.
+
+    Returns ``"renewed"`` or ``"fresh"``. The cert must verify against ``ca`` and carry
+    exactly the critical receipt-signer EKU (a node or transport cert is refused, never
+    re-issued as a signer); the same key and CN are kept. An EXPIRED cert is never
+    revived (stop-renewing is revocation): ValueError, re-issue with ``pki
+    issue-receipt-signer``. ``now`` (epoch seconds) only decides expired/fresh/renewed; the
+    new cert's window always starts at the wall clock. The file is replaced atomically
+    (mode 0644).
+    """
+    cert_path = Path(cert_path)
+    try:
+        cert = x509.load_pem_x509_certificate(_read_capped(cert_path, MAX_CSR_BYTES))
+    except _Unreadable as exc:
+        raise ValueError(f"{cert_path}: {exc}") from exc
+    except ValueError as exc:
+        raise ValueError(f"{cert_path}: not a readable PEM certificate") from exc
+    ca_pub = x509.load_pem_x509_certificate(ca.cert_pem).public_key()
+    try:
+        algo = cert.signature_hash_algorithm
+        sig, tbs = cert.signature, cert.tbs_certificate_bytes
+        pub = cert.public_key()
+        eku_ext = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+    except x509.ExtensionNotFound:
+        eku_ext = None
+    except (UnsupportedAlgorithm, ValueError, x509.DuplicateExtension) as exc:
+        raise ValueError(f"{cert_path}: unsupported or malformed certificate: {exc}") from exc
+    if not isinstance(ca_pub, ec.EllipticCurvePublicKey) or algo is None:
+        raise ValueError(f"{cert_path}: cannot verify against this CA")
+    try:
+        ca_pub.verify(sig, tbs, ec.ECDSA(algo))
+    except InvalidSignature as exc:
+        raise ValueError(f"{cert_path}: not a receipt-signer certificate from this CA") from exc
+    if eku_ext is None or not eku_ext.critical or list(eku_ext.value) != [OID_RECEIPT_SIGNER]:
+        raise ValueError(f"{cert_path}: not a receipt-signer certificate "
+                         "(EKU is not exactly the critical receipt-signer usage)")
+    cns = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    if len(cns) != 1:
+        raise ValueError(f"{cert_path}: certificate has no single common name")
+    t = time.time() if now is None else now
+    nb = cert.not_valid_before_utc.timestamp()
+    na = cert.not_valid_after_utc.timestamp()
+    if t >= na:
+        raise ValueError(
+            f"{cert_path}: receipt-signer certificate expired at "
+            f"{cert.not_valid_after_utc.isoformat()}; it is not revived -- re-issue it with "
+            "`pki issue-receipt-signer`")
+    if na - t >= (na - nb) / 2:
+        return "fresh"
+    pem = ca.issue_receipt_signer(
+        pub.public_bytes(serialization.Encoding.PEM,
+                         serialization.PublicFormat.SubjectPublicKeyInfo),
+        cn=str(cns[0].value), days=days)
+    _replace_file(cert_path, pem)
+    return "renewed"
 
 
 #: How long a run waits for another holder of a node dir's lock before failing.

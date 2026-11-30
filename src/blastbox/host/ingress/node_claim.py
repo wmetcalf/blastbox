@@ -260,7 +260,8 @@ def _grants_fingerprint(grants) -> str:
     # issuance, so no delimiter is safe; JSON of sorted lists is unambiguous by construction.
     return json.dumps([sorted(getattr(grants, "engines", ()) or ()),
                        sorted(getattr(grants, "tiers", ()) or ()),
-                       bool(getattr(grants, "credentials", False))],
+                       bool(getattr(grants, "credentials", False)),
+                       sorted(getattr(grants, "runtimes", ()) or ())],
                       separators=(",", ":"))
 
 
