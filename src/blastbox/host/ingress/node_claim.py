@@ -544,6 +544,16 @@ class HeartbeatInFlight(BaseModel):
     deadline_at: _Ts = ""
 
 
+class HeartbeatLease(BaseModel):
+    """One job the node says it is still running, with the proof of ownership. Used to push
+    back that job's reclaim clock; never stored."""
+
+    model_config = {"extra": "ignore"}
+    job_id: Annotated[str, StringConstraints(max_length=128)] = ""
+    claim_id: Annotated[str, StringConstraints(max_length=128)] = ""
+    receipt: Annotated[str, StringConstraints(max_length=128)] = ""
+
+
 class HeartbeatBody(BaseModel):
     """What a node SAYS about itself. A claim, never consulted for authorisation: unknown
     fields are ignored so a newer agent stays compatible, but everything is bounded."""
@@ -561,6 +571,33 @@ class HeartbeatBody(BaseModel):
                          BeforeValidator(lambda v: v[:64] if isinstance(v, list) else v)] = Field(
         default_factory=list)
     cert_not_after: _Ts = ""
+    #: Truncated, not refused, for the same reason as in_flight.
+    leases: Annotated[list[HeartbeatLease],
+                      BeforeValidator(lambda v: v[:64] if isinstance(v, list) else v)] = Field(
+        default_factory=list)
+
+
+LEASE_MAX_ENV = "BLASTBOX_NODE_LEASE_MAX_S"
+_LEASE_MAX_DEFAULT_S = 21600.0
+#: A job's lease is extended at most this often. The reclaim cutoff is minutes, so a write per
+#: heartbeat per job buys nothing.
+_LEASE_THROTTLE_S = 15.0
+
+
+def lease_max_s(env: "dict[str, str] | None" = None) -> float:
+    """Hard cap, measured from ``created_at``, on how long heartbeat leases keep a claim alive.
+    Floored at the reclaim cutoff so a lease can never be shorter than the sweep itself."""
+    from blastbox.host.ingress.node_reclaim import reclaim_after_s
+
+    e = os.environ if env is None else env
+    raw = (e.get(LEASE_MAX_ENV, "") or "").strip()
+    try:
+        value = float(raw) if raw else _LEASE_MAX_DEFAULT_S
+    except ValueError:
+        value = _LEASE_MAX_DEFAULT_S
+    if not math.isfinite(value):
+        value = _LEASE_MAX_DEFAULT_S
+    return max(value, reclaim_after_s(env))
 
 
 def _heartbeat_interval_s() -> int:
@@ -1300,16 +1337,50 @@ def register_node_claim_routes(
                          node_id)
             raise HTTPException(status_code=403, detail=_REFUSED)
         now = time.time()
-        stored = body.model_dump()
+        # leases carry receipts and claim ids: consumed below, never part of the stored row.
+        stored = body.model_dump(exclude={"leases"})
         # A claim_id is an ownership token for a job; the liveness row is for alerting, so keep
         # the job id and times and never persist the token.
         stored["in_flight"] = [{k: v for k, v in e.items() if k != "claim_id"}
                                for e in stored.get("in_flight", [])]
         safe_record_heartbeat(_liveness, node_id, stored, now)
+        leases = [{"job_id": lease.job_id,
+                   "extended": _extend_lease(lease, node_id, node_org, now)}
+                  for lease in body.leases]
         return {"server_time": now,
                 "min_agent_version": os.environ.get("BLASTBOX_NODE_MIN_AGENT_VERSION")
                 or "0.0.0",
-                "heartbeat_s": _heartbeat_interval_s()}
+                "heartbeat_s": _heartbeat_interval_s(),
+                "leases": leases}
+
+    _lease_throttle = ClaimThrottle(_LEASE_THROTTLE_S)
+
+    def _extend_lease(lease: HeartbeatLease, node_id: str, org: str, now: float) -> bool:
+        """Push back one job's reclaim clock. True only for a lease that is valid AND within the
+        hard cap. Every refusal is the same quiet False: a node cannot probe for job ids."""
+        from blastbox.host.jobs.base import JobStatus
+
+        job = job_store.get(lease.job_id)
+        if (job is None or job.status is not JobStatus.RUNNING or not job.claim_id
+                or job.claim_id != lease.claim_id):
+            return False
+        try:
+            node_auth.check_claim_receipt(lease.receipt, lease.job_id, job.claim_id, node_id,
+                                          org=org, secret=_secret())
+        except node_auth.ClaimRefused:
+            return False
+        if now - job.created_at > lease_max_s():
+            return False
+        if not _lease_throttle.allow(lease.job_id, now):
+            return True                 # extended within the last 15 s
+        try:
+            # The warm path's refresh, verbatim: fenced on (RUNNING, claim_id), so a job that
+            # was reclaimed or finished meanwhile is not resurrected.
+            return bool(job_store.update_if_status(
+                lease.job_id, JobStatus.RUNNING, expect_claim_id=job.claim_id, started_at=now))
+        except Exception:               # noqa: BLE001 - a lease failure must not fail the heartbeat
+            _log.warning("node_claim: lease write failed job=%s", lease.job_id, exc_info=True)
+            return False
 
     #: fleet_grants is O(certificates) with a full X.509 verify per file, and it ran on EVERY
     #: request -- 77 ms of ingress CPU per poll at 200 certificates, from a request a node can
