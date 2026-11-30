@@ -45,11 +45,17 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa  # noqa: E402
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID  # noqa: E402
 
 from blastbox import attest_wire  # noqa: E402
-from blastbox.host import node_auth, node_renew, pki  # noqa: E402
+from blastbox.host import node_auth, node_observation, node_renew, node_tar, pki  # noqa: E402
 from blastbox.worker.sandbox import nsjail, seatbelt  # noqa: E402
 from blastbox.worker.sandbox.base import Mount, SandboxRequest  # noqa: E402
 
 OUT = ROOT / "conformance" / "v1"
+OUT_V2 = ROOT / "conformance" / "v2"
+VERSIONS = ("v1", "v2")
+
+
+def version_dir(version: str) -> Path:
+    return ROOT / "conformance" / version
 
 # ---------------------------------------------------------------------------
 # Fixed inputs. Changing any of these changes the vectors: that is a v2.
@@ -408,7 +414,20 @@ def gen_nsjail() -> dict[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # generate(): every deterministic file, relative path -> bytes
 # ---------------------------------------------------------------------------
-def generate() -> dict[str, bytes]:
+def generate(version: str = "v1", out: Path | None = None) -> dict[str, bytes]:
+    """Every deterministic file of ``version``. v2 is v1 plus the files from ``generate_v2``;
+    ``out`` is where its committed-once node certs are read from (default: the version's dir)."""
+    files = _generate_v1()
+    if version == "v1":
+        return files
+    if version != "v2":
+        raise ValueError(f"unknown conformance version {version!r}")
+    files["README.md"] = README_V2.encode()
+    files.update(generate_v2(out or OUT_V2))
+    return files
+
+
+def _generate_v1() -> dict[str, bytes]:
     files: dict[str, bytes] = {
         "challenge.json": _dumps(gen_challenge()),
         "signing_payload.json": _dumps(gen_signing_payload()),
@@ -834,30 +853,19 @@ def tree_from_json(doc: dict[str, str]) -> dict[str, bytes]:
 
 
 def go_writer_tar(tree: dict[str, bytes]) -> bytes:
-    """Byte-for-byte the output of agent/internal/runner/tarw.go (Go ``archive/tar``).
-
-    USTAR, regular files only, paths sorted bytewise, mode 0644, uid/gid 0, empty uname/gname,
-    mtime 0, no directory entries, 512-byte blocks and the two-block end marker with NO padding
-    to a 10240-byte record (Go's writer does not pad; Python's ``tarfile`` does by default).
-    Go writes devmajor/devminor as ``0000000\\0``; Python leaves them NUL, so they are pinned
-    and the checksum is recomputed (same trick as that branch's testdata/tarcheck.py).
-    """
-    out = bytearray()
-    for name in sorted(tree, key=lambda s: s.encode()):
-        data = tree[name]
-        ti = tarfile.TarInfo(name)
-        ti.size, ti.mode, ti.uid, ti.gid = len(data), 0o644, 0, 0
-        ti.uname, ti.gname, ti.mtime = "", "", 0
-        ti.type = tarfile.REGTYPE
-        h = bytearray(ti.tobuf(tarfile.USTAR_FORMAT, "utf-8", "surrogateescape"))
-        h[329:337] = b"0000000\0"
-        h[337:345] = b"0000000\0"
-        h[148:156] = b"        "
-        h[148:156] = b"%06o\0 " % sum(h)
-        out += h
-        out += data + b"\0" * (-len(data) % 512)
-    out += b"\0" * 1024
-    return bytes(out)
+    """The exact tar the Go agent writes for ``tree``: built by ``blastbox.host.node_tar``,
+    the shared writer (see its docstring for the format). The tree is materialised on disk
+    because the writer takes a directory, exactly as the agent does."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for rel, data in tree.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        buf = io.BytesIO()
+        digest = node_tar.write_result_tar(root, buf)
+    assert digest == hashlib.sha256(buf.getvalue()).hexdigest()
+    return buf.getvalue()
 
 
 def _meta(**over: Any) -> bytes:
@@ -1405,6 +1413,342 @@ def gen_transcripts() -> dict[str, list[dict[str, Any]]]:
 
 
 # ---------------------------------------------------------------------------
+# v2: node observation, node-info v3 / receipt-signer certs, heartbeat leases
+# ---------------------------------------------------------------------------
+def _load_test_key(path: Path) -> ec.EllipticCurvePrivateKey:
+    raw = path.read_bytes()
+    key = serialization.load_pem_private_key(
+        b"-----BEGIN" + raw.partition(b"-----BEGIN")[2], password=None)   # skip TEST ONLY line
+    assert isinstance(key, ec.EllipticCurvePrivateKey)
+    return key
+
+
+def _b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _det_sign(key: ec.EllipticCurvePrivateKey, data: bytes) -> bytes:
+    """RFC 6979 deterministic ECDSA-P256-SHA256 (DER), so the vector is a pure function of the
+    committed test key. Verification is unaffected: any implementation verifies it."""
+    try:
+        return key.sign(data, ec.ECDSA(hashes.SHA256(), deterministic_signing=True))
+    except TypeError as exc:                 # cryptography < 43
+        raise SystemExit("gen_conformance: v2 needs cryptography>=43 (deterministic ECDSA)") from exc
+
+
+OBS_NODE_CERT = "v2_without_wg"             # the committed node cert + key the observation uses
+OBS_OTHER_CERT = "v1_with_wg"               # a different committed key: the wrong signer
+OBS_NODE_ID = "node-v2"
+OBS_BOUND = {"job_id": "job-1", "claim_id": "claim-1", "node_id": OBS_NODE_ID,
+             "input_sha256": hashlib.sha256(b"input").hexdigest(),
+             "output_tar_sha256": hashlib.sha256(b"tar").hexdigest()}
+OBS_NET = {"net_policy_effective": "none", "net_exit": None}
+
+
+def gen_node_observation(certs: Path) -> dict[str, Any]:
+    from blastbox.host.node_observation import DOMAIN
+
+    key = _load_test_key(certs / f"{OBS_NODE_CERT}.key")
+    other = _load_test_key(certs / f"{OBS_OTHER_CERT}.key")
+    cert = (certs / f"{OBS_NODE_CERT}.crt").read_bytes()
+
+    def doc_of(**over: Any) -> dict[str, Any]:
+        d = node_observation.observation_doc(
+            **OBS_BOUND, sandbox="nsjail", worker_runtime="nsjail",
+            started_at_ms=1000, finished_at_ms=2000, net=OBS_NET)
+        d.update(over)
+        return d
+
+    def header(doc: Any, signer: Any = key, *, domain: bool = True) -> str:
+        payload = attest_wire.canonical(doc)
+        signed = (DOMAIN + b"\x00" + payload) if domain else payload
+        return _b64u(payload) + "." + _b64u(_det_sign(signer, signed))
+
+    doc = doc_of()
+    good = header(doc)
+    payload_b64, sig_b64 = good.split(".")
+    der = bytearray(base64.urlsafe_b64decode(sig_b64 + "=" * (-len(sig_b64) % 4)))
+    der[-1] ^= 0x01
+    spaced = json.dumps(doc, sort_keys=True).encode()          # valid JSON, NOT canonical
+    other_doc = doc_of(started_at_ms=1001)
+    other_payload = attest_wire.canonical(other_doc)
+    no_net = node_observation.observation_doc(
+        **OBS_BOUND, sandbox="nsjail", worker_runtime="nsjail",
+        started_at_ms=1000, finished_at_ms=2000, net=None)
+
+    def bound(**over: str) -> dict[str, str]:
+        return {**OBS_BOUND, **over}
+
+    # name -> (header, bound, designed verdict)
+    cases: dict[str, tuple[str, dict[str, str], str]] = {
+        "ok": (good, bound(), "ok"),
+        "ok_without_net": (header(no_net), bound(), "ok"),
+        "tampered_signature": (payload_b64 + "." + _b64u(bytes(der)), bound(), "bad_signature"),
+        "signed_by_another_key": (header(doc, other), bound(), "bad_signature"),
+        "payload_replaced_signature_kept": (_b64u(other_payload) + "." + sig_b64, bound(),
+                                            "bad_signature"),
+        "signature_without_domain": (header(doc, domain=False), bound(), "bad_signature"),
+        "unbound_job": (good, bound(job_id="job-2"), "unbound"),
+        "unbound_claim": (good, bound(claim_id="claim-2"), "unbound"),
+        "unbound_node": (good, bound(node_id="node-other"), "unbound"),
+        "unbound_input": (good, bound(input_sha256="0" * 64), "unbound"),
+        "unbound_tar": (good, bound(output_tar_sha256="f" * 64), "unbound"),
+        "unknown_version": (header(doc_of(v=3)), bound(), "unknown_version"),
+        "non_canonical_payload": (_b64u(spaced) + "." + _b64u(
+            _det_sign(key, DOMAIN + b"\x00" + spaced)), bound(), "malformed"),
+        "padded_base64": (payload_b64 + "=." + sig_b64, bound(), "malformed"),
+        "three_parts": (good + ".AA", bound(), "malformed"),
+        "no_separator": (payload_b64, bound(), "malformed"),
+        "payload_not_an_object": (header([]), bound(), "malformed"),
+        "unknown_net_field": (header(doc_of(net={**OBS_NET, "evil": 1})), bound(), "malformed"),
+        "runtime_not_a_string": (header(doc_of(worker_runtime=3)), bound(), "malformed"),
+    }
+    cases_out: dict[str, Any] = {}
+    verdicts: dict[str, str] = {}
+    for name, (hdr, b, want) in cases.items():
+        got = node_observation.verify_observation(hdr, cert, **b)
+        verdict = ("ok" if isinstance(got, node_observation.VerifiedObservation)
+                   else got.reason)
+        if verdict != want:
+            raise SystemExit(f"node_observation case {name}: reference says {verdict}, "
+                             f"designed {want}")
+        cases_out[name] = {"header": hdr, "bound": b}
+        verdicts[name] = verdict
+    return {
+        "description": ("A node's signed observation of its run (PUT .../result header "
+                        "x-blastbox-node-observation). header = b64url(canonical(doc)) '.' "
+                        "b64url(DER ECDSA-P256-SHA256 over domain || 0x00 || canonical(doc)), "
+                        "both unpadded. Verdict = verify_observation(header, cert, **bound)."),
+        "domain": DOMAIN.decode(), "max_header_bytes": node_observation.MAX_HEADER_BYTES,
+        "cert": f"{OBS_NODE_CERT}.crt", "key": f"{OBS_NODE_CERT}.key",
+        "doc": doc, "canonical_hex": attest_wire.canonical(doc).hex(), "header": good,
+        "bound": OBS_BOUND, "cases": cases_out, "verdicts": verdicts}
+
+
+#: (name, node_id, verdict, why, runtimes, build) -- node-info v3 and receipt-signer cases
+def _v3_cases() -> list[tuple[str, str, str, str, list[str] | None, dict[str, Any]]]:
+    return [
+        ("v3_runtimes", "node-v3rt", "ok",
+         "node-info v3 with a runtimes grant and no WireGuard key", ["nsjail", "seatbelt"], {}),
+        ("v3_runtimes_with_wg", "node-v3wg", "ok",
+         "node-info v3 MAY carry a WireGuard key; when present it is validated",
+         ["nsjail"], {"wg": WG_KEY}),
+        ("v3_empty_runtimes", "node-v3empty", "refused",
+         "node-info v3 with an empty runtimes list", None,
+         {"info": {"v": 3, "runtimes": []}}),
+        ("v3_unknown_runtime", "node-v3bogus", "refused",
+         "node-info v3 naming a runtime that is not a known grant", None,
+         {"info": {"v": 3, "runtimes": ["bogus"]}}),
+        ("v3_duplicate_runtime", "node-v3dup", "refused",
+         "node-info v3 with a duplicated runtime", None,
+         {"info": {"v": 3, "runtimes": ["nsjail", "nsjail"]}}),
+        ("v3_runtimes_not_a_list", "node-v3str", "refused",
+         "node-info v3 whose runtimes is a string, not a list", None,
+         {"info": {"v": 3, "runtimes": "nsjail"}}),
+        ("v2_runtimes_ignored", "node-v2rt", "ok",
+         "a v2 cert's runtimes field grants nothing: only v3 carries runtimes", [],
+         {"info": {"v": 2, "runtimes": ["nsjail"]}}),
+    ]
+
+
+def add_v2_node_certs(certs: Path) -> bool:
+    """Append the v2 cert cases, signed by the EXISTING test CA, once each (additive only)."""
+    doc = json.loads((certs / "cases.json").read_text())
+    names = {c["name"] for c in doc["cases"]}
+    ca_cert = x509.load_pem_x509_certificate((certs / "ca.crt").read_bytes())
+    ca = pki.CertAuthority(ca_cert, _load_test_key(certs / "ca.key"))
+    nb = CERT_ISSUED - datetime.timedelta(minutes=5)
+    na = CERT_ISSUED + datetime.timedelta(days=CERT_DAYS)
+    grants = pki.NodeGrants(engines=("clippyshot", "redtusk"), tiers=("warm",))
+    changed = False
+
+    def add(name: str, node_id: str, verdict: str, why: str, key: Any, cert: bytes,
+            runtimes: list[str] | None) -> None:
+        nonlocal changed
+        (certs / f"{name}.crt").write_bytes(cert)
+        (certs / f"{name}.key").write_bytes(_TEST_ONLY + _pem_key(key))
+        entry: dict[str, Any] = {"name": name, "node_id": node_id, "verdict": verdict,
+                                 "why": why, "cert": f"{name}.crt", "key": f"{name}.key"}
+        if runtimes is not None:
+            entry["runtimes"] = runtimes
+        entry["admit"] = {"verdict": verdict, **_admit_claim(key, node_id)}
+        doc["cases"].append(entry)
+        changed = True
+
+    for name, node_id, verdict, why, runtimes, spec in _v3_cases():
+        if name in names:
+            continue
+        key = ec.generate_private_key(ec.SECP256R1())
+        if "info" in spec:
+            over = dict(spec["info"])
+            cert = _node_like(ca, node_id, key.public_key(), ekus=[pki.OID_NODE_AUTH],
+                              info=_info(node_id, **over), not_before=nb, not_after=na)
+        else:           # the reference issuer itself, so the positives are what issue_node writes
+            with mock.patch.object(pki, "_now", lambda: CERT_ISSUED), \
+                    mock.patch.object(pki, "MAX_NODE_CERT_DAYS", CERT_DAYS):
+                cert = ca._build_node_cert(
+                    node_id, key.public_key(), spec.get("wg"),
+                    pki.NodeGrants(engines=grants.engines, tiers=grants.tiers,
+                                   runtimes=tuple(runtimes or ())), CERT_DAYS,
+                ).public_bytes(serialization.Encoding.PEM)
+        add(name, node_id, verdict, why, key, cert, runtimes)
+    if "receipt_signer_cert" not in names:
+        key = ec.generate_private_key(ec.SECP256R1())
+        with mock.patch.object(pki, "_now", lambda: CERT_ISSUED), \
+                mock.patch.object(pki, "MAX_NODE_CERT_DAYS", CERT_DAYS):
+            cert = ca.issue_receipt_signer(
+                key.public_key().public_bytes(serialization.Encoding.PEM,
+                                              serialization.PublicFormat.SubjectPublicKeyInfo),
+                cn="node-rcptsigner", days=CERT_DAYS)
+        add("receipt_signer_cert", "node-rcptsigner", "refused",
+            "a receipt-signer cert (its own critical EKU) is never a node identity", key, cert,
+            None)
+    if changed:
+        (certs / "cases.json").write_bytes(_dumps(doc))
+    return changed
+
+
+# ---- heartbeat leases: the real POST /v1/nodes/heartbeat -------------------------------
+HB_PATH = "/v1/nodes/heartbeat"
+
+
+def _lease(job_id: str = "job-1", claim_id: str = "<CLAIM_ID>",
+           receipt: str = "<RECEIPT>") -> dict[str, str]:
+    return {"job_id": job_id, "claim_id": claim_id, "receipt": receipt}
+
+
+def heartbeat_cases() -> dict[str, tuple[str, dict[str, Any]]]:
+    """name -> (description, case). ``case`` is what ``run_heartbeat_case`` replays:
+    ``session`` (send the node session), ``created_ago_s`` (age the job's ``created_at``) and
+    ``request`` (the JSON body; ``<CLAIM_ID>`` / ``<RECEIPT>`` stand for the live claim)."""
+    return {
+        "extended": ("a lease for the claim this node holds is extended",
+                     {"session": True, "request": {"leases": [_lease()]}}),
+        "wrong_receipt": ("a receipt that is not the one issued for this claim is not extended",
+                          {"session": True,
+                           "request": {"leases": [_lease(receipt="x" * 40)]}}),
+        "wrong_claim_id": ("a claim id that is not the job's current claim is not extended",
+                           {"session": True,
+                            "request": {"leases": [_lease(claim_id="not-the-claim")]}}),
+        "unknown_job": ("a job id the store does not hold: the same quiet false",
+                        {"session": True, "request": {"leases": [_lease(job_id="ghost")]}}),
+        "no_leases": ("a heartbeat with no leases is a plain liveness report",
+                      {"session": True, "request": {}}),
+        "truncated": ("65 leases: the first 64 are answered, the rest ignored and "
+                      "leases_truncated is true",
+                      {"session": True, "request": {"leases": [_lease()] + [
+                          _lease(job_id=f"ghost-{i}") for i in range(1, 65)]}}),
+        "lease_cap_exceeded": ("a lease past BLASTBOX_NODE_LEASE_MAX_S (default 21600 s) "
+                               "from created_at is not extended",
+                               {"session": True, "created_ago_s": 25200,
+                                "request": {"leases": [_lease()]}}),
+        "no_session": ("no session header: refused before any lease is read",
+                       {"session": False, "request": {"leases": [_lease()]}}),
+    }
+
+
+def _normalise_heartbeat(body: Any) -> Any:
+    if isinstance(body, dict) and "server_time" in body:
+        assert isinstance(body["server_time"], float)
+        body = {**body, "server_time": "<SERVER_TIME>"}
+    return body
+
+
+def run_heartbeat_case(case: dict[str, Any]) -> dict[str, Any]:
+    """Drive the real route for ``case``; returns ``{status, body}`` (body normalised)."""
+    with _dp_rig() as rig:
+        rig.submit()
+        tok = rig.token("alpha")
+        got = rig.client.post("/v1/nodes/claim", json={"engine": "clamav"},
+                              headers={SESSION_HDR: tok}).json()
+        # rig.submit() stamps created_at=1.0 (1970): without this every lease would be past the
+        # hard cap measured from created_at.
+        rig.store.update("job-1", created_at=time.time() - case.get("created_ago_s", 0))
+        subst = {"<CLAIM_ID>": got["job"]["claim_id"], "<RECEIPT>": got["receipt"]}
+        body = json.loads(json.dumps(case["request"]),
+                          object_hook=lambda d: {k: subst.get(v, v) if isinstance(v, str) else v
+                                 for k, v in d.items()})
+        r = rig.client.post(HB_PATH, json=body,
+                            headers={SESSION_HDR: tok} if case["session"] else {})
+        return {"status": r.status_code, "body": _normalise_heartbeat(r.json())}
+
+
+def gen_heartbeat_lease() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for name, (why, case) in heartbeat_cases().items():
+        out[name] = {"description": why, "case": case, **run_heartbeat_case(case)}
+    return out
+
+
+def gen_transcript_lease_and_observation() -> list[dict[str, Any]]:
+    """A run that holds a lease and uploads a node-signed observation with its result."""
+    tar_ok = go_writer_tar({"metadata.json": _meta()})
+    with _dp_rig() as rig:
+        rig.submit()
+        t = _Tape(rig)
+        ch = t.call("GET", "/v1/nodes/challenge").json()["challenge"]
+        key = (rig.pki / "node-alpha.key").read_bytes()
+        sig = _b64(node_auth.sign_claim(key, ch, node_auth.SCOPE_CLAIM_NEXT, "alpha"))
+        tok = t.call("POST", "/v1/nodes/session", json={
+            "cert_pem": (rig.pki / "node-alpha.crt").read_text(),
+            "challenge": ch, "signature": sig}).json()["token"]
+        got = t.call("POST", "/v1/nodes/claim", json={"engine": "clamav"},
+                     headers={SESSION_HDR: tok}).json()
+        claim_id = got["job"]["claim_id"]
+        t.call("POST", HB_PATH, headers={SESSION_HDR: tok},
+               json={"leases": [_lease("job-1", claim_id, got["receipt"])]})
+        h = {SESSION_HDR: tok, "x-blastbox-claim-id": claim_id,
+             "x-blastbox-receipt": got["receipt"]}
+        t.call("GET", "/v1/nodes/jobs/{job_id}/input", "/v1/nodes/jobs/job-1/input", headers=h)
+        obs = node_observation.sign_observation(key, node_observation.observation_doc(
+            job_id="job-1", claim_id=claim_id, node_id="alpha", input_sha256=DP_SAMPLE_SHA,
+            output_tar_sha256=hashlib.sha256(tar_ok).hexdigest(), sandbox="nsjail",
+            worker_runtime="nsjail", started_at_ms=1, finished_at_ms=2, net=None))
+        t.call("PUT", "/v1/nodes/jobs/{job_id}/result", "/v1/nodes/jobs/job-1/result",
+               content=tar_ok, headers={
+                   **h, "x-blastbox-worker-runtime": "nsjail", "x-blastbox-started-at-ms": "1",
+                   "x-blastbox-finished-at-ms": "2",
+                   node_observation.OBSERVATION_HEADER: obs})
+        return t.steps
+
+
+def generate_v2(out: Path) -> dict[str, bytes]:
+    """The files v2 adds to v1 (the committed-once certs are read from ``out``)."""
+    files: dict[str, bytes] = {
+        "node_observation.json": _dumps(gen_node_observation(out / "node_certs")),
+        "transcripts/lease_and_observation.json": _dumps(gen_transcript_lease_and_observation()),
+    }
+    for name, doc in gen_heartbeat_lease().items():
+        files[f"heartbeat_lease/{name}.json"] = _dumps(doc)
+    return files
+
+
+def seed_v2_from_v1(out: Path) -> None:
+    """Copy v1's committed-once artifacts into a v2 dir that lacks them. v2 then evolves on its
+    own: v1 is never written."""
+    import shutil
+
+    src = version_dir("v1")
+    plan = [("node_certs", None), ("ecdsa_cross.json", None), ("renew_proof.json", None)]
+    for rel, _ in plan:
+        dst = out / rel
+        if dst.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if (src / rel).is_dir():
+            shutil.copytree(src / rel, dst)
+        else:
+            shutil.copy2(src / rel, dst)
+    for p in sorted((src / "result_tars").iterdir()):
+        if p.is_file() and not (out / "result_tars" / p.name).exists():
+            (out / "result_tars").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, out / "result_tars" / p.name)
+
+
+V2_REQUIRED_CERT_CASES = tuple(n for n, *_ in _v3_cases()) + ("receipt_signer_cert",)
+
+
+# ---------------------------------------------------------------------------
 # Verification of committed-once artifacts + sha256sums
 # ---------------------------------------------------------------------------
 def verify_committed_once(out: Path = OUT) -> list[str]:
@@ -1432,6 +1776,9 @@ def verify_committed_once(out: Path = OUT) -> list[str]:
                 got = "refused"
             if got != c["verdict"]:
                 problems.append(f"{c['name']}: node_identity says {got}, vector says {c['verdict']}")
+            elif got == "ok" and "runtimes" in c and list(ident.grants.runtimes) != c["runtimes"]:
+                problems.append(f"{c['name']}: runtimes {list(ident.grants.runtimes)} != "
+                                f"{c['runtimes']}")
             if c["admit"] is not None:
                 a = c["admit"]
                 try:
@@ -1502,11 +1849,19 @@ def _write(out: Path, rel: str, data: bytes) -> None:
 
 
 def write_all(out: Path = OUT, *, regen_certs: bool = False, regen_signed: bool = False) -> None:
+    version = out.name
+    if version == "v2":
+        if regen_certs or regen_signed:
+            raise SystemExit("v2 seeds its committed-once files from v1 and never regenerates "
+                             "them; delete conformance/v2 by hand to start over")
+        seed_v2_from_v1(out)
     certs = out / "node_certs"
     if regen_certs or not (certs / "cases.json").exists():
         for rel, data in build_node_certs().items():
             _write(certs, rel, data)
-    for rel, data in generate().items():
+    if version == "v2":
+        add_v2_node_certs(certs)        # before generate(): the observation reads these keys
+    for rel, data in generate(version, out).items():
         _write(out, rel, data)
     cross = out / "ecdsa_cross.json"
     if regen_signed or not cross.exists():
@@ -1535,7 +1890,18 @@ def write_all(out: Path = OUT, *, regen_certs: bool = False, regen_signed: bool 
 
 def check(out: Path = OUT) -> list[str]:
     problems: list[str] = []
-    for rel, data in generate().items():
+    version = out.name
+    if version == "v2":
+        try:
+            have = {c["name"] for c in json.loads(
+                (out / "node_certs" / "cases.json").read_text())["cases"]}
+        except (OSError, ValueError, KeyError) as exc:
+            return [f"v2 node_certs unreadable: {exc}"]
+        problems += [f"node_certs/cases.json lacks the v2 case {n}"
+                     for n in V2_REQUIRED_CERT_CASES if n not in have]
+        if problems:
+            return problems
+    for rel, data in generate(version, out).items():
         path = out / rel
         if not path.is_file():
             problems.append(f"missing: {rel}")
@@ -1618,21 +1984,66 @@ python scripts/gen_conformance.py --regen-signed  # new python_signed (drops go_
 """
 
 
+README_V2 = README.replace(
+    "conformance vectors v1", "conformance vectors v2", 1).replace(
+    "**A change to a shape or value means a new directory `v2/`, never an\nedit of `v1/`.**",
+    "v2 is v1 plus the files marked NEW below (every v1 file is carried over unchanged, except\n"
+    "`node_certs/cases.json`, which gains cases). **A change to a shape or value means a new\n"
+    "directory, never an edit of `v1/` or `v2/`.** The Go agent's v1 harness keeps reading\n"
+    "`conformance/v1/`.").replace(
+    "| `SHA256SUMS` | hash of every other file | |",
+    "| `node_observation.json` (NEW) | a node's signed run observation: `doc`, `canonical_hex`, "
+    "`header` (`b64url(canonical(doc)) \".\" b64url(DER ECDSA-P256-SHA256 over domain || 0x00 || "
+    "canonical(doc))`, unpadded), the `bound` run the verifier knows, and `cases` (header + bound) "
+    "with a `verdicts` map `case -> ok / bad_signature / unbound / unknown_version / malformed`; "
+    "signed by the committed test node key `v2_without_wg` with RFC 6979 deterministic ECDSA | "
+    "`node_observation.verify_observation` |\n"
+    "| `node_certs/` (v2 cases) | NEW cases: node-info v3 (`runtimes` grant; `runtimes` lists what "
+    "an accepted cert grants), its refusals, `v2_runtimes_ignored` (a v2 cert grants no runtimes), "
+    "and `receipt_signer_cert` (a receipt-signer cert is refused as a node) | `pki.node_identity` |\n"
+    "| `heartbeat_lease/*.json` (NEW) | `{description, case, status, body}`: the REAL "
+    "`POST /v1/nodes/heartbeat` for a `case` (`session`, optional `created_ago_s`, `request` with "
+    "`<CLAIM_ID>`/`<RECEIPT>` standing for the live claim); `body.server_time` is `<SERVER_TIME>` | "
+    "`register_node_claim_routes` (`heartbeat`, `_extend_lease`) |\n"
+    "| `transcripts/lease_and_observation.json` (NEW) | claim, heartbeat with a lease, input, and "
+    "a result upload carrying `x-blastbox-node-observation` (202) | the real routes |\n"
+    "| `SHA256SUMS` | hash of every other file | |").replace(
+    "python scripts/gen_conformance.py            # rewrite generated files + SHA256SUMS\n"
+    "python scripts/gen_conformance.py --check    # exit 1 on drift (CI)\n",
+    "python scripts/gen_conformance.py            # rewrite v1 and v2 (v1 is a no-op: it is frozen)\n"
+    "python scripts/gen_conformance.py --version v2   # one version only\n"
+    "python scripts/gen_conformance.py --check    # exit 1 on drift in v1 or v2 (CI)\n").replace(
+    "`node_certs/**` and `python_signed` are committed once",
+    "v2 seeds `node_certs/**`, `ecdsa_cross.json`, `renew_proof.json` and `result_tars/*.tar` from v1 "
+    "the first time it is written and never regenerates them (`--regen-*` apply to v1 only).\n"
+    "`node_certs/**` and `python_signed` are committed once")
+assert README_V2 != README
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="exit 1 if committed files drift")
+    ap.add_argument("--version", choices=VERSIONS, default=None,
+                    help="v1 or v2 (default: both)")
     ap.add_argument("--regen-certs", action="store_true")
     ap.add_argument("--regen-signed", action="store_true")
     args = ap.parse_args(argv)
+    versions = (args.version,) if args.version else VERSIONS
     if args.check:
-        problems = check()
-        if problems:
-            print("conformance vectors drifted:\n  " + "\n  ".join(problems), file=sys.stderr)
+        failed = False
+        for v in versions:
+            problems = check(version_dir(v))
+            if problems:
+                failed = True
+                print(f"conformance {v} drifted:\n  " + "\n  ".join(problems), file=sys.stderr)
+        if failed:
             return 1
-        print("conformance vectors: ok")
+        print("conformance vectors: ok (" + ", ".join(versions) + ")")
         return 0
-    write_all(regen_certs=args.regen_certs, regen_signed=args.regen_signed)
-    print(f"wrote {OUT.relative_to(ROOT)}")
+    for v in versions:
+        write_all(version_dir(v), regen_certs=args.regen_certs and v == "v1",
+                  regen_signed=args.regen_signed and v == "v1")
+        print(f"wrote {version_dir(v).relative_to(ROOT)}")
     return 0
 
 

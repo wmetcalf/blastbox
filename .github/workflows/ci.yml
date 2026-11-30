@@ -29,8 +29,9 @@ jobs:
       - name: Mypy
         run: mypy src
       - name: Conformance vectors
-        # The Go pull-worker agent consumes conformance/v1/; this fails if the committed files
-        # drift from what the Python reference generates (or the committed-once certs/signatures
+        # The Go pull-worker agent consumes conformance/v1/ (v2/ adds the node observation,
+        # lease and node-info v3 vectors); this fails if either set's committed files drift
+        # from what the Python reference generates (or the committed-once certs/signatures
         # stop verifying).
         run: python scripts/gen_conformance.py --check
       - name: Pytest
