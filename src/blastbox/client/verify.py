@@ -74,7 +74,9 @@ from blastbox.attest_wire import (
     canonical,
     is_p256_public_key,
     signature_valid,
+    spki_key_id,
 )
+from blastbox.receipt_signer import ReceiptAnchors, SignerCertRefused
 
 __all__ = [
     "ALG",
@@ -90,6 +92,7 @@ __all__ = [
     "KeyIdCollision",
     "NoReceipt",
     "PinnedKeys",
+    "ReceiptAnchors",
     "ReceiptError",
     "ReceiptMalformed",
     "ReceiptMismatch",
@@ -376,7 +379,7 @@ def load_pinned_keys(*sources: KeySource) -> PinnedKeys:
     return PinnedKeys(_load_one(src, i) for i, src in enumerate(sources))
 
 
-def _as_pinned(keys: object) -> PinnedKeys:
+def _as_pinned(keys: object, *, allow_empty: bool = False) -> PinnedKeys:
     if isinstance(keys, PinnedKeys):
         pinned = keys
     elif isinstance(keys, VerifyKey):
@@ -386,7 +389,7 @@ def _as_pinned(keys: object) -> PinnedKeys:
                         "iterable of VerifyKey")
     else:
         pinned = PinnedKeys(keys)
-    if not pinned:
+    if not pinned and not allow_empty:
         raise VerifyKeyRefused("no keys pinned: nothing can be verified")
     return pinned
 
@@ -1033,10 +1036,28 @@ def _check_metadata(signed_sha256: str, held_sha256: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _anchored_signer(anchors: ReceiptAnchors, doc: Mapping[str, object],
+                     key_id: str) -> tuple[Any, str]:
+    """The signer key and anchor digest for a receipt whose signer is a certificate, judged at
+    the receipt's own ``issued_at_ms``. Every refusal is :class:`UnknownSigningKey`."""
+    issued = doc["issued_at_ms"]
+    try:
+        cert_der = base64.b64decode(str(doc["signer_cert"]), validate=True)
+        pub, anchor_sha = anchors.verify_signer(cert_der, at_ms=int(issued))  # type: ignore[call-overload]
+    except (SignerCertRefused, ValueError) as exc:
+        raise UnknownSigningKey(f"receipt signer certificate refused: {exc}",
+                                key_id=key_id) from exc
+    if spki_key_id(pub) != key_id:
+        raise UnknownSigningKey(f"receipt key_id {key_id} is not the key of its signer "
+                                f"certificate", key_id=key_id)
+    return pub, anchor_sha
+
+
 def verify_receipt(
     attestation_response: bytes | str | Mapping[str, object],
     *,
-    keys: PinnedKeys | VerifyKey | Iterable[VerifyKey],
+    keys: PinnedKeys | VerifyKey | Iterable[VerifyKey] = (),
+    anchors: ReceiptAnchors | None = None,
     expect_job_id: str,
     expect_input_sha256: str | None = None,
     metadata_bytes: bytes | None = None,
@@ -1065,8 +1086,16 @@ def verify_receipt(
 
     Pass ``metadata_bytes`` whenever you act on the metadata: without it the receipt says
     nothing about the payload you hold (``metadata_bound`` is then False). ``now_ms`` overrides
-    the clock (tests). Argument errors raise TypeError/ValueError/VerifyKeyRefused."""
-    pinned = _as_pinned(keys)
+    the clock (tests). Argument errors raise TypeError/ValueError/VerifyKeyRefused.
+
+    Signer lookup: (1) a PINNED ``key_id`` verifies exactly as always (``signer_cert`` is only
+    shape-checked); (2) otherwise, with ``anchors`` and a ``signer_cert``, the certificate must
+    chain to an anchor, carry only the receipt-signer EKU and have been valid at
+    ``issued_at_ms``; its key must be the receipt's ``key_id`` and must verify the signature
+    (``signer_anchor_sha256`` records the anchor); (3) otherwise :class:`UnknownSigningKey`."""
+    if anchors is not None and not isinstance(anchors, ReceiptAnchors):
+        raise TypeError("anchors must be ReceiptAnchors (see ReceiptAnchors.from_pems)")
+    pinned = _as_pinned(keys, allow_empty=anchors is not None)
     if not isinstance(expect_job_id, str) or not expect_job_id:
         raise ValueError("expect_job_id must be the non-empty job id you submitted")
     want_input = _expected_input(expect_input_sha256)
@@ -1093,15 +1122,24 @@ def verify_receipt(
     if not isinstance(key_id, str) or not _KEY_ID.fullmatch(key_id):
         raise ReceiptMalformed(f"receipt key_id is not {KEY_ID_HEX_LEN} lowercase hex digits")
     key = pinned.get(key_id)
-    if key is None:
+    signer_anchor: str | None = None
+    if key is not None:
+        doc = _check_doc(doc)
+        der = _decode_signature(sig)
+        if not signature_valid(key.public_key, doc, der):
+            raise BadSignature(f"receipt signature does not verify under pinned key {key_id}")
+        if key.key_id != key_id:  # PinnedKeys indexes by the recomputed id; belt and braces
+            raise BadSignature("pinned key index is inconsistent")
+    elif anchors is not None and isinstance(doc.get("signer_cert"), str):
+        doc = _check_doc(doc)
+        signer_pub, signer_anchor = _anchored_signer(anchors, doc, key_id)
+        der = _decode_signature(sig)
+        if not signature_valid(signer_pub, doc, der):
+            raise BadSignature(f"receipt signature does not verify under the signer "
+                               f"certificate key {key_id}")
+    else:
         raise UnknownSigningKey(f"receipt is signed by key_id {key_id}, which is not pinned "
                                 f"(pinned: {', '.join(sorted(pinned))})", key_id=key_id)
-    doc = _check_doc(doc)
-    der = _decode_signature(sig)
-    if not signature_valid(key.public_key, doc, der):
-        raise BadSignature(f"receipt signature does not verify under pinned key {key_id}")
-    if key.key_id != key_id:  # PinnedKeys indexes by the recomputed id; belt and braces
-        raise BadSignature("pinned key index is inconsistent")
 
     # --- signed; now bind it to what the caller knows -------------------------------------
     if doc["status"] != "done":
@@ -1171,6 +1209,7 @@ def verify_receipt(
         node_observed=node_observed,
         node_observation_dropped=dropped,
         signer_cert=None if doc.get("signer_cert") is None else str(doc["signer_cert"]),
+        signer_anchor_sha256=signer_anchor,
         input_bound=want_input is not None,
         metadata_bound=want_metadata is not None,
         # Nested values copied (deeply: net_filters and net_up hold lists), so the view is not
@@ -1523,7 +1562,8 @@ def fetch_and_verify(
     base_url: str,
     job_id: str,
     *,
-    keys: PinnedKeys | VerifyKey | Iterable[VerifyKey],
+    keys: PinnedKeys | VerifyKey | Iterable[VerifyKey] = (),
+    anchors: ReceiptAnchors | None = None,
     expect_input_sha256: str | None = None,
     expect_engine: str | None = None,
     max_age: float | timedelta | None = None,
@@ -1550,7 +1590,9 @@ def fetch_and_verify(
     argument -- including a ``base_url``, ``token`` or ``timeout`` (at most
     :data:`MAX_TIMEOUT_S`) that a request could not carry -- is a TypeError/ValueError before
     any request, never a retryable FetchError."""
-    pinned = _as_pinned(keys)
+    if anchors is not None and not isinstance(anchors, ReceiptAnchors):
+        raise TypeError("anchors must be ReceiptAnchors (see ReceiptAnchors.from_pems)")
+    pinned = _as_pinned(keys, allow_empty=anchors is not None)
     # Every argument is checked BEFORE the first request, so a typo is a TypeError/ValueError
     # up front, never a fetch followed by a late argument error.
     _expected_input(expect_input_sha256)
@@ -1594,7 +1636,7 @@ def fetch_and_verify(
     # signature, job/input/engine/age bindings -- is settled BEFORE the metadata is fetched: an
     # unusable receipt never costs a metadata download, and a tombstone is NoReceipt however
     # the metadata route would have answered.
-    receipt = verify_receipt(receipt_body, keys=pinned, expect_job_id=job_id,
+    receipt = verify_receipt(receipt_body, keys=pinned, anchors=anchors, expect_job_id=job_id,
                              expect_input_sha256=expect_input_sha256,
                              expect_engine=expect_engine, max_age=max_age)
 
