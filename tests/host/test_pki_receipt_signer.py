@@ -174,6 +174,9 @@ def test_node_identity_refuses_dual_eku(ca, key):
             .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
             .add_extension(x509.ExtendedKeyUsage(
                 [pki.OID_NODE_AUTH, OID_RECEIPT_SIGNER]), critical=True)
+            .add_extension(x509.UnrecognizedExtension(
+                pki.OID_NODE_INFO, pki._node_info_bytes("n1", None, pki.NodeGrants())),
+                critical=False)
             .sign(ca._key, hashes.SHA256()))
     with pytest.raises(ValueError, match="receipt-signer"):
         pki.node_identity(ca, cert.public_bytes(serialization.Encoding.PEM))
@@ -209,3 +212,43 @@ def test_cli_receipt_signer_renewed_even_if_sign_pending_fails(tmp_path, key, ca
     assert main(["pki", "--dir", str(d), "renew-pending", "--receipt-signer", str(p)]) == 1
     assert f"receipt-signer {p}: renewed" in capsys.readouterr().out
     assert p.read_bytes() != before
+
+
+def _der_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def test_renew_duplicate_extension_is_valueerror(ca, key, tmp_path):
+    import datetime
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+    now = datetime.datetime.now(datetime.timezone.utc)
+    dummy = x509.ObjectIdentifier("2.5.29.99")     # same encoded length as EKU 2.5.29.37
+    cert = (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "s")]))
+            .issuer_name(x509.load_pem_x509_certificate(ca.cert_pem).subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.ExtendedKeyUsage([OID_RECEIPT_SIGNER]), critical=True)
+            .add_extension(x509.UnrecognizedExtension(dummy, b"\x04\x00"), critical=False)
+            .sign(ca._key, hashes.SHA256()))
+    raw = cert.public_bytes(serialization.Encoding.DER)
+    needle = bytes.fromhex("0603551d63")
+    assert raw.count(needle) == 1
+    patched = raw.replace(needle, bytes.fromhex("0603551d25"))
+    tbs = x509.load_der_x509_certificate(patched).tbs_certificate_bytes
+    sig = ca._key.sign(tbs, ec.ECDSA(hashes.SHA256()))
+    bitstr = b"\x03" + _der_len(len(sig) + 1) + b"\x00" + sig
+    sigalg = bytes.fromhex("300a06082a8648ce3d040302")
+    body = tbs + sigalg + bitstr
+    final = b"\x30" + _der_len(len(body)) + body
+    p = tmp_path / "dup.crt"
+    p.write_bytes(x509.load_der_x509_certificate(final).public_bytes(
+        serialization.Encoding.PEM))
+    with pytest.raises(x509.DuplicateExtension):
+        x509.load_der_x509_certificate(final).extensions   # the fixture really is duplicate
+    with pytest.raises(ValueError):
+        renew_receipt_signer(ca, p)

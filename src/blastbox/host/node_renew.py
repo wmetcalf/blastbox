@@ -450,7 +450,7 @@ def renew_receipt_signer(ca: CertAuthority, cert_path: Path, *, days: int = 7,
         eku_ext = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
     except x509.ExtensionNotFound:
         eku_ext = None
-    except (UnsupportedAlgorithm, ValueError) as exc:   # incl. DuplicateExtension
+    except (UnsupportedAlgorithm, ValueError, x509.DuplicateExtension) as exc:
         raise ValueError(f"{cert_path}: unsupported or malformed certificate: {exc}") from exc
     if not isinstance(ca_pub, ec.EllipticCurvePublicKey) or algo is None:
         raise ValueError(f"{cert_path}: cannot verify against this CA")
