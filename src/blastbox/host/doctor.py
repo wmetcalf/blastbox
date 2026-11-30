@@ -667,3 +667,81 @@ def fleet_report(
         "ok": not verdict(containers, artifacts),
     }
 
+
+# -- pull node ---------------------------------------------------------------------------------
+#: A node cert renews at half its lifetime (`NodeRenewer`); with less than this fraction left
+#: the hourly renewal has been failing for a long time.
+PULL_CERT_LOW_FRACTION = 0.25
+
+
+@dataclass
+class PullNodeReport:
+    """`check_pull_node`: a pull node's identity, link and claim persistence."""
+
+    cert_days_left: float | None
+    challenge_ok: bool
+    claims_dir_writable: bool
+    problems: list[str]
+
+
+def _claims_dir_writable(d: Path) -> bool:
+    """Can this process create a claim file in *d*? Probes with a temp file it removes, in the
+    store's own temp namespace (the claim loader skips it). A missing dir is judged by its
+    nearest existing ancestor and is NOT created here (doctor may run as another user)."""
+    import os
+    import tempfile
+
+    from blastbox.host.jobs.http_store import _CLAIM_TMP_PREFIX
+
+    try:
+        if d.is_dir():
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=_CLAIM_TMP_PREFIX, suffix=".doctor")
+            os.close(fd)
+            os.unlink(tmp)
+            return True
+        anc = d
+        while not anc.exists():
+            if anc.parent == anc:
+                return False
+            anc = anc.parent
+        return anc.is_dir() and os.access(anc, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def check_pull_node(store: object, *, now: float | None = None) -> PullNodeReport:
+    """The ``pull_node`` check: cert days left, the ingress challenge reachable, the claims
+    dir writable. *store* is the node's `HttpJobStore`. Never raises."""
+    import time
+
+    from cryptography import x509
+
+    problems: list[str] = []
+    t = time.time() if now is None else now
+    days_left: float | None = None
+    cert_path = Path(getattr(store, "cert_path"))
+    try:
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        nb = cert.not_valid_before_utc.timestamp()
+        na = cert.not_valid_after_utc.timestamp()
+        days_left = (na - t) / 86400.0
+        if t >= na:
+            problems.append(f"node certificate {cert_path} has EXPIRED; re-enrol this node "
+                            "(`blastbox pki issue-node`), it cannot renew")
+        elif na > nb and (na - t) < PULL_CERT_LOW_FRACTION * (na - nb):
+            problems.append(f"node certificate {cert_path} has {days_left:.1f} day(s) left and "
+                            "has not renewed (renewal starts at half its lifetime)")
+    except (OSError, ValueError) as exc:
+        problems.append(f"node certificate {cert_path} is unreadable ({type(exc).__name__})")
+    status = store.challenge_status()  # type: ignore[attr-defined]
+    challenge_ok = status == 200
+    if not challenge_ok:
+        problems.append("the ingress /v1/nodes/challenge is not reachable"
+                        + (f" (HTTP {status})" if status else ""))
+    claims_dir = getattr(store, "claims_dir", None)
+    writable = claims_dir is None or _claims_dir_writable(Path(claims_dir))
+    if not writable:
+        problems.append(f"the claims dir {claims_dir} is not writable: a restart could not "
+                        "settle this node's claims")
+    return PullNodeReport(cert_days_left=days_left, challenge_ok=challenge_ok,
+                          claims_dir_writable=writable, problems=problems)

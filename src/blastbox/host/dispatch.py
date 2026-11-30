@@ -653,6 +653,9 @@ class Dispatcher:
         #: (job_id, claim_id) of pull claims marked sandboxed by THIS process and still in
         #: flight: decides fail (it ran) vs release (it did not) when a dispatch raises.
         self._pull_sandboxed: set[tuple[str, str | None]] = set()
+        #: PULL MODE: restart orphans (job_id -> PersistedClaim) whose settle write did not
+        #: land at startup; maintenance retries them (`pull_node.retry_orphaned_claims`).
+        self._pull_orphans: dict[str, Any] = {}
         #: PULL MODE: job_id -> (pre-GO network attempts, guest refused) as THIS node saw them.
         #: A finalizer-only ingress refuses those counters from a node, so they cannot ride the
         #: row; remembered here they keep the per-job base conviction to one and the lifetime
@@ -1093,70 +1096,84 @@ class Dispatcher:
         concurrent worker is one more in-flight detonation, so size
         ``BLASTBOX_WORKER_MEMORY * concurrency`` to the host's RAM.
         """
-        # BEFORE the first claim, and before the concurrent fan-out -- a self-test that runs after
-        # work has been claimed is not a gate, it is a report.
-        # OUTSIDE the toggle. This is the only line naming the backend, bucket, prefix and
-        # endpoint for a file dispatcher, and the point of logging it is the side-by-side
-        # comparison with the ingress -- which logs its read target regardless. Hiding it behind
-        # BLASTBOX_CANARY=0 broke that comparison in exactly the deployments that opted out,
-        # including the documented one where the store is deliberately absent at boot.
-        _log.info("canary.blob_store %s", describe_blob_store(self._blobs))
-        # TOPOLOGY ENFORCEMENT IS NOT THE PROBE, and must not share its off switch. BLASTBOX_CANARY
-        # disables the write/read round-trip; BLASTBOX_REQUIRE_SHARED_BLOB_STORE is an explicit hard
-        # requirement, documented as failing closed at startup. Coupling them meant CANARY=0 silently
-        # dropped the requirement too, so a Postgres/Redis dispatcher on a private LocalBlobStore
-        # started happily and produced DONE jobs whose results no other machine can read -- the single
-        # worst deployment bug this fleet has had, re-enabled by an unrelated opt-out. Second thing
-        # found behind this toggle that did not belong to it; the blob-store log was the first.
-        check_store_coherence(self._job_store, self._blobs, self._job_root,
-                              require_shared=self._require_shared_blob_store)
-        if canary:
-            self.self_test(gate=True)
-            # results/ is writable; inputs are a different prefix and often a different grant.
-            check_sample_read_access(self._blobs, role="dispatcher", scratch_dir=self._job_root)
-        # ...and the half coherence cannot see: that the OTHER side of this queue writes to the
-        # same place. Also outside the toggle, for the same reason -- it is topology, not a probe.
-        #
-        # AFTER the round-trip, because this one PERSISTS. A dispatcher whose bucket is wrong used
-        # to record that bucket and only then fail its probe -- so fixing the config was not enough
-        # to restart it: the corrected process now mismatched its own predecessor's registration and
-        # needed a `blob-target reset` the operator had no reason to suspect. A target that never
-        # proved it works has no business becoming the one everyone else must match.
-        check_blob_target_agreement(self._job_store, self._blobs, role="dispatcher")
-        if max(1, int(concurrency)) > 1:
-            self._run_forever_concurrent(
-                poll_interval_s=poll_interval_s,
-                stop=stop,
-                maintenance_interval_s=maintenance_interval_s,
-                concurrency=int(concurrency),
-                canary=canary,
-                canary_interval_s=canary_interval_s,
-            )
-            return
-        last_maint = time.monotonic()
-        # OFF THE CLAIM PATH. Checked inline, the probe only ran between jobs: dispatch_once() is
-        # synchronous here, so a single detonation up to the worker timeout (300s by default)
-        # delayed a 60s interval for the whole job, and a continuously busy dispatcher delayed it
-        # again every job. A configured cadence that only holds while idle is not the configured
-        # cadence. The concurrent path already has a coordinator thread for exactly this.
-        canary_stop = threading.Event()
-        canary_thread = None
-        if canary and canary_interval_s > 0:
-            def _canary_tick() -> None:
-                while not canary_stop.wait(canary_interval_s):
-                    try:
-                        self.self_test(gate=False)
-                    except Exception:  # noqa: BLE001 - advisory once serving
-                        _log.exception("canary raised; continuing to serve")
-            canary_thread = threading.Thread(target=_canary_tick, name="blastbox-canary",
-                                             daemon=True)
-            canary_thread.start()
+        # PULL MODE first of all: repair the node's key/cert pair BEFORE the first handshake,
+        # settle the previous run's orphaned claims, and start the lease heartbeat. Stopped in
+        # the finally below.
+        pull_loop = None
+        pull_store = getattr(self, "_pull_store", None)
+        if pull_store is not None:
+            from blastbox.host.pull_node import start_pull_node
+
+            pull_loop = start_pull_node(self, pull_store)
         try:
-            self._run_forever_serial(poll_interval_s, stop, maintenance_interval_s, last_maint)
+            # BEFORE the first claim, and before the concurrent fan-out -- a self-test that runs after
+            # work has been claimed is not a gate, it is a report.
+            # OUTSIDE the toggle. This is the only line naming the backend, bucket, prefix and
+            # endpoint for a file dispatcher, and the point of logging it is the side-by-side
+            # comparison with the ingress -- which logs its read target regardless. Hiding it behind
+            # BLASTBOX_CANARY=0 broke that comparison in exactly the deployments that opted out,
+            # including the documented one where the store is deliberately absent at boot.
+            _log.info("canary.blob_store %s", describe_blob_store(self._blobs))
+            # TOPOLOGY ENFORCEMENT IS NOT THE PROBE, and must not share its off switch. BLASTBOX_CANARY
+            # disables the write/read round-trip; BLASTBOX_REQUIRE_SHARED_BLOB_STORE is an explicit hard
+            # requirement, documented as failing closed at startup. Coupling them meant CANARY=0 silently
+            # dropped the requirement too, so a Postgres/Redis dispatcher on a private LocalBlobStore
+            # started happily and produced DONE jobs whose results no other machine can read -- the single
+            # worst deployment bug this fleet has had, re-enabled by an unrelated opt-out. Second thing
+            # found behind this toggle that did not belong to it; the blob-store log was the first.
+            check_store_coherence(self._job_store, self._blobs, self._job_root,
+                                  require_shared=self._require_shared_blob_store)
+            if canary:
+                self.self_test(gate=True)
+                # results/ is writable; inputs are a different prefix and often a different grant.
+                check_sample_read_access(self._blobs, role="dispatcher", scratch_dir=self._job_root)
+            # ...and the half coherence cannot see: that the OTHER side of this queue writes to the
+            # same place. Also outside the toggle, for the same reason -- it is topology, not a probe.
+            #
+            # AFTER the round-trip, because this one PERSISTS. A dispatcher whose bucket is wrong used
+            # to record that bucket and only then fail its probe -- so fixing the config was not enough
+            # to restart it: the corrected process now mismatched its own predecessor's registration and
+            # needed a `blob-target reset` the operator had no reason to suspect. A target that never
+            # proved it works has no business becoming the one everyone else must match.
+            check_blob_target_agreement(self._job_store, self._blobs, role="dispatcher")
+            if max(1, int(concurrency)) > 1:
+                self._run_forever_concurrent(
+                    poll_interval_s=poll_interval_s,
+                    stop=stop,
+                    maintenance_interval_s=maintenance_interval_s,
+                    concurrency=int(concurrency),
+                    canary=canary,
+                    canary_interval_s=canary_interval_s,
+                )
+                return
+            last_maint = time.monotonic()
+            # OFF THE CLAIM PATH. Checked inline, the probe only ran between jobs: dispatch_once() is
+            # synchronous here, so a single detonation up to the worker timeout (300s by default)
+            # delayed a 60s interval for the whole job, and a continuously busy dispatcher delayed it
+            # again every job. A configured cadence that only holds while idle is not the configured
+            # cadence. The concurrent path already has a coordinator thread for exactly this.
+            canary_stop = threading.Event()
+            canary_thread = None
+            if canary and canary_interval_s > 0:
+                def _canary_tick() -> None:
+                    while not canary_stop.wait(canary_interval_s):
+                        try:
+                            self.self_test(gate=False)
+                        except Exception:  # noqa: BLE001 - advisory once serving
+                            _log.exception("canary raised; continuing to serve")
+                canary_thread = threading.Thread(target=_canary_tick, name="blastbox-canary",
+                                                 daemon=True)
+                canary_thread.start()
+            try:
+                self._run_forever_serial(poll_interval_s, stop, maintenance_interval_s, last_maint)
+            finally:
+                canary_stop.set()
+                if canary_thread is not None:
+                    canary_thread.join(timeout=5.0)
         finally:
-            canary_stop.set()
-            if canary_thread is not None:
-                canary_thread.join(timeout=5.0)
+            if pull_loop is not None:
+                pull_loop.stop()
+                pull_loop.join(timeout=5.0)
 
     def _run_forever_serial(self, poll_interval_s: float, stop: "Callable[[], bool] | None",
                             maintenance_interval_s: float, last_maint: float) -> None:
@@ -4834,18 +4851,31 @@ class Dispatcher:
         (so output of untrusted documents doesn't accumulate on disk forever)."""
         from blastbox.host.jobs.http_store import NodeStoreUnsupported
 
-        try:
-            self.requeue_orphaned_jobs()
-        except NodeStoreUnsupported:
-            self._sweep_unsupported("requeue_orphaned_jobs")
-        except Exception:  # noqa: BLE001
-            _log.exception("requeue_orphaned_jobs failed")
-        try:
-            self._fail_stale_queued_jobs()
-        except NodeStoreUnsupported:
-            self._sweep_unsupported("the stale-queued sweep")
-        except Exception:  # noqa: BLE001
-            _log.exception("stale-queued sweep failed")
+        pull_store = getattr(self, "_pull_store", None)
+        if pull_store is not None:
+            # PULL MODE: the node cannot list the queue, so the two list()-based sweeps are
+            # replaced. Its own orphans were settled at startup (`release_orphaned_claims`);
+            # only the ones whose write did not land are retried here. A live claim is leased
+            # by the heartbeat, and one whose node died is the ingress's reclaim to settle.
+            from blastbox.host.pull_node import retry_orphaned_claims
+
+            try:
+                retry_orphaned_claims(self, pull_store)
+            except Exception:  # noqa: BLE001
+                _log.exception("restart-orphan retry failed")
+        else:
+            try:
+                self.requeue_orphaned_jobs()
+            except NodeStoreUnsupported:
+                self._sweep_unsupported("requeue_orphaned_jobs")
+            except Exception:  # noqa: BLE001
+                _log.exception("requeue_orphaned_jobs failed")
+            try:
+                self._fail_stale_queued_jobs()
+            except NodeStoreUnsupported:
+                self._sweep_unsupported("the stale-queued sweep")
+            except Exception:  # noqa: BLE001
+                _log.exception("stale-queued sweep failed")
         # BEFORE the scratch reclaim, for two reasons. (1) It is cheap -- one `docker ps` and a
         # purge per confirmed-gone orphan -- while the reclaim walks every tree under job_root and
         # does a store lookup per candidate; running the reclaim first head-of-line blocks the
@@ -4870,7 +4900,8 @@ class Dispatcher:
             self._reap_stale_scratch()
         except Exception:  # noqa: BLE001
             _log.exception("scratch reclaim failed")
-        if self._job_retention_seconds > 0:
+        # PULL MODE: retention is list()-based too, and runs on the ingress (where the queue is).
+        if self._job_retention_seconds > 0 and pull_store is None:
             try:
                 from blastbox.host.jobs.retention import JobRetentionSweeper
 

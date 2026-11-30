@@ -812,6 +812,16 @@ class HttpJobStore:
         redirects, the private CA), re-handshaking once on 401 like every node call."""
         return self._call(method, path, json=json)
 
+    def challenge_status(self) -> int:
+        """The HTTP status of ``GET /v1/nodes/challenge`` -- unauthenticated, so it opens no
+        session -- or 0 when the request did not complete. 200: the ingress is reachable and
+        issues node challenges. For `blastbox doctor`."""
+        try:
+            status, body = self._transport("GET", "/v1/nodes/challenge")
+        except Exception:  # noqa: BLE001 - "could not reach it" is the answer
+            return 0
+        return status if status != 200 or isinstance(body, dict) else 0
+
     @contextlib.contextmanager
     def identity_swap(self) -> Iterator[None]:
         """Hold the session lock while the key/cert files are replaced, then drop the token.

@@ -922,6 +922,24 @@ def _node_finalizer_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def _warn_unused_attest_key(store: object) -> bool:
+    """Warn when ``BLASTBOX_ATTEST_KEY`` is set on a PULL-mode dispatcher. True if warned.
+
+    A pull node never signs a receipt: the ingress's node-finalizer does. The key is unused
+    there, and a node holding one it does not need is one more host that can leak it.
+    """
+    from blastbox.host.jobs.http_store import HttpJobStore
+
+    if not isinstance(store, HttpJobStore) or not (
+            os.environ.get("BLASTBOX_ATTEST_KEY") or "").strip():
+        return False
+    logging.getLogger("blastbox.host.cli").warning(
+        "BLASTBOX_ATTEST_KEY is set, but this dispatcher is in pull mode "
+        "(BLASTBOX_DATABASE_URL=https://...): a pull node never signs receipts, the ingress's "
+        "node-finalizer does. The key is unused here; remove it from this host.")
+    return True
+
+
 def _dispatch_cmd(args: argparse.Namespace) -> int:
     from blastbox.host.dispatch import Dispatcher
     from blastbox.host.jobs.factory import build_job_store_from_env
@@ -941,6 +959,7 @@ def _dispatch_cmd(args: argparse.Namespace) -> int:
     limits = Limits.from_env()
     job_root = Path(os.environ.get("BLASTBOX_JOB_ROOT", "/var/lib/blastbox/jobs"))
     store = build_job_store_from_env()
+    _warn_unused_attest_key(store)
 
     # Opt-in warm pool (BLASTBOX_POOL_RUNTIME; default "none" → cold path only).
     from blastbox.host.pool_config import build_warm_pool
@@ -3372,6 +3391,31 @@ def _preflight_cmd(args: argparse.Namespace) -> int:
     return pf.exit_code(checks, strict=bool(args.strict), ack=set(args.ack))
 
 
+def _doctor_pull_node():  # noqa: ANN202 - PullNodeReport | None
+    """The `pull_node` doctor check when this host is a pull node, else None. A store that
+    cannot even be built is reported as a problem, not raised."""
+    from urllib.parse import urlparse  # noqa: PLC0415 -- CLI-only
+
+    url = (os.environ.get("BLASTBOX_DATABASE_URL") or "").strip()
+    try:
+        scheme = urlparse(url).scheme.lower()
+    except ValueError:
+        return None
+    if scheme not in ("http", "https"):
+        return None
+    from blastbox.host.doctor import PullNodeReport, check_pull_node  # noqa: PLC0415
+    from blastbox.host.jobs.factory import build_job_store_from_env  # noqa: PLC0415
+
+    try:
+        store = build_job_store_from_env()
+    except Exception as exc:  # noqa: BLE001 - "could not look" is a problem, never OK
+        return PullNodeReport(cert_days_left=None, challenge_ok=False,
+                              claims_dir_writable=False,
+                              problems=[f"pull node store could not be built "
+                                        f"({type(exc).__name__}: {exc})"])
+    return check_pull_node(store)
+
+
 def _doctor_cmd(args: argparse.Namespace) -> int:
     """Report the blastbox version every running container is actually on."""
     from blastbox.host.doctor import (  # noqa: PLC0415 -- CLI-only
@@ -3405,9 +3449,17 @@ def _doctor_cmd(args: argparse.Namespace) -> int:
         allow_mixed=bool(getattr(args, "allow_mixed", False)),
         docker_error=docker_error,
     )
+    # PULL MODE (BLASTBOX_DATABASE_URL=https://...): the `pull_node` check rides along.
+    pull = _doctor_pull_node()
+    if pull is not None:
+        problems = problems + pull.problems
 
     if as_json:
         report = fleet_report(containers, artifacts)
+        if pull is not None:
+            from dataclasses import asdict as _asdict  # noqa: PLC0415 -- CLI-only
+
+            report["pull_node"] = _asdict(pull)
         report["policy"] = {"expect": args.expect,
                             "allow_mixed": bool(getattr(args, "allow_mixed", False))}
         report["problems"] = problems
@@ -3417,6 +3469,11 @@ def _doctor_cmd(args: argparse.Namespace) -> int:
             return 2       # nothing could be inspected at all, as in text mode
         return 0 if not problems else 1
 
+    if pull is not None:
+        days = "unknown" if pull.cert_days_left is None else f"{pull.cert_days_left:.1f}"
+        print(f"  pull_node: cert days left {days}, challenge "
+              f"{'reachable' if pull.challenge_ok else 'UNREACHABLE'}, claims dir "
+              f"{'writable' if pull.claims_dir_writable else 'NOT WRITABLE'}")
     if not containers and not artifacts:
         print("no running blastbox containers found")
         for p in problems:
