@@ -60,6 +60,8 @@ import stat
 import tempfile
 import threading
 import time
+import http.client
+import select
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -112,6 +114,9 @@ _MAX_STREAM_JSON = 64 * 1024
 #: A persisted claim file is a few hundred bytes; anything bigger is not one of ours.
 _MAX_CLAIM_FILE = 64 * 1024
 _CLAIM_TMP_PREFIX = ".claim-"
+_STREAM_CHUNK = 64 * 1024
+#: The default wall-clock budget for one fetch_input or one put_result, retries included.
+DEFAULT_DATA_DEADLINE_S = 900.0
 
 #: How many claims to remember. Bounds the map while keeping a settled job readable long
 #: enough for dispatch's terminal `finally` to read it back three times. A dispatcher does not
@@ -178,6 +183,9 @@ class PersistedClaim:
     claim_id: str
     receipt: str
     claimed_at: float
+    #: The claim's ``run.input``: what the control plane said the input is. None if unknown.
+    input_sha256: str | None = None
+    input_bytes: int | None = None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -192,14 +200,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class _UrllibStream:
-    def __init__(self, resp: Any) -> None:
+class _HttpClientStream:
+    """An `http.client` response read with `read1`, each read bounded by the deadline."""
+
+    def __init__(self, resp: "http.client.HTTPResponse", sock: Any,
+                 deadline: float | None, clock: Callable[[], float]) -> None:
         self._resp = resp
-        self.status: int = int(resp.getcode())
+        self._sock = sock
+        self._deadline = deadline
+        self._clock = clock
+        self.status: int = resp.status
         self.headers = resp.headers
 
     def chunks(self) -> Iterator[bytes]:
-        return iter(lambda: self._resp.read(1 << 20), b"")
+        while True:
+            _bound_socket(self._sock, self._deadline, self._clock)
+            chunk = self._resp.read1(_STREAM_CHUNK)
+            if not chunk:
+                return
+            yield chunk
+
+
+def _bound_socket(sock: Any, deadline: float | None, clock: Callable[[], float]) -> None:
+    """Clamp the next blocking socket operation to what is left of the deadline."""
+    if deadline is None or sock is None:
+        return
+    left = deadline - clock()
+    if left <= 0:
+        raise TimeoutError("deadline exceeded")
+    sock.settimeout(min(left, STREAM_TIMEOUT_S))
 
 
 class HttpJobStore:
@@ -245,7 +274,10 @@ class HttpJobStore:
             or (Path(os.environ.get("BLASTBOX_PKI_DIR", "/var/lib/blastbox/pki")
                      if env_only else self._cert_path.parent) / "ca.crt"))
         self._transport = transport or self._urllib_transport
-        self._stream_transport: StreamTransport = stream_transport or self._urllib_stream
+        self._stream_transport: StreamTransport = stream_transport or self._http_stream
+        #: job_id -> (sha256, bytes) from the claim's ``run.input``: what the control plane
+        #: SAID this job's input is, checked against what the input route then serves.
+        self._claim_inputs: dict[str, tuple[str | None, int | None]] = {}
         #: Where each held claim is persisted (``<job_id>.json``, 0600) so a restarted node
         #: can release or fail what it held. None: not persisted (embedders, tests). Created
         #: on the first claim, never at construction.
@@ -253,8 +285,9 @@ class HttpJobStore:
         #: Serialises claim-FILE writes and removals, so a release of one generation cannot
         #: delete the file a concurrent re-claim just wrote. Never held across a request.
         self._claims_io_lock = threading.Lock()
-        #: put_result's back-off sleep; a seam so tests need not wait.
+        #: put_result's back-off sleep and the data-plane deadline clock; seams for tests.
         self._sleep: Callable[[float], None] = time.sleep
+        self._clock: Callable[[], float] = time.monotonic
         # ONE lock over the session, because a dispatcher claims from several threads and
         # an unsynchronised renew would have each of them open its own session -- N
         # handshakes per expiry instead of one, and a thundering herd every 10 minutes.
@@ -302,35 +335,96 @@ class HttpJobStore:
         """
         handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
         if url.lower().startswith("https://"):
-            from blastbox.tls import client_ssl_context
-
-            # The CA is REQUIRED for https, never the system trust store: this link
-            # authenticates a control plane issued by our own private CA, and falling back
-            # to public roots would trust any valid certificate on the internet for it.
-            if not self._ca_path.exists():
-                raise ValueError(
-                    f"control-plane CA {self._ca_path} not found; copy ca.crt from the "
-                    "issuing host (the PUBLIC half only) or set BLASTBOX_NODE_CA")
-            handlers.append(urllib.request.HTTPSHandler(
-                context=client_ssl_context(str(self._ca_path))))
+            handlers.append(urllib.request.HTTPSHandler(context=self._ssl_context()))
         return urllib.request.build_opener(*handlers)
 
+    def _ssl_context(self):  # noqa: ANN202 - ssl.SSLContext
+        """A fresh context per request, from the private CA only.
+
+        The CA is REQUIRED for https, never the system trust store: this link authenticates
+        a control plane issued by our own private CA, and falling back to public roots would
+        trust any valid certificate on the internet for it.
+        """
+        from blastbox.tls import client_ssl_context
+
+        if not self._ca_path.exists():
+            raise ValueError(
+                f"control-plane CA {self._ca_path} not found; copy ca.crt from the "
+                "issuing host (the PUBLIC half only) or set BLASTBOX_NODE_CA")
+        return client_ssl_context(str(self._ca_path))
+
     @contextlib.contextmanager
-    def _urllib_stream(self, method: str, path: str, *, headers: dict | None = None,
-                       body: "BinaryIO | None" = None,
-                       content_length: int | None = None) -> Iterator[StreamResponse]:
-        url = self._base + path
-        req = urllib.request.Request(url, data=body, method=method)
-        for k, v in (headers or {}).items():
-            req.add_header(k, v)
-        if body is not None:
-            req.add_header("content-length", str(content_length or 0))
+    def _http_stream(self, method: str, path: str, *, headers: dict | None = None,
+                     body: "BinaryIO | None" = None, content_length: int | None = None,
+                     deadline: float | None = None) -> Iterator[StreamResponse]:
+        """One streamed request on `http.client`, which never follows a redirect.
+
+        WHY NOT urllib: it sends the WHOLE body before it reads a byte of the response. The
+        ingress answers 403 (claim lost), 413 (too large) or a stored-outcome replay WITHOUT
+        reading the body, then closes -- so a multi-MB upload saw EPIPE/ECONNRESET instead of
+        the answer and retried a lost claim into ``retry``. Here the socket is polled for
+        readability between writes: once the server has spoken, sending stops and its answer
+        is read. A pipe broken by an early answer is likewise followed by `getresponse()`.
+        """
+        u = urllib.parse.urlsplit(self._base + path)
+        timeout = max(self._timeout, STREAM_TIMEOUT_S)
+        if deadline is not None:
+            left = deadline - self._clock()
+            if left <= 0:
+                raise TimeoutError("deadline exceeded")
+            timeout = min(timeout, left)
+        conn: http.client.HTTPConnection
+        if u.scheme.lower() == "https":
+            conn = http.client.HTTPSConnection(u.hostname or "", u.port, timeout=timeout,
+                                               context=self._ssl_context())
+        elif u.scheme.lower() == "http":
+            conn = http.client.HTTPConnection(u.hostname or "", u.port, timeout=timeout)
+        else:
+            raise ValueError(f"unsupported control-plane scheme {u.scheme!r}")
         try:
-            resp = self._opener(url).open(req, timeout=max(self._timeout, STREAM_TIMEOUT_S))
-        except urllib.error.HTTPError as exc:
-            resp = exc                  # a status like any other, a 3xx included
-        with contextlib.closing(resp):
-            yield _UrllibStream(resp)
+            target = u.path + (f"?{u.query}" if u.query else "")
+            conn.putrequest(method, target, skip_accept_encoding=True)
+            for k, v in (headers or {}).items():
+                conn.putheader(k, v)
+            if body is not None:
+                conn.putheader("content-length", str(content_length or 0))
+            conn.endheaders()
+            if body is not None:
+                self._send_body(conn, body, deadline)
+            _bound_socket(conn.sock, deadline, self._clock)
+            resp = conn.getresponse()
+            yield _HttpClientStream(resp, conn.sock, deadline, self._clock)
+        finally:
+            conn.close()
+
+    def _send_body(self, conn: http.client.HTTPConnection, body: BinaryIO,
+                   deadline: float | None) -> None:
+        """Send *body*, stopping early -- quietly -- the moment the server answers."""
+        sock = conn.sock
+        try:
+            while True:
+                chunk = body.read(_STREAM_CHUNK)
+                if not chunk:
+                    return
+                view = memoryview(chunk)
+                while view:
+                    wait = STREAM_TIMEOUT_S
+                    if deadline is not None:
+                        wait = deadline - self._clock()
+                        if wait <= 0:
+                            raise TimeoutError("deadline exceeded")
+                    readable, writable, _ = select.select([sock], [sock], [],
+                                                          min(wait, STREAM_TIMEOUT_S))
+                    if readable:
+                        return          # an early answer (or a close): go read it
+                    if not writable:
+                        continue        # loop re-checks the deadline
+                    sent = sock.send(view[:_STREAM_CHUNK])
+                    view = view[sent:]
+        except (BrokenPipeError, ConnectionResetError):
+            # The server stopped reading -- typically because it has already answered.
+            # getresponse() decides: a status if one arrived, an OSError (retryable) if not.
+            return
 
     # -- session -----------------------------------------------------------------
     def _handshake(self) -> str:
@@ -473,11 +567,13 @@ class HttpJobStore:
                 raise RuntimeError(
                     "control plane handed over a job with no claim id; every write would "
                     "then be refused, so the job is declined rather than started")
-            self._record_claim(job.job_id, job.claim_id, receipt)
+            self._record_claim(job.job_id, job.claim_id, receipt,
+                               run_input=_run_input(body.get("run")))
             return job
         return None
 
-    def _record_claim(self, job_id: str, claim_id: str, receipt: str) -> None:
+    def _record_claim(self, job_id: str, claim_id: str, receipt: str, *,
+                      run_input: "tuple[str | None, int | None]" = (None, None)) -> None:
         """Take ownership of a job, UNDER THE LOCK.
 
         The lock is not about the two statements agreeing with each other. `_evict_locked`
@@ -505,8 +601,9 @@ class HttpJobStore:
             # claims. Position describes the claim, exactly as membership does.
             self._claims.pop(job_id, None)
             self._claims[job_id] = (claim_id, receipt)
+            self._claim_inputs[job_id] = run_input
         # OUTSIDE the session lock (file I/O), under the claim-file lock.
-        self._persist_claim(job_id, claim_id, receipt)
+        self._persist_claim(job_id, claim_id, receipt, run_input=run_input)
 
     def get(self, job_id: str) -> "Job | None":
         """The job, if this node can prove it holds it. Otherwise RAISE -- never None.
@@ -624,6 +721,7 @@ class HttpJobStore:
                              "claims tracked); its terminal write will be refused", victim,
                              _MAX_TRACKED_CLAIMS)
             self._claims.pop(victim, None)
+            self._claim_inputs.pop(victim, None)
             self._settled.discard(victim)
 
     def update_if_status(self, job_id: str, expect_status: "JobStatus", *,
@@ -699,7 +797,8 @@ class HttpJobStore:
 
     @contextlib.contextmanager
     def _stream_call(self, method: str, path: str, *, headers: dict[str, str],
-                     body_path: "Path | None" = None) -> Iterator[StreamResponse]:
+                     body_path: "Path | None" = None,
+                     deadline: float | None = None) -> Iterator[StreamResponse]:
         """A streamed request with the session header, re-handshaking ONCE on 401 (as `_call`).
 
         The body is re-opened for the retry: a file half-sent on the first attempt cannot be
@@ -718,7 +817,8 @@ class HttpJobStore:
                         raise ValueError(f"{body_path} is not a regular file")
                     length = st.st_size
                 resp = stack.enter_context(self._stream_transport(
-                    method, path, headers=h, body=body, content_length=length))
+                    method, path, headers=h, body=body, content_length=length,
+                    deadline=deadline))
                 if resp.status == 401 and attempt == 0:
                     with self._lock:
                         self._token = None
@@ -726,27 +826,33 @@ class HttpJobStore:
                 yield resp
                 return
 
-    def fetch_input(self, job_id: str, dest: Path, *, max_bytes: int) -> str:
+    def fetch_input(self, job_id: str, dest: Path, *, max_bytes: int,
+                    deadline_s: float = DEFAULT_DATA_DEADLINE_S) -> str:
         """Stream this job's input to *dest* and return its sha256.
 
         Every failure is a :class:`BlobFetchError`, so dispatch's bounded release applies
         exactly as it does to a blob store. The body is refused when it is longer than
-        `Content-Length` or *max_bytes*, shorter than `Content-Length`, or does not hash to
-        the `x-blastbox-input-sha256` header; a redirect is never followed. *dest* appears
-        only complete (written beside it, fsynced, renamed into place) and mode 0600.
+        `Content-Length` or *max_bytes*, shorter than `Content-Length`, does not hash to the
+        `x-blastbox-input-sha256` header, or disagrees with the sha256/byte count the CLAIM
+        named (``run.input``, as the Go agent checks) -- the header alone is the same response
+        vouching for itself. A redirect is never followed, and the whole fetch is bounded by
+        *deadline_s* of wall clock, so a trickling server cannot hold it forever.
+
+        *dest* is created exclusively: an existing file is refused, never replaced. It
+        appears only complete (written beside it, fsynced, hard-linked into place) and 0600.
         """
         from blastbox.host.blobs.base import BlobFetchError
 
         dest = Path(dest)
         try:
-            return self._fetch_input(job_id, dest, max_bytes)
+            return self._fetch_input(job_id, dest, max_bytes, self._clock() + deadline_s)
         except BlobFetchError:
             raise
         except Exception as exc:        # noqa: BLE001 - one failure type for the caller
             raise BlobFetchError(
                 f"input for job {job_id} could not be fetched ({type(exc).__name__})") from exc
 
-    def _fetch_input(self, job_id: str, dest: Path, max_bytes: int) -> str:
+    def _fetch_input(self, job_id: str, dest: Path, max_bytes: int, deadline: float) -> str:
         from blastbox.host.blobs.base import BlobFetchError, BlobIntegrityError
 
         if not _valid_job_id(job_id):
@@ -756,9 +862,12 @@ class HttpJobStore:
         claim = self._claim_headers(job_id)
         if claim is None:
             raise BlobFetchError(f"no claim receipt held for job {job_id}")
+        claim_sha, claim_bytes = self._claim_inputs.get(job_id, (None, None))
+        if os.path.lexists(dest):
+            raise BlobFetchError(f"input destination {dest.name} already exists")
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with self._stream_call("GET", f"/v1/nodes/jobs/{job_id}/input",
-                               headers=claim) as resp:
+        with self._stream_call("GET", f"/v1/nodes/jobs/{job_id}/input", headers=claim,
+                               deadline=deadline) as resp:
             if 300 <= resp.status < 400:
                 raise BlobFetchError(
                     f"control plane answered the input route with a redirect (HTTP "
@@ -773,9 +882,14 @@ class HttpJobStore:
                 declared = int(raw_len)
                 if declared > max_bytes:
                     raise BlobFetchError(f"input larger than the {max_bytes}-byte limit")
+                if claim_bytes is not None and declared != claim_bytes:
+                    raise BlobIntegrityError(
+                        f"input length {declared} differs from the claim's {claim_bytes}")
             want = str(resp.headers.get("x-blastbox-input-sha256") or "").strip().lower()
             if not re.fullmatch(r"[0-9a-f]{64}", want):
                 raise BlobFetchError("input route sent no usable x-blastbox-input-sha256")
+            if claim_sha is not None and want != claim_sha:
+                raise BlobIntegrityError("input hash header differs from the claim")
             limit = max_bytes if declared is None else declared
             fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.",
                                        suffix=".part")
@@ -784,6 +898,8 @@ class HttpJobStore:
                 got = 0
                 with os.fdopen(fd, "wb") as f:
                     for chunk in resp.chunks():
+                        if self._clock() > deadline:
+                            raise BlobFetchError("input fetch exceeded its deadline")
                         got += len(chunk)
                         if got > limit:
                             raise BlobFetchError(
@@ -793,29 +909,47 @@ class HttpJobStore:
                         f.write(chunk)
                     if declared is not None and got != declared:
                         raise BlobFetchError("input body shorter than Content-Length")
+                    if claim_bytes is not None and got != claim_bytes:
+                        raise BlobIntegrityError(
+                            f"input length {got} differs from the claim's {claim_bytes}")
                     if h.hexdigest() != want:
                         raise BlobIntegrityError("input hash differs from the header")
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp, dest)
-            except BaseException:
+                # link, not replace: O_EXCL semantics, so a dest that appeared meanwhile is
+                # refused rather than overwritten
+                try:
+                    os.link(tmp, dest)
+                except FileExistsError:
+                    raise BlobFetchError(
+                        f"input destination {dest.name} already exists") from None
+            finally:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
-                raise
         _fsync_dir_quietly(dest.parent)
         return want
 
     def put_result(self, job_id: str, tar_path: Path, *, observation: str | None,
-                   worker_runtime: str, started_at_ms: int,
-                   finished_at_ms: int) -> PutResult:
+                   worker_runtime: str, started_at_ms: int, finished_at_ms: int,
+                   deadline_s: float = DEFAULT_DATA_DEADLINE_S) -> PutResult:
         """Upload the raw result tar for the finalizer to judge, and say what became of it.
 
-        401 re-handshakes once (as every call does). 503 -- and any 5xx, 404 from whatever
-        fronts the ingress, 408, 429, or a dropped connection -- is retried up to
-        `_PUT_RETRIES` times, sleeping for `Retry-After` capped at 30 s; when they run out the
-        answer is ``retry`` and nothing is known to be stored. 403/409 are ``lost`` at once
-        and NEVER retried: the claim is someone else's now. Any other refusal (400, 413) is
-        ``failed``: the control plane judged this result and a resend cannot change that.
+        * 200/202/422 are the stored answer: ``done`` / ``accepted`` / ``failed`` (a 422 is
+          ``failed`` whatever its body says, and never retried).
+        * 403/409 are ``lost`` at once and NEVER retried: the claim is someone else's now, so
+          its persisted file is forgotten too (for this generation only).
+        * A redirect is refused (``failed``), as is any other 4xx (400, 413): the control plane
+          judged this request and a resend cannot change that.
+        * 401 re-handshakes once (as every call does). A handshake that fails transiently
+          (RuntimeError/KeyError, or the link) is retried; one REFUSED (PermissionError: the
+          certificate) is ``failed``.
+        * 503 -- and any 5xx, 404 from whatever fronts the ingress, 408, 429, a persistent
+          401, or a dropped connection -- is retried up to `_PUT_RETRIES` times, sleeping for
+          `Retry-After` capped at 30 s.
+
+        All of it inside *deadline_s* of wall clock: checked before each retry, every sleep
+        clamped to it, and every socket operation bounded by it. When retries or time run
+        out the answer is ``retry`` and nothing is known to be stored.
         """
         if not _valid_job_id(job_id):
             raise ValueError("invalid job id")
@@ -823,8 +957,9 @@ class HttpJobStore:
             # Checked once, up front: a missing tar is our bug, not the link's, and must not
             # burn the retry budget as if it were transient.
             raise ValueError(f"result tar {tar_path} is not a regular file")
+        generation = self._claims.get(job_id)
         claim = self._claim_headers(job_id)
-        if claim is None:
+        if claim is None or generation is None:
             _log.warning("http_store: no claim receipt held for job=%s; its result cannot be "
                          "delivered", job_id)
             return PutResult("lost", "no claim receipt held")
@@ -835,41 +970,63 @@ class HttpJobStore:
         if observation is not None:
             headers["x-blastbox-node-observation"] = observation
         path = f"/v1/nodes/jobs/{job_id}/result"
+        deadline = self._clock() + deadline_s
         reason = "no attempt made"
         for attempt in range(_PUT_RETRIES + 1):
             delay = _RETRY_AFTER_DEFAULT_S
             try:
-                with self._stream_call("PUT", path, headers=headers,
-                                       body_path=Path(tar_path)) as resp:
+                with self._stream_call("PUT", path, headers=headers, body_path=Path(tar_path),
+                                       deadline=deadline) as resp:
                     code = resp.status
                     retry_after = resp.headers.get("retry-after")
                     body = _read_small_json(resp)
-            except OSError as exc:      # the link, not the answer: retryable
+            except PermissionError as exc:
+                # The control plane REFUSED this node's identity: no retry will change that.
+                return PutResult("failed", str(exc)[:200] or "identity refused")
+            except (OSError, RuntimeError, KeyError) as exc:
+                # the link or a transient handshake failure, not an answer: retryable
                 reason = f"transport error ({type(exc).__name__})"
             else:
-                expected = {200: "done", 202: "accepted", 422: "failed"}.get(code)
-                if expected is not None and body is not None and body.get("status") == expected:
-                    r = body.get("reason")
-                    return PutResult(expected,  # type: ignore[arg-type]
-                                     r if isinstance(r, str) and expected == "failed" else None)
-                if code in (403, 409):
-                    _log.warning("http_store: result for job=%s refused with HTTP %d: the "
-                                 "claim is lost", job_id, code)
-                    return PutResult("lost", f"HTTP {code}")
-                if expected is None and 400 <= code < 500 and code not in (401, 404, 408, 429):
-                    detail = body.get("detail") if body else None
-                    return PutResult("failed", f"HTTP {code}" + (
-                        f": {detail[:200]}" if isinstance(detail, str) else ""))
+                done = self._put_outcome(job_id, code, body, generation)
+                if done is not None:
+                    return done
                 reason = f"HTTP {code}"
                 delay = _retry_after_s(retry_after)
-            if attempt == _PUT_RETRIES:
+            left = deadline - self._clock()
+            if attempt == _PUT_RETRIES or left <= 0:
                 break
+            delay = min(delay, left)
             _log.info("http_store: result upload for job=%s not taken (%s); retrying in %.0fs "
                       "(%d/%d)", job_id, reason, delay, attempt + 1, _PUT_RETRIES)
             self._sleep(delay)
-        _log.warning("http_store: result upload for job=%s gave up after %d retries (%s)",
-                     job_id, _PUT_RETRIES, reason)
+            if self._clock() >= deadline:
+                break
+        _log.warning("http_store: result upload for job=%s gave up (%s)", job_id, reason)
         return PutResult("retry", reason)
+
+    def _put_outcome(self, job_id: str, code: int, body: "dict[str, Any] | None",
+                     generation: tuple[str, str]) -> "PutResult | None":
+        """The definitive outcome of one PUT answer, or None when it is worth retrying."""
+        status = body.get("status") if body else None
+        if code == 200 and status == "done":
+            return PutResult("done")
+        if code == 202 and status == "accepted":
+            return PutResult("accepted")
+        if code == 422:
+            r = body.get("reason") if body else None
+            return PutResult("failed", r if isinstance(r, str) else "HTTP 422")
+        if code in (403, 409):
+            _log.warning("http_store: result for job=%s refused with HTTP %d: the claim is "
+                         "lost", job_id, code)
+            self._forget_generation(job_id, generation)
+            return PutResult("lost", f"HTTP {code}")
+        if 300 <= code < 400:
+            return PutResult("failed", f"HTTP {code}: redirect refused")
+        if 400 <= code < 500 and code not in (401, 404, 408, 429):
+            detail = body.get("detail") if body else None
+            return PutResult("failed", f"HTTP {code}" + (
+                f": {detail[:200]}" if isinstance(detail, str) else ""))
+        return None
 
     def heartbeat(self, body: dict) -> dict:
         """POST /v1/nodes/heartbeat. *body* carries lease receipts, so it is never logged."""
@@ -880,11 +1037,14 @@ class HttpJobStore:
 
     # -- persisted claims ------------------------------------------------------------
     def _claim_file(self, job_id: str) -> "Path | None":
-        if self._claims_dir is None or not _valid_job_id(job_id):
+        # No dot-leading ids: they would be hidden files, and `.claim-*` would collide with
+        # this store's own temp-file namespace, which the loader skips.
+        if self._claims_dir is None or not _valid_job_id(job_id) or job_id.startswith("."):
             return None
         return self._claims_dir / f"{job_id}.json"
 
-    def _persist_claim(self, job_id: str, claim_id: str, receipt: str) -> None:
+    def _persist_claim(self, job_id: str, claim_id: str, receipt: str, *,
+                       run_input: "tuple[str | None, int | None]" = (None, None)) -> None:
         """Write ``<claims_dir>/<job_id>.json`` atomically, mode 0600.
 
         A failure is LOGGED, not raised: the job is already ours on the control plane, and
@@ -899,7 +1059,8 @@ class HttpJobStore:
                          job_id[:64])
             return
         doc = {"job_id": job_id, "claim_id": claim_id, "receipt": receipt,
-               "claimed_at": time.time()}
+               "claimed_at": time.time(),
+               "input": {"sha256": run_input[0], "bytes": run_input[1]}}
         with self._claims_io_lock:
             if self._claims.get(job_id) != (claim_id, receipt):
                 return                  # superseded by a newer claim before we got here
@@ -982,6 +1143,7 @@ class HttpJobStore:
             for pc in out:
                 if pc.job_id not in self._claims:
                     self._claims[pc.job_id] = (pc.claim_id, pc.receipt)
+                    self._claim_inputs[pc.job_id] = (pc.input_sha256, pc.input_bytes)
             self._evict_locked()
         return out
 
@@ -1139,13 +1301,28 @@ def _read_claim_file(path: Path) -> PersistedClaim:
     claimed_at = doc["claimed_at"]
     if not all(isinstance(x, str) and x for x in (job_id, claim_id, receipt)):
         raise TypeError("ids must be non-empty strings")
-    if not _valid_job_id(job_id) or path.name != f"{job_id}.json":
+    if not _valid_job_id(job_id) or job_id.startswith(".") or path.name != f"{job_id}.json":
         raise ValueError("job id does not match the file name")
     if isinstance(claimed_at, bool) or not isinstance(claimed_at, (int, float)) \
             or not math.isfinite(claimed_at):
         raise TypeError("claimed_at must be a number")
+    sha, size = _run_input({"input": doc.get("input")})
     return PersistedClaim(job_id=job_id, claim_id=claim_id, receipt=receipt,
-                          claimed_at=float(claimed_at))
+                          claimed_at=float(claimed_at), input_sha256=sha, input_bytes=size)
+
+
+def _run_input(run: Any) -> "tuple[str | None, int | None]":
+    """``(sha256, bytes)`` from a claim's ``run`` block; anything malformed is None."""
+    inp = run.get("input") if isinstance(run, dict) else None
+    if not isinstance(inp, dict):
+        return None, None
+    sha = inp.get("sha256")
+    size = inp.get("bytes")
+    sha = sha.lower() if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha) \
+        else None
+    size = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 \
+        else None
+    return sha, size
 
 
 def _node_id_from_cert(cert_pem: bytes) -> str:

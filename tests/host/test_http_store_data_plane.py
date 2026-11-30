@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import os
+import socket
 import stat
 import tarfile
 import threading
@@ -80,7 +81,7 @@ def _plane(tmp_path, fleet, *, spool=DATA, input_sha256=None, claims_dir=None) -
             return r.status_code, None
 
     @contextlib.contextmanager
-    def stream(method, path, *, headers=None, body=None, content_length=None):
+    def stream(method, path, *, headers=None, body=None, content_length=None, **_kw):
         streams.append((method, path))
         content = body.read() if body is not None else None
         with client.stream(method, path, headers=headers or {}, content=content) as r:
@@ -327,7 +328,9 @@ def test_claim_persisted_0600_and_forgotten_on_release(tmp_path, fleet):
                          transport=p.store._transport, claims_dir=claims, env_only=False)
     (pc,) = again.load_persisted_claims()
     assert pc == PersistedClaim(job_id="job-1", claim_id=job.claim_id or "",
-                                receipt=doc["receipt"], claimed_at=doc["claimed_at"])
+                                receipt=doc["receipt"], claimed_at=doc["claimed_at"],
+                                input_sha256=hashlib.sha256(DATA).hexdigest(),
+                                input_bytes=len(DATA))
     # the release goes through on the recovered receipt, and the file goes with it
     assert again.update_if_status("job-1", JobStatus.RUNNING, expect_claim_id=job.claim_id,
                                   status=JobStatus.QUEUED, claim_id=None) is True
@@ -437,3 +440,334 @@ def test_receipt_never_logged(tmp_path, fleet, caplog, monkeypatch):
     assert receipt not in text
     assert token not in text
     assert "file-not-dir" in text or "job-2" in text, "the persistence failure was silent"
+
+
+# ---------------------------------------------------------------- real sockets (review fixes)
+
+class RawServer:
+    """A real TCP server answering each request with *handler(conn, head)*. `head` is the
+    request line and headers only: the body is NEVER read unless the handler reads it."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.paths: list[str] = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self._t = threading.Thread(target=self._loop, daemon=True)
+        self._t.start()
+
+    @property
+    def base(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def _loop(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+
+    def _one(self, conn):
+        with conn:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                got = conn.recv(4096)
+                if not got:
+                    return
+                head += got
+            line = head.split(b"\r\n", 1)[0].decode()
+            self.paths.append(line.split(" ")[1])
+            self.handler(conn, line)
+
+    def close(self):
+        self.sock.close()
+
+
+def _respond(conn, status, body=b"", headers=()):
+    hdr = [f"HTTP/1.1 {status} X", f"content-length: {len(body)}", "connection: close",
+           *headers]
+    conn.sendall(("\r\n".join(hdr) + "\r\n\r\n").encode() + body)
+
+
+def _real_store(base, fleet, tmp_path, **kw):
+    store = HttpJobStore(base, cert_path=fleet / "node-alpha.crt", env_only=False,
+                         claims_dir=tmp_path / "claims", **kw)
+    store._token, store._token_expires_at = "tok", time.time() + 600
+    store._sleep = lambda s: None
+    store._claims["job-1"] = ("cid", "rcpt")
+    return store
+
+
+@pytest.fixture
+def big_tar(tmp_path):
+    p = tmp_path / "big.tar"
+    with open(p, "wb") as f:
+        f.truncate(64 << 20)                    # 64 MiB: far past any socket buffer
+    return p
+
+
+@pytest.mark.parametrize("status,want", [(403, "lost"), (409, "lost"), (413, "failed")])
+def test_put_result_reads_an_early_answer_without_draining_the_body(
+        tmp_path, fleet, big_tar, status, want):
+    """The ingress answers 403/413 before reading the body. The node must see that answer,
+    not an EPIPE/ECONNRESET it then retries into `retry`."""
+    def handler(conn, _line):
+        _respond(conn, status, json.dumps({"detail": "nope"}).encode())
+        time.sleep(1.5)                          # hold the socket open, body unread
+
+    srv = RawServer(handler)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        t0 = time.monotonic()
+        out = _put(store, "job-1", big_tar)
+        assert out.status == want, out
+        assert srv.paths == ["/v1/nodes/jobs/job-1/result"], "retried"
+        assert time.monotonic() - t0 < 10
+    finally:
+        srv.close()
+
+
+def test_put_result_early_answer_even_when_the_server_resets(tmp_path, fleet, big_tar):
+    def handler(conn, _line):
+        _respond(conn, 403, b"{}")
+        time.sleep(0.3)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+
+    srv = RawServer(handler)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        assert _put(store, "job-1", big_tar).status == "lost"
+        assert len(srv.paths) == 1
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
+def test_put_result_redirect_refused(tmp_path, fleet, code):
+    def handler(conn, line):
+        if " /elsewhere" in line:
+            _respond(conn, 202, b'{"status":"accepted"}')
+        else:
+            _respond(conn, code, b"", ("location: /elsewhere",))
+
+    srv = RawServer(handler)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        out = _put(store, "job-1", _tar(tmp_path))
+        assert out.status == "failed" and "redirect" in (out.reason or "")
+        assert srv.paths == ["/v1/nodes/jobs/job-1/result"]
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("code", [307, 308])
+def test_json_post_redirect_refused(tmp_path, fleet, code):
+    def handler(conn, line):
+        _respond(conn, code, b"", ("location: /elsewhere",))
+
+    srv = RawServer(handler)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        status, _ = store._urllib_transport("POST", "/v1/nodes/jobs/job-1",
+                                            json={"receipt": "rcpt"},
+                                            headers={"x-blastbox-receipt": "rcpt"})
+        assert status == code
+        assert srv.paths == ["/v1/nodes/jobs/job-1"]
+    finally:
+        srv.close()
+
+
+def test_fetch_input_oversized_without_content_length(tmp_path, fleet):
+    body = b"x" * 100_000
+
+    def handler(conn, _line):
+        hdr = ("HTTP/1.1 200 OK\r\nconnection: close\r\nx-blastbox-input-sha256: "
+               + hashlib.sha256(body).hexdigest() + "\r\n\r\n")
+        conn.sendall(hdr.encode() + body)       # close-delimited: no Content-Length
+
+    srv = RawServer(handler)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        dest = tmp_path / "node" / "s"
+        with pytest.raises(BlobFetchError, match="limit"):
+            store.fetch_input("job-1", dest, max_bytes=50_000)
+        assert not dest.exists() and list(dest.parent.iterdir()) == []
+        # and within the limit the same close-delimited body is fine
+        assert store.fetch_input("job-1", dest, max_bytes=200_000) == hashlib.sha256(
+            body).hexdigest()
+    finally:
+        srv.close()
+
+
+def test_fetch_input_deadline_bounds_a_trickling_server(tmp_path, fleet):
+    body = b"y" * 50
+
+    def handler(conn, _line):
+        hdr = (f"HTTP/1.1 200 OK\r\ncontent-length: {len(body)}\r\nconnection: close\r\n"
+               f"x-blastbox-input-sha256: {hashlib.sha256(body).hexdigest()}\r\n\r\n")
+        conn.sendall(hdr.encode())
+        with contextlib.suppress(OSError):
+            for b in body:
+                conn.sendall(bytes([b]))
+                time.sleep(0.2)
+
+    srv = RawServer(handler)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        t0 = time.monotonic()
+        with pytest.raises(BlobFetchError):
+            store.fetch_input("job-1", tmp_path / "n" / "s", max_bytes=1 << 20,
+                              deadline_s=1.0)
+        assert time.monotonic() - t0 < 3.0
+    finally:
+        srv.close()
+
+
+def test_put_result_deadline_bounds_a_stalled_server(tmp_path, fleet):
+    def handler(conn, _line):
+        time.sleep(4)                            # never answers in time
+
+    srv = RawServer(handler)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        t0 = time.monotonic()
+        out = store.put_result("job-1", _tar(tmp_path), observation=None,
+                               worker_runtime="runc", started_at_ms=1, finished_at_ms=2,
+                               deadline_s=1.0)
+        assert out.status == "retry"
+        assert time.monotonic() - t0 < 3.0
+    finally:
+        srv.close()
+
+
+def test_put_result_deadline_clamps_retry_sleeps(tmp_path, fleet, monkeypatch):
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    monkeypatch.setattr(node_results, "fsync_dir", lambda d: (_ for _ in ()).throw(
+        OSError(5, "io")) if ".partial-" in Path(d).name else None)
+    now = {"t": 1000.0}
+    sleeps: list = []
+    p.store._clock = lambda: now["t"]
+
+    def sleep(s):
+        sleeps.append(s)
+        now["t"] += s
+
+    p.store._sleep = sleep
+    out = p.store.put_result("job-1", _tar(tmp_path), observation=None, worker_runtime="runc",
+                             started_at_ms=1, finished_at_ms=2, deadline_s=45.0)
+    assert out.status == "retry"
+    assert sleeps == [30.0, 15.0]
+
+
+# ---------------------------------------------------------------- claim-bound input
+
+def test_claim_records_the_run_input(tmp_path, fleet):
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    assert p.store._claim_inputs["job-1"] == (hashlib.sha256(DATA).hexdigest(), len(DATA))
+    doc = json.loads((tmp_path / "claims" / "job-1.json").read_text())
+    assert doc["input"] == {"sha256": hashlib.sha256(DATA).hexdigest(), "bytes": len(DATA)}
+    again = HttpJobStore("http://control-plane", cert_path=fleet / "node-alpha.crt",
+                         transport=p.store._transport, claims_dir=tmp_path / "claims",
+                         env_only=False)
+    (pc,) = again.load_persisted_claims()
+    assert (pc.input_sha256, pc.input_bytes) == (hashlib.sha256(DATA).hexdigest(), len(DATA))
+    assert again._claim_inputs["job-1"] == (pc.input_sha256, pc.input_bytes)
+
+
+def test_fetch_input_refuses_bytes_the_claim_did_not_name(tmp_path, fleet):
+    """Header and content agree with each other -- but not with what the claim said."""
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    p.store._claim_inputs["job-1"] = ("0" * 64, len(DATA))
+    dest = tmp_path / "node" / "s"
+    with pytest.raises(BlobFetchError, match="claim"):
+        p.store.fetch_input("job-1", dest, max_bytes=1 << 20)
+    assert not dest.exists()
+    p.store._claim_inputs["job-1"] = (hashlib.sha256(DATA).hexdigest(), len(DATA) + 1)
+    with pytest.raises(BlobFetchError, match="claim"):
+        p.store.fetch_input("job-1", dest, max_bytes=1 << 20)
+    assert not dest.exists()
+
+
+def test_fetch_input_refuses_an_existing_dest(tmp_path, fleet):
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    dest = tmp_path / "node" / "s"
+    dest.parent.mkdir()
+    dest.write_bytes(b"already here")
+    with pytest.raises(BlobFetchError, match="exists"):
+        p.store.fetch_input("job-1", dest, max_bytes=1 << 20)
+    assert dest.read_bytes() == b"already here"
+    assert sorted(x.name for x in dest.parent.iterdir()) == ["s"]
+
+
+# ---------------------------------------------------------------- minors
+
+def test_put_result_422_without_failed_status_is_failed(tmp_path, fleet):
+    def handler(conn, _line):
+        _respond(conn, 422, b'{"detail": [{"msg": "bad header"}]}')
+
+    srv = RawServer(handler)
+    try:
+        out = _put(_real_store(srv.base, fleet, tmp_path), "job-1", _tar(tmp_path))
+        assert out.status == "failed"
+        assert len(srv.paths) == 1
+    finally:
+        srv.close()
+
+
+def test_put_result_lost_forgets_the_claim_file(tmp_path, fleet):
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    assert (tmp_path / "claims" / "job-1.json").exists()
+    p.backing.update("job-1", claim_id="someone-else")
+    assert _put(p.store, "job-1", _tar(tmp_path)).status == "lost"
+    assert not (tmp_path / "claims" / "job-1.json").exists()
+
+
+def test_put_result_handshake_errors(tmp_path, fleet):
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    calls = {"n": 0}
+
+    def flaky_handshake():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("control plane did not issue a challenge (HTTP 502)")
+        raise PermissionError("control plane refused this node's identity (HTTP 403)")
+
+    p.store._token = None
+    p.store._handshake = flaky_handshake
+    out = _put(p.store, "job-1", _tar(tmp_path))
+    assert calls["n"] == 2, "a RuntimeError from the handshake must be retried"
+    assert out.status == "failed" and "refused" in (out.reason or "")
+
+
+def test_dot_leading_job_ids_are_never_claim_files(tmp_path, fleet):
+    store = HttpJobStore("http://cp", cert_path=fleet / "node-alpha.crt", env_only=False,
+                         transport=lambda *a, **k: (500, None), claims_dir=tmp_path / "c")
+    store._record_claim(".claim-x", "c", "r")
+    store._record_claim(".hidden", "c", "r")
+    assert not (tmp_path / "c").exists() or list((tmp_path / "c").iterdir()) == []
+
+
+def test_generation_fence_interleaving(tmp_path, fleet):
+    """G1 is released AFTER the same job was re-claimed as G2: G2's file must survive, and a
+    G1 persist landing late must not overwrite it."""
+    claims = tmp_path / "claims"
+    store = HttpJobStore("http://cp", cert_path=fleet / "node-alpha.crt", env_only=False,
+                         transport=lambda *a, **k: (500, None), claims_dir=claims)
+    store._record_claim("job-1", "c1", "r1")
+    g1 = store._claims["job-1"]
+    store._record_claim("job-1", "c2", "r2")            # the re-claim
+    store._forget_generation("job-1", g1)               # G1's release lands late
+    assert json.loads((claims / "job-1.json").read_text())["claim_id"] == "c2"
+    store._persist_claim("job-1", "c1", "r1")           # G1's persist lands late
+    assert json.loads((claims / "job-1.json").read_text())["claim_id"] == "c2"
+    store._forget_generation("job-1", store._claims["job-1"])
+    assert not (claims / "job-1.json").exists()
