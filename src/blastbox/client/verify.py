@@ -690,6 +690,7 @@ _MAX_SIGNER_CERT = 8192
 _OBSERVED_KEYS = frozenset({"sha256", "v", "sandbox", "worker_runtime", "started_at_ms",
                             "finished_at_ms"})
 _OBSERVED_VERSION = 2
+_NODE_ORG = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 _OBSERVED_STR_MAX = 64
 #: Optional, accepted ahead of the dispatchers that will sign it (none does yet).
 _CONFINEMENT_KEYS = frozenset({"mode", "available", "applied"})
@@ -787,10 +788,9 @@ def _check_node_extras(doc: Mapping[str, object]) -> None:
         raise ReceiptMalformed(f"receipt carries {present[0]} without node_id")
     if ("node_org" in doc) != ("node_anchor_sha256" in doc):
         raise ReceiptMalformed("receipt carries node_org and node_anchor_sha256 only together")
-    if "node_org" in doc and (not isinstance(doc["node_org"], str) or not doc["node_org"]
-                              or len(doc["node_org"]) > _OBSERVED_STR_MAX):
-        raise ReceiptMalformed("receipt field node_org is not a non-empty string of at most "
-                               f"{_OBSERVED_STR_MAX} characters")
+    if "node_org" in doc and not (isinstance(doc["node_org"], str)
+                                  and _NODE_ORG.fullmatch(doc["node_org"])):
+        raise ReceiptMalformed(f"receipt field node_org is not an org slug ({_NODE_ORG.pattern})")
     if "node_anchor_sha256" in doc and not (isinstance(doc["node_anchor_sha256"], str)
                                             and _HEX64.fullmatch(doc["node_anchor_sha256"])):
         raise ReceiptMalformed("receipt field node_anchor_sha256 is not 64 lowercase hex digits")

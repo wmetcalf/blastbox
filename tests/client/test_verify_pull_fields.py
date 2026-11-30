@@ -71,6 +71,12 @@ def test_node_org_without_node_id_refused(key, pinned):
         _verify(key, pinned, node_id=_DEL, node_org="acme", node_anchor_sha256=HEX)
 
 
+@pytest.mark.parametrize("bad", ["Acme", "a b", "", "-a", "a" * 64, 5])
+def test_node_org_not_a_slug_refused(key, pinned, bad):
+    with pytest.raises(v.ReceiptMalformed, match="node_org"):
+        _verify(key, pinned, node_org=bad, node_anchor_sha256=HEX)
+
+
 def test_node_org_without_anchor_refused(key, pinned):
     with pytest.raises(v.ReceiptMalformed, match="node_anchor_sha256"):
         _verify(key, pinned, node_org="acme")
@@ -158,7 +164,7 @@ def test_signer_cert_shape_accepted_under_pinned_key(key, pinned):
     assert r.signer_anchor_sha256 is None
 
 
-@pytest.mark.parametrize("bad", ["not base64!!", 5, "A" * 8193, ""])
+@pytest.mark.parametrize("bad", ["not base64!!", 5, "A" * 8196, ""])
 def test_signer_cert_not_base64_refused(key, pinned, bad):
     with pytest.raises(v.ReceiptMalformed, match="signer_cert"):
         _verify(key, pinned, signer_cert=bad)
