@@ -115,6 +115,7 @@ class SqlJobStore:
     def __init__(self, database_url: str) -> None:
         self._database_url = database_url
         self._lock = threading.RLock()
+        self._wal_ready = False  # sqlite: WAL is persistent in the file; switch once per instance
         self._driver, self._param = self._parse_url(database_url)
         self._pool = None
         self._bktree_available = False  # set once in _init_db (static per process)
@@ -169,6 +170,37 @@ class SqlJobStore:
         with self._lock, self._connect() as conn:
             yield conn
 
+    @staticmethod
+    def _is_locked_error(exc: BaseException) -> bool:
+        return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower()
+
+    def _enable_wal(self, conn) -> None:
+        """Switch the file to WAL, retrying while another process holds a lock.
+
+        The journal-mode switch needs an exclusive lock and SQLite may return BUSY for it
+        WITHOUT consulting the busy handler (e.g. while a sibling process runs its
+        CREATE/ALTER migrations at startup), so busy_timeout alone is not enough. Retry with
+        short backoff up to ``_WAL_RETRY_BUDGET_S``; after that the error propagates -- we never
+        silently run without WAL. WAL is persistent in the file, so once any connection sees
+        ``wal`` the caller skips this on later connections.
+        """
+        deadline = time.monotonic() + self._WAL_RETRY_BUDGET_S
+        delay = 0.01
+        while True:
+            try:
+                mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                if mode is not None and str(mode[0]).lower() != "wal":
+                    raise sqlite3.OperationalError(f"could not enable WAL (journal_mode={mode[0]})")
+                return
+            except sqlite3.OperationalError as exc:
+                if not self._is_locked_error(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 0.25)
+
+    _WAL_RETRY_BUDGET_S = 30.0
+    _INIT_RETRY_BUDGET_S = 30.0
+
     @contextmanager
     def _connect(self):
         if self._driver == "sqlite":
@@ -182,9 +214,16 @@ class SqlJobStore:
                 db_path = str(Path.cwd() / db_path)
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(db_path, timeout=5, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                conn.row_factory = sqlite3.Row
+                # busy_timeout FIRST so every later statement honours it.
+                conn.execute("PRAGMA busy_timeout=5000")
+                if not self._wal_ready:
+                    self._enable_wal(conn)
+                    self._wal_ready = True
+            except BaseException:
+                conn.close()
+                raise
             try:
                 yield conn
                 conn.commit()
@@ -203,6 +242,27 @@ class SqlJobStore:
                     raise
 
     def _init_db(self) -> None:
+        """Run the schema init, tolerating a concurrent initialiser on SQLite.
+
+        Two processes starting against one new file can collide on the DDL/migration locks;
+        retry the whole (idempotent) init on "locked", bounded. Postgres is untouched.
+        """
+        if self._driver != "sqlite":
+            self._init_db_once()
+            return
+        deadline = time.monotonic() + self._INIT_RETRY_BUDGET_S
+        delay = 0.02
+        while True:
+            try:
+                self._init_db_once()
+                return
+            except sqlite3.OperationalError as exc:
+                if not self._is_locked_error(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 0.5)
+
+    def _init_db_once(self) -> None:
         sql = """
         CREATE TABLE IF NOT EXISTS jobs (
             job_id            TEXT PRIMARY KEY,
