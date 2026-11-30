@@ -48,6 +48,9 @@ RETAINED_REASON = "result upload failed; tree retained"
 #: TREE is unacceptable. A pull node reads it as evidence against the worker (DB parity with
 #: a trust-gate rejection), unlike a replayed finalizer verdict.
 RESULT_REJECTED_REASON = "result rejected"
+#: The ingress's 422 when extraction failed for a reason that is NOT the tree's (an ingress
+#: bug, EACCES on its own spool, ...): a pull node scores it as its side, never the worker's.
+RESULT_UNEXTRACTED_REASON = "result could not be extracted"
 
 
 class TarRejected(ValueError):

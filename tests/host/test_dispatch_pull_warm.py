@@ -669,3 +669,30 @@ def test_a_released_claim_is_logged_quietly(tmp_path, fleet, monkeypatch, caplog
     recs = [r for r in caplog.records if r.name == "blastbox.host.dispatch"]
     assert not [r for r in recs if r.exc_info], [r.getMessage() for r in recs if r.exc_info]
     assert "failed to record outcome metrics" not in caplog.text
+
+
+def test_an_ingress_side_extraction_fault_is_not_the_workers(tmp_path, fleet, monkeypatch):
+    """Only a tree the ingress REJECTS is the worker's. An ingress bug (or EACCES on its
+    spool) while extracting a good tree is a different reason, scored as ours -> "job"."""
+    def ingress_bug(*a, **k):
+        raise RuntimeError("ingress bug")
+
+    monkeypatch.setattr(nr, "fsync_tree", ingress_bug)
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.FAILED
+    assert nr.RESULT_REJECTED_REASON not in (row.error or "")
+    assert "could not be extracted" in (row.error or "")
+    assert rig.pool.release_fault == ["job"]
+
+
+def test_an_ingress_spool_eacces_is_not_the_workers(tmp_path, fleet, monkeypatch):
+    def eacces(*a, **k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(nr, "fsync_tree", eacces)
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.FAILED
+    assert rig.pool.release_fault == ["job"]

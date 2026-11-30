@@ -2251,6 +2251,7 @@ def register_node_claim_routes(
                          x_blastbox_node_observation: str | None = Header(None)):
         import hashlib
         import shutil
+        import tarfile
         import tempfile
 
         from fastapi.responses import JSONResponse
@@ -2427,12 +2428,20 @@ def register_node_claim_routes(
                                    job_id, exc)
                         return JSONResponse({"status": "retry"}, status_code=503,
                                             headers={"Retry-After": "30"})
-                    if not isinstance(exc, (nr.TarRejected, OSError, RuntimeError, ValueError)):
-                        _log.exception("node_claim: result extraction failed job=%s", job_id)
-                    else:
+                    # RESULT_REJECTED_REASON is the node's TREE refused, and pull nodes
+                    # score it against their worker -- so only a structural verdict on the tar
+                    # gets it. Anything else (an ingress bug, EACCES on our own spool, ...)
+                    # would otherwise convict slots fleet-wide for one ingress fault.
+                    if isinstance(exc, (nr.TarRejected, tarfile.TarError,
+                                        _remote_http.RemoteOutputTooLarge,
+                                        _remote_http.RemoteOutputMalformed)):
                         _log.warning("node_claim: result refused job=%s: %s", job_id, exc)
-                    return JSONResponse({"status": "failed",
-                                         "reason": nr.RESULT_REJECTED_REASON},
+                        reason = nr.RESULT_REJECTED_REASON
+                    else:
+                        _log.error("node_claim: result extraction failed job=%s (%s)", job_id,
+                                   type(exc).__name__, exc_info=True)
+                        reason = nr.RESULT_UNEXTRACTED_REASON
+                    return JSONResponse({"status": "failed", "reason": reason},
                                         status_code=422)
                 finally:
                     if partial is not None:
