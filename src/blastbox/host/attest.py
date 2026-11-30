@@ -92,6 +92,15 @@ _log = logging.getLogger("blastbox.host.attest")
 
 ATTEST_KEY_ENV = "BLASTBOX_ATTEST_KEY"
 HOST_ID_ENV = "BLASTBOX_HOST_ID"
+#: Opt-in: sign the pull-everywhere fields (signer_cert; on a node-agent receipt also node_org,
+#: node_anchor_sha256 and node_observed). OFF by default, and while off no new key is written
+#: anywhere: every receipt is byte-identical to the previous release's. Turn it on only once
+#: every verifier that reads these receipts ACCEPTS the fields (ACCEPT before EMIT).
+EMIT_PULL_FIELDS_ENV = "BLASTBOX_RECEIPT_EMIT_PULL_FIELDS"
+#: PEM path of this host's receipt-signer certificate (``blastbox`` CA, receipt-signer EKU) for
+#: the attest key. Embedded as ``signer_cert`` only with EMIT_PULL_FIELDS_ENV on.
+ATTEST_CERT_ENV = "BLASTBOX_ATTEST_CERT"
+_TRUE = frozenset({"1", "true", "yes", "on"})
 
 #: The receipt's name in the sealed output tree and in the blob store's results prefix.
 RECEIPT_NAME = "attestation.json"
@@ -316,6 +325,146 @@ def resolve_key(value: object) -> AttestKey | None:
     raise TypeError(f"attest_key must be an AttestKey, None or FROM_ENV, not {type(value)!r}")
 
 
+def emit_pull_fields(env: Mapping[str, str] | None = None) -> bool:
+    """Whether ``BLASTBOX_RECEIPT_EMIT_PULL_FIELDS`` is on (``1|true|yes|on``). Default off."""
+    env = os.environ if env is None else env
+    return (env.get(EMIT_PULL_FIELDS_ENV) or "").strip().lower() in _TRUE
+
+
+#: The largest signer cert DER embedded: its base64 must fit the verifier's signer_cert cap.
+_MAX_SIGNER_CERT_DER = 6144
+_SIGNER_CERT_READ_MAX = 64 * 1024
+
+
+@dataclass(frozen=True)
+class _SignerCertEntry:
+    stamp: tuple[int, int, int, int]        # (st_dev, st_ino, st_mtime_ns, st_size)
+    der: bytes | None                       # None: the file holds no usable cert
+    spki: bytes | None
+    not_before_ms: int
+    not_after_ms: int
+    why: str | None                         # the refusal when der is None
+
+
+#: path -> what was parsed from it at that (dev, inode, mtime, size): re-read only on a change.
+_SIGNER_CERT_CACHE: dict[str, _SignerCertEntry] = {}
+#: path -> the last refusal logged for it, so a steady refusal is logged once, not per receipt.
+_SIGNER_CERT_LOGGED: dict[str, str] = {}
+
+
+def _spki_der(public_key: object) -> bytes:
+    return public_key.public_bytes(  # type: ignore[attr-defined]
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def _parse_signer_cert(stamp: tuple[int, int, int, int], data: bytes | None) -> _SignerCertEntry:
+    from cryptography import x509
+
+    from blastbox.receipt_signer import _ms
+
+    def refused(why: str) -> _SignerCertEntry:
+        return _SignerCertEntry(stamp, None, None, 0, 0, why)
+
+    if data is None:
+        return refused("is larger than any receipt-signer certificate")
+    try:
+        certs = x509.load_pem_x509_certificates(data)
+    except Exception:  # noqa: BLE001 - any parse failure is "no usable cert"
+        return refused("holds no readable PEM certificate")
+    if len(certs) != 1:
+        return refused("must hold exactly one certificate")
+    cert = certs[0]
+    try:
+        der = cert.public_bytes(serialization.Encoding.DER)
+        spki = _spki_der(cert.public_key())
+        nb, na = _ms(cert.not_valid_before_utc), _ms(cert.not_valid_after_utc)
+    except Exception:  # noqa: BLE001
+        return refused("holds an unsupported or malformed certificate")
+    if len(der) > _MAX_SIGNER_CERT_DER:
+        return refused("holds a certificate too large to embed")
+    return _SignerCertEntry(stamp, der, spki, nb, na, None)
+
+
+def _read_signer_cert(path: str) -> _SignerCertEntry:
+    """The cached parse of ``path``, re-read when its (dev, inode, mtime, size) moved."""
+    st = os.stat(path)
+    stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    hit = _SIGNER_CERT_CACHE.get(path)
+    if hit is not None and hit.stamp == stamp:
+        return hit
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            entry = _SignerCertEntry(stamp, None, None, 0, 0, "is not a regular file")
+        else:
+            # Stamped from the descriptor actually read, so a swap between stat and open is
+            # simply re-read on the next call.
+            stamp = (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
+            entry = _parse_signer_cert(stamp, _read_capped(fd, _SIGNER_CERT_READ_MAX))
+    finally:
+        os.close(fd)
+    _SIGNER_CERT_CACHE[path] = entry
+    return entry
+
+
+def _signer_cert_refused(path: str, why: str) -> None:
+    """Log (once per distinct refusal) why no signer_cert is embedded. Never the cert itself."""
+    if _SIGNER_CERT_LOGGED.get(path) == why:
+        return
+    _SIGNER_CERT_LOGGED[path] = why
+    _log.error("attestation: %s %s %s; receipts carry no signer_cert (verifiers that pin the "
+               "attest key still verify them)", ATTEST_CERT_ENV, path, why)
+
+
+def load_signer_cert(key: AttestKey | None,
+                     env: Mapping[str, str] | None = None) -> bytes | None:
+    """The DER of the receipt-signer cert at ``BLASTBOX_ATTEST_CERT``, or None.
+
+    DER only when the cert's public key IS ``key``'s and the cert is valid now; otherwise an
+    error is logged (the path and the reason, never the cert) and the receipt carries no
+    ``signer_cert`` -- so a verifier pinning the key still verifies it. Re-read whenever the
+    file's mtime (or inode/size) changes, so a renewed cert is picked up without a restart.
+    Never raises."""
+    env = os.environ if env is None else env
+    path = _env_value(env, ATTEST_CERT_ENV)
+    if path is None or key is None:
+        return None
+    try:
+        entry = _read_signer_cert(path)
+    except OSError as exc:
+        _signer_cert_refused(path, f"cannot be read (errno {exc.errno})")
+        return None
+    except Exception:  # noqa: BLE001 - never take a receipt down over the cert
+        _signer_cert_refused(path, "cannot be read")
+        return None
+    if entry.der is None:
+        _signer_cert_refused(path, entry.why or "holds no usable certificate")
+        return None
+    if entry.spki != _spki_der(key.private_key.public_key()):
+        _signer_cert_refused(path, f"does not match the attest key (key_id {key.key_id})")
+        return None
+    if not entry.not_before_ms <= now_ms() <= entry.not_after_ms:
+        _signer_cert_refused(path, "is not valid now (outside its validity window)")
+        return None
+    _SIGNER_CERT_LOGGED.pop(path, None)
+    return entry.der
+
+
+def _signer_cert_valid_at(der: bytes, at_ms: int) -> bool:
+    """Whether ``der`` is valid at ``at_ms`` -- the instant a verifier judges it at (the
+    receipt's issued_at_ms)."""
+    from cryptography import x509
+
+    from blastbox.receipt_signer import _ms
+
+    try:
+        cert = x509.load_der_x509_certificate(der)
+        return _ms(cert.not_valid_before_utc) <= at_ms <= _ms(cert.not_valid_after_utc)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # ---------------------------------------------------------------------------
 # The receipt
 # ---------------------------------------------------------------------------
@@ -350,6 +499,12 @@ class RunObservation:
     # Signed only beside net_policy_effective (see net_filters_record / net_up_record).
     net_filters: "Mapping[str, object] | None" = None
     net_up: "Mapping[str, object] | None" = None
+    # The node-finalizer's pull fields, set only with BLASTBOX_RECEIPT_EMIT_PULL_FIELDS on:
+    # the org that owns the node and the anchor its cert chains to (together or neither), and
+    # the node's own verified observation ({"dropped": reason} when it did not verify).
+    node_org: str | None = None
+    node_anchor_sha256: str | None = None
+    node_observed: "Mapping[str, object] | None" = None
 
 
 def net_filters_record(egress_ports: "Iterable[int] | None",
@@ -406,7 +561,8 @@ def sha256_file(path: Path) -> str:
 
 
 def build_receipt(obs: RunObservation, *, key_id: str, metadata_sha256: str,
-                  issued_at_ms: int | None = None, host: str | None = None) -> dict:
+                  issued_at_ms: int | None = None, host: str | None = None,
+                  signer_cert_der: bytes | None = None) -> dict:
     doc: dict[str, object] = {
         "v": VERSION,
         "alg": ALG,
@@ -431,6 +587,14 @@ def build_receipt(obs: RunObservation, *, key_id: str, metadata_sha256: str,
         doc["node_id"] = obs.node_id
     if obs.node_cert_sha256 is not None:
         doc["node_cert_sha256"] = obs.node_cert_sha256
+    # Pull fields: each written only when set, so a receipt without them is unchanged.
+    if obs.node_org is not None and obs.node_anchor_sha256 is not None:
+        doc["node_org"] = obs.node_org
+        doc["node_anchor_sha256"] = obs.node_anchor_sha256
+    if obs.node_observed is not None:
+        doc["node_observed"] = json.loads(canonical(obs.node_observed))     # a plain deep copy
+    if signer_cert_der is not None:
+        doc["signer_cert"] = base64.b64encode(signer_cert_der).decode("ascii")
     if obs.net_policy_effective is not None:
         doc["net_policy_effective"] = obs.net_policy_effective
         doc["net_exit"] = obs.net_exit
@@ -1001,7 +1165,8 @@ def is_tombstone(data: bytes) -> bool:
 
 
 def seal_receipt(out_dir: Path, *, key: AttestKey | None,
-                 observation: RunObservation | None, reason: str | None = None) -> dict | None:
+                 observation: RunObservation | None, reason: str | None = None,
+                 signer_cert_der: bytes | None = None) -> dict | None:
     """Replace whatever sits at ``attestation.json`` with this dispatcher's signed receipt, or,
     when it does not sign, a tombstone saying why. Returns the SIGNED body, or None when a
     tombstone was written. Call it IMMEDIATELY before uploading ``out_dir``: the metadata hash is
@@ -1014,7 +1179,10 @@ def seal_receipt(out_dir: Path, *, key: AttestKey | None,
     its envelope and write a tombstone or the withheld marker instead.
 
     ``reason`` (the tombstone's reason when ``observation`` is None) must be one of
-    TOMBSTONE_REASONS; the route reports any other with RECEIPT_TOMBSTONE_REASON."""
+    TOMBSTONE_REASONS; the route reports any other with RECEIPT_TOMBSTONE_REASON.
+
+    ``signer_cert_der`` (:func:`load_signer_cert`, flag on only) is embedded as ``signer_cert``
+    when it is valid at the receipt's own issued_at_ms -- the instant a verifier judges it."""
     out_dir = Path(out_dir)
     if key is None:
         write_tombstone(out_dir, NO_ATTEST_KEY_REASON, gate_verified=True)
@@ -1029,7 +1197,13 @@ def seal_receipt(out_dir: Path, *, key: AttestKey | None,
                    "no receipt", observation.job_id, exc)
         write_tombstone(out_dir, METADATA_NOT_REGULAR_REASON, gate_verified=True)
         return None
-    doc = build_receipt(observation, key_id=key.key_id, metadata_sha256=metadata_sha256)
+    issued = now_ms()
+    if signer_cert_der is not None and not _signer_cert_valid_at(signer_cert_der, issued):
+        _log.error("attestation: the receipt-signer certificate is not valid at job %s's "
+                   "issue time; its receipt carries no signer_cert", observation.job_id)
+        signer_cert_der = None
+    doc = build_receipt(observation, key_id=key.key_id, metadata_sha256=metadata_sha256,
+                        issued_at_ms=issued, signer_cert_der=signer_cert_der)
     body = {"attestation": doc, "signature": key.sign(doc)}
     _write_atomic(out_dir, canonical(body), gate_verified=True, metadata_sha256=metadata_sha256)
     return body
@@ -1037,7 +1211,8 @@ def seal_receipt(out_dir: Path, *, key: AttestKey | None,
 
 def seal_fresh_receipt(out_dir: Path, *, key: AttestKey | None,
                        observation: RunObservation | None, job_id: str,
-                       reason: str | None = None) -> bool:
+                       reason: str | None = None,
+                       signer_cert_der: bytes | None = None) -> bool:
     """The dispatchers' seal of a tree the trust gate has JUST validated, immediately before it
     ships. Writes our receipt or, failing that, a "signing failed" tombstone -- both with
     ``gate_verified`` so neither depends on re-reading the envelope. Never raises.
@@ -1054,7 +1229,8 @@ def seal_fresh_receipt(out_dir: Path, *, key: AttestKey | None,
     this way reuses the one path an object-store outage already takes, rather than inventing a
     third outcome (e.g. shipping with nothing at the name)."""
     try:
-        seal_receipt(out_dir, key=key, observation=observation, reason=reason)
+        seal_receipt(out_dir, key=key, observation=observation, reason=reason,
+                     signer_cert_der=signer_cert_der)
         return True
     except ReceiptMarkerUnwritten as exc:
         # Ours landed at RECEIPT_NAME (a genuine receipt, or seal_receipt's own tombstone); only
