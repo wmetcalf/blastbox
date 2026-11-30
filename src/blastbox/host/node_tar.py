@@ -63,34 +63,73 @@ def _open(name: str, flags: int, dir_fd: int | None = None) -> int:
         raise _refusal(f"cannot open {name!r} without following symlinks: {exc}", exc) from exc
 
 
-def _scan(dir_fd: int, prefix: str, found: list[str], seen: list[int],
-          max_entries: int | None) -> None:
-    """Collect relative POSIX paths of regular files below ``dir_fd``. Every descent is an
-    ``O_NOFOLLOW|O_DIRECTORY`` open relative to the parent fd, so no path is re-resolved.
-    ``seen[0]`` counts every entry (files and directories); past *max_entries* the walk stops."""
-    for name in os.listdir(dir_fd):
-        seen[0] += 1
-        if max_entries is not None and seen[0] > max_entries:
-            raise NodeTarRefused(f"result tree has more than {max_entries} entries")
-        rel = f"{prefix}/{name}" if prefix else name
-        if not rel.isascii():
-            raise NodeTarRefused(f"path is not ASCII: {rel!r}")
+#: The longest relative path a USTAR header can carry (100-byte name + 155-byte prefix).
+MAX_REL_PATH = 255
+
+
+def _scan(root_fd: int, found: list[str], max_entries: int | None) -> None:
+    """Collect relative POSIX paths of regular files below ``root_fd``.
+
+    ITERATIVE, never recursive: a worker's tree of 1,100 nested directories must be a refusal,
+    not a RecursionError. A path longer than `MAX_REL_PATH` is refused before it is descended
+    into (USTAR cannot carry it), which also bounds the depth. Every directory is reached by
+    ``O_NOFOLLOW|O_DIRECTORY`` opens component by component from the root fd (`_open_dir`), so
+    no path is re-resolved through a symlink and only one directory fd is open at a time.
+    The entry budget (files and directories) stops the walk the moment it is crossed.
+    """
+    seen = 0
+    pending: list[str] = [""]
+    while pending:
+        prefix = pending.pop()
+        dir_fd = _open_dir(root_fd, prefix)
         try:
-            mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-        except OSError as exc:
-            raise _refusal(f"cannot stat {rel}: {exc}", exc) from exc
-        if stat.S_ISLNK(mode):
-            raise NodeTarRefused(f"symlink in result tree: {rel}")
-        if stat.S_ISDIR(mode):
-            child = _open(name, _DIR_FLAGS, dir_fd)
-            try:
-                _scan(child, rel, found, seen, max_entries)
-            finally:
-                os.close(child)
-        elif stat.S_ISREG(mode):
-            found.append(rel)
-        else:
-            raise NodeTarRefused(f"not a regular file: {rel}")
+            with os.scandir(dir_fd) as it:
+                for entry in it:
+                    seen += 1
+                    if max_entries is not None and seen > max_entries:
+                        raise NodeTarRefused(
+                            f"result tree has more than {max_entries} entries")
+                    name = entry.name
+                    rel = f"{prefix}/{name}" if prefix else name
+                    if not rel.isascii():
+                        raise NodeTarRefused(f"path is not ASCII: {rel!r}")
+                    if len(rel) > MAX_REL_PATH:
+                        raise NodeTarRefused(
+                            f"path longer than {MAX_REL_PATH} bytes: {rel[:64]!r}...")
+                    try:
+                        mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                    except OSError as exc:
+                        raise _refusal(f"cannot stat {rel}: {exc}", exc) from exc
+                    if stat.S_ISLNK(mode):
+                        raise NodeTarRefused(f"symlink in result tree: {rel}")
+                    if stat.S_ISDIR(mode):
+                        pending.append(rel)
+                    elif stat.S_ISREG(mode):
+                        found.append(rel)
+                    else:
+                        raise NodeTarRefused(f"not a regular file: {rel}")
+        finally:
+            if dir_fd != root_fd:
+                os.close(dir_fd)
+
+
+def _open_dir(root_fd: int, rel: str) -> int:
+    """``rel`` (a directory) opened component by component from ``root_fd``; ``""`` is the
+    root fd itself (not a new fd)."""
+    if not rel:
+        return root_fd
+    cur, own = root_fd, False
+    try:
+        for part in rel.split("/"):
+            nxt = _open(part, _DIR_FLAGS, cur)
+            if own:
+                os.close(cur)
+            cur, own = nxt, True
+        own = False
+        return cur
+    finally:
+        if own:
+            os.close(cur)
 
 
 def _open_file(root_fd: int, rel: str) -> int:
@@ -149,7 +188,7 @@ def write_result_tar(tree: Path, out: BinaryIO, *, max_bytes: int | None = None,
     root_fd = _open(os.fspath(tree), _DIR_FLAGS)
     try:
         found: list[str] = []
-        _scan(root_fd, "", found, [0], max_entries)
+        _scan(root_fd, found, max_entries)
         copied = 0
         for rel in sorted(found, key=lambda s: s.encode("ascii")):
             with os.fdopen(_open_file(root_fd, rel), "rb") as f:

@@ -158,3 +158,81 @@ def test_an_incomplete_input_read_is_a_fetch_error(tmp_path, fleet):  # noqa: F8
     assert not (tmp_path / "in" / "sample.bin").exists()
 
 
+
+
+# -- round 3 review: a deep or over-long tree is refused, never a RecursionError -------------
+def _nest(root: Path, depth: int, name: str = "d") -> None:
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(depth):
+            os.mkdir(name, dir_fd=fd)
+            nxt = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        os.close(os.open("leaf", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+    finally:
+        os.close(fd)
+
+
+def _unnest(root: Path, depth: int, name: str = "d") -> None:
+    """Remove `_nest`'s tree without recursion (shutil.rmtree -- and so pytest's own tmp_path
+    cleanup -- recurses per level and would raise RecursionError on it)."""
+    fds = [os.open(root, os.O_RDONLY | os.O_DIRECTORY)]
+    try:
+        for _ in range(depth):
+            fds.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fds[-1]))
+        os.unlink("leaf", dir_fd=fds[-1])
+        while len(fds) > 1:
+            os.close(fds.pop())
+            os.rmdir(name, dir_fd=fds[-1])
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def test_1100_nested_directories_are_refused_not_a_recursion_error(tmp_path):
+    t = tmp_path / "out"
+    t.mkdir()
+    _nest(t, 1100)
+    try:
+        with pytest.raises(node_tar.NodeTarRefused) as ei:
+            node_tar.write_result_tar(t, io.BytesIO(), max_bytes=1 << 20, max_entries=1 << 16)
+        assert ei.value.host_io is False
+    finally:
+        _unnest(t, 1100)
+    assert not any(t.iterdir())
+
+
+def test_an_over_long_relative_path_is_refused(tmp_path):
+    t = tmp_path / "out"
+    (t / ("a" * 200)).mkdir(parents=True)
+    (t / ("a" * 200) / ("b" * 60)).write_bytes(b"x")
+    with pytest.raises(node_tar.NodeTarRefused, match="255") as ei:
+        node_tar.write_result_tar(t, io.BytesIO())
+    assert ei.value.host_io is False
+
+
+def test_the_entry_budget_stops_the_walk_early(tmp_path, monkeypatch):
+    t = _tree(tmp_path, {f"f{i:03d}": b"" for i in range(200)})
+    seen: list[int] = []
+    real = node_tar.os.scandir
+
+    class Counting:
+        def __init__(self, it):
+            self._it = it
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self._it.close()
+
+        def __iter__(self):
+            for e in self._it:
+                seen.append(1)
+                yield e
+
+    monkeypatch.setattr(node_tar.os, "scandir", lambda fd: Counting(real(fd)))
+    with pytest.raises(node_tar.NodeTarRefused, match="entries"):
+        node_tar.write_result_tar(t, io.BytesIO(), max_entries=10)
+    assert len(seen) == 11
