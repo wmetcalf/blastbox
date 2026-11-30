@@ -121,32 +121,34 @@ def test_new_claim_files_record_the_node(tmp_path, fleet):  # noqa: F811
     assert doc["node_id"] == "alpha"
 
 
-def test_legacy_claims_are_adopted_only_when_the_ingress_says_they_are_ours(
+def test_legacy_claim_files_are_logged_once_and_never_settled(
         tmp_path, fleet, caplog):  # noqa: F811
-    _two_nodes(fleet)
+    from blastbox.host.pull_node import release_orphaned_claims
+
     p = _plane(tmp_path, fleet)
     base = tmp_path / "jr" / ".node-claims"
-    # A pre-namespacing node wrote its claim straight into the base dir, with no node_id.
+    # A claim file in the un-namespaced parent dir: no node id, so nobody can tell whose.
     legacy = HttpJobStore("http://control-plane", cert_path=fleet / "node-alpha.crt",
                           transport=p.store._transport, claims_dir=base, env_only=False)
     assert legacy.claim_next(engine="clamav") is not None
-    doc = json.loads((base / "job-1.json").read_text())
-    doc.pop("node_id", None)
-    (base / "job-1.json").write_text(json.dumps(doc))
-    # beta cannot prove it: left where it is, and said
-    beta = _store(p, fleet, base, "beta")
-    with caplog.at_level(logging.WARNING):
-        beta.lock_claims_dir()
-    assert (base / "job-1.json").exists()
-    assert any("job-1.json" in r.getMessage() for r in caplog.records)
-    beta.release_claims_lock()
-    # alpha's claim, confirmed by the ingress: adopted into alpha's own dir
     alpha = _store(p, fleet, base, "alpha")
-    alpha.lock_claims_dir()
-    assert not (base / "job-1.json").exists()
-    assert (base / "alpha" / "job-1.json").exists()
-    [pc] = alpha.load_persisted_claims()
-    assert pc.job_id == "job-1"
+    log: list[str] = []
+    real = alpha._transport
+
+    def spy(method, path, **kw):
+        log.append(f"{method} {path}")
+        return real(method, path, **kw)
+
+    alpha._transport = spy  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        alpha.lock_claims_dir()
+    said = [r.getMessage() for r in caplog.records if "ignored legacy claim file" in r.getMessage()]
+    assert len(said) == 1 and "job-1.json" in said[0] and "remove them" in said[0]
+    assert (base / "job-1.json").exists()                    # left exactly where it was
+    assert not (base / "alpha" / "job-1.json").exists()
+    assert release_orphaned_claims(_dispatcher(alpha, tmp_path / "jr"), alpha) == (0, 0)
+    assert p.backing.get("job-1").status == JobStatus.RUNNING  # never settled
+    assert log == []                                         # nothing asked of the ingress
 
 
 # -- 2. the claim map stays bounded on the settlement path -----------------------------------
@@ -327,3 +329,23 @@ def test_a_pull_node_whose_ingress_is_down_refuses_to_start(tmp_path, fleet,  # 
     with pytest.raises(CanaryFailure):
         d.self_test(gate=True)
     assert d.self_test(gate=False) is False            # periodic: logged, never raised
+
+
+def test_the_periodic_pull_canary_forces_a_fresh_handshake(tmp_path, fleet):  # noqa: F811
+    p = _plane(tmp_path, fleet)
+    d = _dispatcher(p.store, tmp_path / "node")
+    sessions: list[int] = []
+    real = p.store._transport
+
+    def spy(method, path, **kw):
+        if path == "/v1/nodes/session":
+            sessions.append(1)
+        return real(method, path, **kw)
+
+    p.store._transport = spy  # type: ignore[method-assign]
+    assert d.self_test(gate=True) is True
+    assert d.self_test(gate=True) is True        # startup gate: the cached session is fine
+    assert len(sessions) == 1
+    assert d.self_test(gate=False) is True       # periodic: a NEW handshake every time
+    assert d.self_test(gate=False) is True
+    assert len(sessions) == 3

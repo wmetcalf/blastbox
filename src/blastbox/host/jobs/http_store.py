@@ -833,9 +833,15 @@ class HttpJobStore:
         redirects, the private CA), re-handshaking once on 401 like every node call."""
         return self._call(method, path, json=json)
 
-    def open_session(self) -> None:
+    def open_session(self, *, fresh: bool = False) -> None:
         """Handshake now (or keep a live session): proves the ingress accepts this node's
-        identity. Raises what the handshake raises; the token is never returned or logged."""
+        identity. ``fresh``: drop the cached token first, so the ingress re-checks the
+        certificate NOW (a cached session can outlive a revocation). Raises what the handshake
+        raises; the token is never returned or logged."""
+        if fresh:
+            with self._lock:
+                self._token = None
+                self._token_expires_at = 0.0
         self._auth()
 
     def challenge_status(self) -> int:
@@ -890,9 +896,8 @@ class HttpJobStore:
 
         Two live processes settling ONE claims dir would each treat the other's live claims as
         restart orphans and release or fail them. So the second refuses to start
-        (`ClaimsDirLocked`). Idempotent. On the first lock of a per-node dir, claims a
-        pre-namespacing node left in the parent dir are adopted when the ingress confirms they
-        are this node's (`_adopt_legacy_claims`).
+        (`ClaimsDirLocked`). Idempotent. On the first lock of a per-node dir, claim files left in
+        the un-namespaced parent dir are logged once and never settled (`_note_legacy_claims`).
         """
         if self._claims_lock_fd is not None:
             return
@@ -917,7 +922,7 @@ class HttpJobStore:
             raise
         self._claims_lock_fd = fd
         if self._claims_per_node and self._claims_root is not None:
-            self._adopt_legacy_claims(self._claims_root, d)
+            self._note_legacy_claims(self._claims_root)
 
     def release_claims_lock(self) -> None:
         """Drop the claims-dir lock (process exit does this too)."""
@@ -925,64 +930,24 @@ class HttpJobStore:
         if fd is not None:
             os.close(fd)
 
-    def _adopt_legacy_claims(self, legacy: Path, mine: Path) -> None:
-        """Move ``<legacy>/<job>.json`` files (written before the per-node namespacing, so they
-        carry no node id) into *mine* -- but ONLY those the ingress confirms are this node's
-        (`owns_claim`). A file this node cannot prove is left where it is and LOGGED by name:
-        it may be a peer's live claim, and settling that would release or fail its sample."""
+    @staticmethod
+    def _note_legacy_claims(legacy: Path) -> None:
+        """Say ONCE, at startup, that claim files sit in the un-namespaced parent dir.
+
+        They are NEVER settled: they carry no node id, so this process cannot tell its own from
+        a peer's live claims, and releasing or failing a peer's would re-detonate or lose its
+        sample. Python pull mode was never released before per-node dirs, so none should exist;
+        the ingress's reclaim bounds whatever jobs they name.
+        """
         try:
             names = sorted(e.name for e in os.scandir(legacy)
                            if e.name.endswith(".json") and not e.name.startswith("."))
         except OSError:
             return
-        nid = self.node_id
-        for name in names:
-            try:
-                pc = _read_claim_file(legacy / name)
-            except (OSError, ValueError, KeyError, TypeError):
-                _log.warning("http_store: legacy claim file %s is unreadable; left in %s",
-                             name, legacy)
-                continue
-            if pc.node_id is not None:
-                owned: "bool | None" = pc.node_id == nid
-            else:
-                owned = self.owns_claim(pc.job_id, pc.claim_id, pc.receipt)
-            if owned is not True:
-                _log.warning("http_store: legacy claim file %s cannot be shown to be node %s's; "
-                             "left in %s for an operator (its owner settles it on restart, "
-                             "else the ingress reclaims the job)", name, nid, legacy)
-                continue
-            with self._claims_io_lock:
-                if (mine / name).exists():
-                    _log.warning("http_store: legacy claim file %s also exists in %s; left",
-                                 name, mine)
-                    continue
-                try:
-                    os.replace(legacy / name, mine / name)
-                except OSError as exc:
-                    _log.warning("http_store: could not adopt legacy claim file %s (errno=%s)",
-                                 name, exc.errno)
-                    continue
-            _log.info("http_store: adopted legacy claim file %s into %s", name, mine)
-        _fsync_dir_quietly(mine)
-        _fsync_dir_quietly(legacy)
-
-    def owns_claim(self, job_id: str, claim_id: str, receipt: str) -> "bool | None":
-        """Does the ingress accept (*claim_id*, *receipt*) as THIS node's live claim on
-        *job_id*? True / False (403: not ours, or not live) / None (could not tell)."""
-        if not _valid_job_id(job_id):
-            return False
-        try:
-            status, _ = self._call("GET", f"/v1/nodes/jobs/{job_id}",
-                                   headers={"x-blastbox-claim-id": claim_id,
-                                            "x-blastbox-receipt": receipt})
-        except Exception:  # noqa: BLE001 - "could not tell"
-            return None
-        if status == 200:
-            return True
-        if status in (403, 404):
-            return False
-        return None
+        if names:
+            _log.warning("http_store: %d ignored legacy claim file(s) in %s (%s); stop all "
+                         "dispatchers on this job_root and remove them", len(names), legacy,
+                         ", ".join(names[:8]) + (" ..." if len(names) > 8 else ""))
 
     def restore_claim(self, job_id: str, generation: "tuple[str, str]") -> bool:
         """Re-track a claim whose receipt was EVICTED from the map (e.g. a pending restart

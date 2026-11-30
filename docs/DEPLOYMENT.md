@@ -946,9 +946,10 @@ A `blastbox dispatch` whose store is the ingress URL is a **pull node**: it clai
   `$BLASTBOX_JOB_ROOT/.node-claims/<node_id>`, 0700: one dir per node identity, so a cold and
   a warm dispatcher sharing a job root never settle each other's claims). Give every dispatcher
   stack its own node certificate. The dir is `flock`ed for the process lifetime; a second
-  process on the same dir refuses to start. Claim files a pre-namespacing node left in
-  `.node-claims/` are adopted only when the ingress confirms they are this node's; the rest
-  are left in place and logged. At startup the node FAILS each claim whose sample
+  process on the same dir refuses to start. Claim files found directly in `.node-claims/` (no
+  node id) are never settled: they are logged once at startup ("ignored legacy claim
+  file(s)"); stop all dispatchers on that job root and remove them. The ingress's reclaim
+  bounds the jobs they name. At startup the node FAILS each claim whose sample
   had reached a sandbox (`node restarted mid-run`) and releases the rest. A corrupt claim file
   is set aside as `.claim-corrupt-*`.
 * **Identity.** The key/cert pair is repaired before the first request; a pair that cannot be

@@ -1063,7 +1063,7 @@ class Dispatcher:
                 # result goes to it), so a blob round-trip would only gate the node on a store
                 # it does not use -- an unreachable or uncredentialed BLASTBOX_BLOB_URL must not
                 # stop it. Its data plane is the ingress: prove THAT instead.
-                _log.info("canary.ok %s", self._pull_data_plane_check(pull_store))
+                _log.info("canary.ok %s", self._pull_data_plane_check(pull_store, fresh=not gate))
                 return True
             # BEFORE the round-trip. A LocalBlobStore round-trips perfectly -- it reads back its
             # own directory -- so the write/read test cannot see the single worst deployment bug
@@ -1089,9 +1089,10 @@ class Dispatcher:
             return False
 
     @staticmethod
-    def _pull_data_plane_check(store: "HttpJobStore") -> str:
+    def _pull_data_plane_check(store: "HttpJobStore", *, fresh: bool = False) -> str:
         """PULL MODE canary: the ingress answers ``/v1/nodes/challenge`` and accepts this node's
-        handshake. Raises `CanaryFailure` naming the remedy; never logs a token."""
+        handshake. ``fresh`` (the periodic canary): a NEW handshake, not the cached session.
+        Raises `CanaryFailure` naming the remedy; never logs a token."""
         status = store.challenge_status()
         if status != 200:
             raise CanaryFailure(
@@ -1100,7 +1101,7 @@ class Dispatcher:
                 "check BLASTBOX_DATABASE_URL (the ingress URL), BLASTBOX_NODE_CA and that this "
                 "host has a route to the ingress")
         try:
-            store.open_session()
+            store.open_session(fresh=fresh)
         except Exception as exc:  # noqa: BLE001 - reported with its remedy
             raise CanaryFailure(
                 "the ingress refused this node's handshake",
