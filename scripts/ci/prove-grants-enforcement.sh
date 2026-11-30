@@ -32,7 +32,10 @@ MUTATIONS=(
   "the VM-path call site|src/blastbox/host/runtime/vm_dispatch.py|s=s.replace('        if why is not None:','        if why is not None and not True:',1)"
   "the VM tier resolution|src/blastbox/host/runtime/vm_dispatch.py|s=s.replace('        registry = self._net_policy_registry()','        return type(\"_P\", (), {\"exit_driver\": \"none\"})()   # MUTANT',1)"
   "release-not-fail (cold)|src/blastbox/host/dispatch.py|s=s.replace('                self._requeue_claimed(\n                    job, defer=True, defer_s=shared_defer,','                self._fail_job(job, \"mutant\"); return\n                self._requeue_claimed(\n                    job, defer=True, defer_s=shared_defer,',1)"
-  "release-not-fail (VM)|src/blastbox/host/runtime/vm_dispatch.py|s=s.replace('                status=JobStatus.QUEUED, claim_id=None, started_at=None,','                status=JobStatus.FAILED, claim_id=None, started_at=None,',1)"
+  # Anchored on the WHOLE grants-release call, and on a line boundary: the bare status line
+  # is also a substring of the (deeper-indented) placement release in `_claim_is_ours`, which
+  # sorts first -- the mutant silently moved there and the matrix rightly passed.
+  "release-not-fail (VM)|src/blastbox/host/runtime/vm_dispatch.py|s=s.replace('\n                status=JobStatus.QUEUED, claim_id=None, started_at=None,\n                claimable_after=time.time() + delay)','\n                status=JobStatus.FAILED, claim_id=None, started_at=None,\n                claimable_after=time.time() + delay)',1)"
   # --- the libvirt isolation control ---
   "the libvirt isolation check|src/blastbox/host/runtime/libvirt_vm.py|s=s.replace('        if forwards:\n            raise RuntimeError(','        if False:\n            raise RuntimeError(',1)"
   "the isolated default network|src/blastbox/host/runtime/libvirt_vm.py|s=s.replace('    network: str = \"bb-isolated\"','    network: str = \"default\"',1)"
