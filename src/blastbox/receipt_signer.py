@@ -29,6 +29,12 @@ _ALLOWED_HASHES = (hashes.SHA256, hashes.SHA384, hashes.SHA512)
 _EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 
 
+#: Everything a lazily-parsed certificate field can raise (DuplicateExtension and friends are
+#: plain ``Exception`` subclasses, not ``ValueError``).
+_PARSE_ERRORS = (UnsupportedAlgorithm, ValueError, TypeError, x509.DuplicateExtension,
+                 x509.UnsupportedGeneralNameType)
+
+
 class SignerCertRefused(ValueError):
     """The receipt-signer certificate is not trusted; the message says why."""
 
@@ -44,11 +50,13 @@ def _anchor_cert(der: bytes, source: str) -> x509.Certificate:
         raise ValueError(f"{source}: not a readable X.509 certificate") from exc
     try:
         akey = cert.public_key()
-        bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        exts = cert.extensions
+    except _PARSE_ERRORS as exc:
+        raise ValueError(f"{source}: unsupported or malformed certificate") from exc
+    try:
+        bc = exts.get_extension_for_class(x509.BasicConstraints).value
     except x509.ExtensionNotFound:
         bc = None
-    except (UnsupportedAlgorithm, ValueError) as exc:
-        raise ValueError(f"{source}: unsupported or malformed certificate") from exc
     if not isinstance(akey, ec.EllipticCurvePublicKey):
         raise ValueError(f"{source}: anchor key is not an EC key")
     if bc is None or not bc.ca:
@@ -67,8 +75,10 @@ class ReceiptAnchors:
 
     def __init__(self, certs: Sequence[x509.Certificate]) -> None:
         by_der: dict[bytes, x509.Certificate] = {}
-        for c in certs:
-            by_der[c.public_bytes(serialization.Encoding.DER)] = c
+        for i, c in enumerate(certs):
+            raw = c.public_bytes(serialization.Encoding.DER)
+            _anchor_cert(raw, f"anchor {i}")  # the same EC + CA checks as from_pems
+            by_der[raw] = c
         if not by_der:
             raise ValueError("no receipt anchors given")
         self._anchors = tuple(by_der.items())
@@ -111,13 +121,13 @@ class ReceiptAnchors:
             raise SignerCertRefused("signer_cert is not a readable X.509 certificate") from exc
 
         try:
+            exts = cert.extensions
             anchor_sha = self._issuer_anchor(cert)
             pub = cert.public_key()
-            exts = cert.extensions
             nb, na = cert.not_valid_before_utc, cert.not_valid_after_utc
         except SignerCertRefused:
             raise
-        except (UnsupportedAlgorithm, ValueError) as exc:
+        except _PARSE_ERRORS as exc:
             raise SignerCertRefused("signer certificate is unsupported or malformed") from exc
         if not (isinstance(pub, ec.EllipticCurvePublicKey)
                 and isinstance(pub.curve, ec.SECP256R1)):
@@ -135,6 +145,8 @@ class ReceiptAnchors:
             bc = exts.get_extension_for_class(x509.BasicConstraints).value
         except x509.ExtensionNotFound:
             bc = None
+        except _PARSE_ERRORS as exc:
+            raise SignerCertRefused("signer certificate is unsupported or malformed") from exc
         if bc is not None and bc.ca:
             raise SignerCertRefused("signer certificate is a CA certificate")
         if not _ms(nb) <= at_ms <= _ms(na):

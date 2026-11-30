@@ -322,3 +322,69 @@ def test_non_string_signer_cert_is_malformed(ca, anchors):
     with pytest.raises(v.ReceiptMalformed):
         _verify(receipt(lk, cert, signer_cert=5), anchors)
 
+
+
+def test_anchor_constructor_applies_the_same_checks(ca):
+    _, leaf = make_leaf(*ca)
+    with pytest.raises(ValueError):
+        rs.ReceiptAnchors([leaf])
+    assert len(rs.ReceiptAnchors([ca[1]])) == 1
+
+
+def _tlv(raw: bytes, i: int):
+    tag, n = raw[i], raw[i + 1]
+    if n < 0x80:
+        return tag, i + 2, n
+    k = n & 0x7F
+    return tag, i + 2 + k, int.from_bytes(raw[i + 2:i + 2 + k], "big")
+
+
+def _enc(tag: int, body: bytes) -> bytes:
+    n = len(body)
+    if n < 0x80:
+        return bytes([tag, n]) + body
+    lb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(lb)]) + lb + body
+
+
+def _children(body: bytes):
+    i = 0
+    while i < len(body):
+        _, start, n = _tlv(body, i)
+        yield body[i:start + n]
+        i = start + n
+
+
+def _with_duplicate_extension(ca_key, cert) -> x509.Certificate:
+    """Re-encode ``cert`` with its first extension repeated, and re-sign it with the CA key."""
+    raw = der(cert)
+    _, s, n = _tlv(raw, 0)
+    tbs_tlv, _, _ = list(_children(raw[s:s + n]))
+    _, ts, tn = _tlv(tbs_tlv, 0)
+    parts = list(_children(tbs_tlv[ts:ts + tn]))
+    ext_wrap = parts[-1]  # [3] EXPLICIT Extensions
+    _, ws, wn = _tlv(ext_wrap, 0)
+    _, es, en = _tlv(ext_wrap[ws:], 0)
+    exts = list(_children(ext_wrap[ws + es:ws + es + en]))
+    new_exts = _enc(0x30, b"".join(exts + [exts[0]]))
+    parts[-1] = _enc(0xA3, new_exts)
+    tbs = _enc(0x30, b"".join(parts))
+    sig_alg = list(_children(raw[s:s + n]))[1]
+    sig = ca_key.sign(tbs, ec.ECDSA(hashes.SHA256()))
+    sig_bits = _enc(0x03, b"\x00" + sig)
+    return x509.load_der_x509_certificate(_enc(0x30, tbs + sig_alg + sig_bits))
+
+
+def test_duplicate_extension_signer_cert_refused(ca, anchors):
+    lk, cert = make_leaf(*ca)
+    dup = _with_duplicate_extension(ca[0], cert)
+    with pytest.raises(x509.DuplicateExtension):
+        dup.extensions  # noqa: B018 - the fixture really is a duplicate-extension cert
+    with pytest.raises(v.UnknownSigningKey):
+        _verify(receipt(lk, dup), anchors)
+
+
+def test_duplicate_extension_anchor_is_valueerror(ca):
+    dup = _with_duplicate_extension(ca[0], ca[1])
+    with pytest.raises(ValueError):
+        rs.ReceiptAnchors([dup])
