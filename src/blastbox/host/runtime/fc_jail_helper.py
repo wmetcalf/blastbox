@@ -39,6 +39,13 @@ unique among live jails), with Firecracker's own seccomp filters. On top of that
   process has a seccomp filter, ``no_new_privs`` and empty effective/permitted/inheritable/
   ambient capability sets.
 
+NETWORKED JAILS (net/1, additive; the protocol stays 1). A jail is offline unless the client
+names one of the uplinks the OPERATOR declared (``--uplink NAME=/run/netns/<ns>,exit=<what its gateway is>``). The helper
+then builds the jail's tap and a veth to that gateway netns INSIDE the jail netns it already
+owns, from its own constants and allocations only: no policy, port, DNS server, address or route
+ever comes from a client, and no netfilter is written anywhere (design:
+docs/design/fc-network-through-jail.md).
+
 This module is STDLIB-ONLY and imports nothing from blastbox: it runs as root, and is installed
 as a single file (``python3 -I fc_jail_helper.py ...``) so what runs privileged is one auditable
 file with no third-party import surface. The dispatcher-side client is ``fc_jail.py``.
@@ -52,6 +59,7 @@ import errno
 import fcntl
 import grp
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -70,7 +78,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 PROTOCOL_VERSION = 1
 
@@ -108,6 +116,21 @@ GEN_ID_RE = re.compile(r"^g[0-9a-f]{32}$")
 ASSET_ID_RE = re.compile(r"^a[0-9a-f]{32}$")
 
 MODES = ("boot", "restore")
+#: net/1 (design: docs/design/fc-network-through-jail.md). Advertised in hello; the protocol
+#: number stays 1 so a dispatcher that predates it keeps its FC tier.
+NET_FEATURE = "net/1"
+FEATURES = (NET_FEATURE,)
+#: An uplink is named by the OPERATOR (--uplink); a client may only repeat one of those names.
+UPLINK_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,15}")
+UPLINK_KINDS = ("routed", "proxy-only")
+#: Interface names inside a networked jail's netns, and the helper-chosen gateway-side peer
+#: (IFNAMSIZ: at most 15 characters).
+TAP_NAME = "tap0"
+UP_NAME = "up0"
+PEER_RE = re.compile(r"bbu[0-9a-f]{11}")
+#: The guest NIC's MAC. Every jail netns is private, so one constant serves every clone (a
+#: restored clone carries its base's MAC anyway).
+GUEST_MAC = "06:00:ac:10:00:02"
 TARGETS = ("api", "vsock")
 SIGNALS = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL}
 ASSET_KINDS = ("kernel", "rootfs")
@@ -125,6 +148,7 @@ _GEN = "gen"
 _ASSET = "asset"
 _OPT_ASSET = "asset?"
 _OPT_GEN = "gen?"
+_OPT_UPLINK = "uplink?"
 
 #: op -> {key: kind}. EXACTLY these keys (besides "op"): anything else is refused.
 SCHEMAS: "dict[str, dict[str, Any]]" = {
@@ -134,7 +158,7 @@ SCHEMAS: "dict[str, dict[str, Any]]" = {
         "jail": _JAIL, "mode": MODES, "kernel": _OPT_ASSET, "rootfs": _OPT_ASSET,
         "gen": _OPT_GEN, "outdisk_mib": (_INT, OUTDISK_MIB_RANGE),
         "mem_mib": (_INT, MEM_MIB_RANGE), "vcpus": (_INT, VCPU_RANGE),
-        "ready_listener": _BOOL,
+        "ready_listener": _BOOL, "net": _OPT_UPLINK,
     },
     "connect": {"jail": _JAIL, "target": TARGETS},
     "status": {"jail": _JAIL},
@@ -144,7 +168,11 @@ SCHEMAS: "dict[str, dict[str, Any]]" = {
     "publish": {"jail": _JAIL},
     "destroy": {"jail": _JAIL},
     "discard": {"gen": _GEN},
+    "net_up": {"jail": _JAIL},
 }
+#: Keys a request MAY leave out; absent means null. Only spawn.net (net/1): an old dispatcher's
+#: spawn must stay valid byte for byte. Every other key keeps the exact-keys rule.
+OPTIONAL_KEYS: "dict[str, frozenset[str]]" = {"spawn": frozenset({"net"})}
 #: Ops whose request carries exactly one fd.
 FD_OPS = frozenset({"asset"})
 
@@ -156,10 +184,12 @@ class ProtocolError(ValueError):
 class HelperError(RuntimeError):
     """A well-formed request the helper refuses or could not complete."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", **extra: Any) -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
         self.detail = detail
+        #: Structured, JSON-able facts merged into the refusal reply (e.g. current_gen).
+        self.extra = extra
 
 
 def validate_request(msg: object, nfds: int) -> "dict[str, Any]":
@@ -170,16 +200,21 @@ def validate_request(msg: object, nfds: int) -> "dict[str, Any]":
     if not isinstance(op, str) or op not in SCHEMAS:
         raise ProtocolError(f"unknown op {op!r}")
     schema = SCHEMAS[op]
+    optional = OPTIONAL_KEYS.get(op, frozenset())
     keys = set(msg) - {"op"}
-    if keys != set(schema):
+    if not (set(schema) - optional <= keys <= set(schema)):
         raise ProtocolError(
             f"{op}: keys {sorted(keys)} != {sorted(schema)}")
     want_fds = 1 if op in FD_OPS else 0
     if nfds != want_fds:
         raise ProtocolError(f"{op}: expected {want_fds} fd(s), got {nfds}")
     for key, kind in schema.items():
-        _check_value(op, key, kind, msg[key])
-    return msg
+        if key in msg:
+            _check_value(op, key, kind, msg[key])
+    out = dict(msg)
+    for key in optional:
+        out.setdefault(key, None)
+    return out
 
 
 def _check_value(op: str, key: str, kind: Any, value: object) -> None:
@@ -195,12 +230,18 @@ def _check_value(op: str, key: str, kind: Any, value: object) -> None:
     elif isinstance(kind, tuple):
         if not isinstance(value, str) or value not in kind:
             raise ProtocolError(f"{where} must be one of {list(kind)}")
+    elif kind == _OPT_UPLINK:
+        if value is None:
+            return
+        # A NAME, never a path: whether it names a configured uplink is the helper's decision.
+        if not isinstance(value, str) or not UPLINK_NAME_RE.fullmatch(value):
+            raise ProtocolError(f"{where} is not an uplink name")
     elif kind in (_JAIL, _GEN, _ASSET, _OPT_ASSET, _OPT_GEN):
         if value is None and kind in (_OPT_ASSET, _OPT_GEN):
             return
         pattern = {_JAIL: JAIL_ID_RE, _GEN: GEN_ID_RE, _OPT_GEN: GEN_ID_RE,
                    _ASSET: ASSET_ID_RE, _OPT_ASSET: ASSET_ID_RE}[kind]
-        if not isinstance(value, str) or not pattern.match(value):
+        if not isinstance(value, str) or not pattern.fullmatch(value):
             raise ProtocolError(f"{where} is not a valid id")
     else:  # pragma: no cover - schema typo
         raise ProtocolError(f"{where}: unknown schema kind {kind!r}")
@@ -330,7 +371,7 @@ def jailer_argv(cfg: "HelperConfig", jail_id: str, uid: int, *, exec_file: str,
     ``--new-pid-ns`` and ``--daemonize`` are deliberately absent: without them the jailer exec()s
     firecracker IN PLACE, so the pid the helper spawned is the VMM itself (one pidfd tracks it).
     """
-    if not JAIL_ID_RE.match(jail_id):
+    if not JAIL_ID_RE.fullmatch(jail_id):
         raise HelperError("bad_id", jail_id)
     caps = ",".join(["-all", *(f"+{c}" for c in cfg.bounding_caps)])
     argv = [
@@ -353,11 +394,17 @@ def jailer_argv(cfg: "HelperConfig", jail_id: str, uid: int, *, exec_file: str,
 
 
 # --------------------------------------------------------------------------- AppArmor
-def render_profile(cfg: "HelperConfig", jail_id: str, *, boot: bool, listener_host_path: "str | None") -> str:
+def render_profile(cfg: "HelperConfig", jail_id: str, *, boot: bool, listener_host_path: "str | None",
+                   net: bool = False) -> str:
     """The AppArmor profile for ONE jail. Paths are jail-relative (AppArmor resolves them against
     the jail's mount namespace after pivot_root) except the READY listener, which the helper
     binds from the host namespace and is therefore mediated by its HOST path -- rendered exactly,
-    never as a glob (measured on toolz2 2026-11-19)."""
+    never as a glob (measured on toolz2 2026-11-19).
+
+    ``net`` (a networked jail, net/1): Firecracker opens ``/dev/net/tun`` to attach the
+    persistent ``tap0`` the helper created for the jail uid. That ONE line flips; every
+    ``deny network``, ``deny capability`` and ``deny mount`` stays (the VMM opens no socket for
+    the tap, and the jailer never touches the network)."""
     name = exec_name(jail_id)
     lines = [
         "abi <abi/3.0>,",
@@ -367,7 +414,7 @@ def render_profile(cfg: "HelperConfig", jail_id: str, *, boot: bool, listener_ho
         "  /dev/kvm rw,",
         "  /dev/urandom r,",
         "  /dev/userfaultfd rw,",
-        "  deny /dev/net/tun rw,",
+        "  /dev/net/tun rw," if net else "  deny /dev/net/tun rw,",
         f"  /{JAIL_ROOTFS} r,",
         f"  /{JAIL_OUTDISK} rw,",
         f"  /{JAIL_API_SOCK} rw,",
@@ -404,6 +451,517 @@ def render_profile(cfg: "HelperConfig", jail_id: str, *, boot: bool, listener_ho
 
 def profile_name(jail_id: str) -> str:
     return f"blastbox-fc-jail-{jail_id}"
+
+
+# --------------------------------------------------------------------------- net/1
+# The data plane of one networked jail (design section 1). Every name is helper-chosen; the
+# client supplies no address, route, interface or namespace -- only the NAME of an uplink the
+# operator declared on the command line:
+#
+#   guest eth0 <lease .2/30>  -> tap0 <lease .1/30>           [jail netns bbfcj-<id>]
+#   -> up0 <link b/31> == veth == bbu<h11> <link a/31>        [the uplink's gateway netns]
+#      gateway netns: route <lease /30> via <b> dev bbu<h11> onlink
+#
+# No netfilter anywhere: isolation is the private jail netns, strict rp_filter, no IPv6 and
+# forwarding off until net_up. Policy (tor, wg, an allowlist proxy) is the gateway's own.
+_CLONE_NEWNET = 0x40000000
+_NS_GET_USERNS = 0xB701
+_NS_GET_NSTYPE = 0xB703
+_NETNS_RUN_DIR = "/run/netns"
+#: A LEADING LETTER: iproute2 reads an all-digit ``netns`` argument as a PID when no such name
+#: exists ("1" would be the host's netns), and ``-``/``.`` would read as options or paths.
+_NETNS_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+#: Per DISPATCHER (owner) and uplink; ``total`` caps the uplink across every dispatcher.
+UPLINK_MAX_JAILS = 16
+UPLINK_TOTAL_FACTOR = 4
+_UPLINK_MAX_JAILS_RANGE = (1, 1024)
+#: Pools are private and between a /16 and a /28 (four /30 leases).
+_POOL_PREFIX_RANGE = (16, 28)
+
+#: The jail netns, before any interface exists (interfaces inherit "default").
+NS_SYSCTLS = (
+    "net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1",
+    "net.ipv4.ip_forward=0",
+    "net.ipv4.conf.all.rp_filter=1", "net.ipv4.conf.default.rp_filter=1",
+    "net.ipv4.conf.all.send_redirects=0", "net.ipv4.conf.default.send_redirects=0",
+    "net.ipv4.conf.all.accept_redirects=0", "net.ipv4.conf.default.accept_redirects=0",
+    "net.ipv4.conf.all.accept_local=0", "net.ipv4.conf.default.accept_local=0",
+)
+#: Restated per interface once they exist (strict: a spoofed guest source dies on tap0).
+IF_SYSCTLS = (f"net.ipv4.conf.{TAP_NAME}.rp_filter=1", f"net.ipv4.conf.{UP_NAME}.rp_filter=1")
+SYSCTL_SETTING_RE = re.compile(r"net\.ipv[46]\.(conf\.(all|default|tap0|up0)\.)?"
+                               r"[a-z0-9_]+=[01]")
+#: Blackholed in EVERY networked jail netns before forwarding is turned on (plus both lease
+#: pools: the other jails). Sibling, host and metadata isolation is therefore the helper's
+#: guarantee, whatever the gateway image does: link-local/metadata (and Azure's WireServer,
+#: 168.63.129.16, which is not link-local), loopback, "this network", CGNAT, multicast and
+#: RFC1918 (a gateway's docker bridge reaches host services). Every ``local`` and ``broadcast``
+#: route in any of the host's routing tables is blackholed too (see _jail_blackholes). The
+#: connected /30 and /31 are more specific, so the jail's own lease still works; an uplink may
+#: route EXACT RFC1918 prefixes to its gateway (--uplink ...,allow=), root config only.
+JAIL_BLACKHOLES = ("169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "100.64.0.0/10",
+                   "224.0.0.0/4", "198.18.0.0/15", "240.0.0.0/4", "168.63.129.16/32",
+                   "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+_RFC1918_BLACKHOLES = frozenset({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"})
+_RFC1918 = tuple(ipaddress.IPv4Network(n) for n in sorted(_RFC1918_BLACKHOLES))
+_LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
+#: The tables every packet consults without a policy rule: local (255), main (254) and default
+#: (253), by name or number; a ``main`` entry carries no ``table`` key in ``ip -j`` output.
+_CONSULTED_TABLES = frozenset({"local", "main", "default", "255", "254", "253"})
+#: AJ1: why a /0 local or broadcast route in one of them refuses networked jails.
+EVERYTHING_LOCAL = "host treats every destination as local; networked jails refused"
+#: Every literal token a network argv may contain (pinned by a property test).
+NET_ARGV_CONSTANTS = frozenset({
+    "-n", "-q", "-w", "-o", "-j", "-4", "netns", "exec", "del", "tuntap", "add", "dev",
+    "mode", "tap", "user", "group", "link", "type", "veth", "peer", "name", "addr", "route",
+    "via", "onlink", "default", "set", "up", "down", "show", "blackhole", "table", "all",
+    "local", "broadcast",
+    TAP_NAME, UP_NAME,
+})
+
+
+#: The exits a gateway behind an uplink may be (AC-S): what warm egress through it IS.
+UPLINK_EXITS = ("tor", "openvpn", "wireguard")
+
+
+@dataclass(frozen=True)
+class Uplink:
+    """One operator-declared uplink: a gateway container's netns under /run/netns."""
+
+    name: str
+    netns: str
+    kind: str = "routed"
+    #: networked jails ONE dispatcher may hold on this uplink (one cannot starve the others)
+    max_jails: int = UPLINK_MAX_JAILS
+    #: networked jails on this uplink across every dispatcher (0 = UPLINK_TOTAL_FACTOR x max)
+    total_max: int = 0
+    #: EXACT RFC1918 prefixes routed to the gateway instead of blackholed
+    allow: "tuple[str, ...]" = ()
+    #: AC-S (marla round 12): the EXIT the gateway behind this uplink IS (tor, openvpn,
+    #: wireguard), declared by the ROOT operator -- never by the dispatcher the certificate
+    #: governs. Every warm job on the uplink leaves through it. "" (constructed without one)
+    #: serves no egress warm.
+    exit: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.total_max:
+            object.__setattr__(self, "total_max", UPLINK_TOTAL_FACTOR * self.max_jails)
+        canon = []
+        for prefix in self.allow:
+            try:
+                # strict: an EXACT prefix; canonical CIDR, so "10.0.0.0/255.0.0.0" compares
+                # (and dedupes, and replaces its blackhole) as "10.0.0.0/8".
+                canon.append(str(ipaddress.IPv4Network(prefix)))
+            except ValueError as exc:
+                raise ValueError(f"uplink {self.name}: allow {prefix!r}: {exc}") from exc
+        # Once each: a duplicate route add is EEXIST, which would fail every net_up.
+        object.__setattr__(self, "allow", tuple(dict.fromkeys(canon)))
+        if not UPLINK_NAME_RE.fullmatch(self.name):
+            raise ValueError(f"uplink name {self.name!r} must match {UPLINK_NAME_RE.pattern}")
+        if (not _NETNS_NAME_RE.fullmatch(self.netns) or self.netns in (".", "..")
+                or self.netns.startswith("bbfcj-")):
+            raise ValueError(f"uplink {self.name}: bad netns name {self.netns!r}")
+        if self.kind not in UPLINK_KINDS:
+            raise ValueError(f"uplink {self.name}: kind must be one of {UPLINK_KINDS}")
+        if self.exit and self.exit not in UPLINK_EXITS:
+            raise ValueError(f"uplink {self.name}: exit must be one of {UPLINK_EXITS}")
+        lo, hi = _UPLINK_MAX_JAILS_RANGE
+        if isinstance(self.max_jails, bool) or not lo <= self.max_jails <= hi:
+            raise ValueError(f"uplink {self.name}: max must be in [{lo}, {hi}]")
+        if not self.max_jails <= self.total_max <= hi * UPLINK_TOTAL_FACTOR:
+            raise ValueError(f"uplink {self.name}: total must be in [max, "
+                             f"{hi * UPLINK_TOTAL_FACTOR}]")
+        for prefix in self.allow:
+            try:
+                net = ipaddress.IPv4Network(prefix)          # strict: an EXACT prefix
+            except ValueError as exc:
+                raise ValueError(f"uplink {self.name}: allow {prefix!r}: {exc}") from exc
+            if not any(net.subnet_of(block) for block in _RFC1918):
+                raise ValueError(f"uplink {self.name}: allow {prefix} is not inside RFC1918")
+
+
+def parse_uplink(spec: str) -> Uplink:
+    """``NAME=/run/netns/<ns>,exit=tor|openvpn|wireguard[,kind=routed|proxy-only][,max=N]
+    [,total=N][,allow=P+P]`` (the --uplink option). ``exit`` (REQUIRED) is what the gateway
+    behind the uplink is; ``max`` is per dispatcher, ``total`` across dispatchers; ``allow``
+    lists exact RFC1918 prefixes (``+``-separated) the gateway may route for the guest."""
+    name, eq, rest = spec.partition("=")
+    if not eq:
+        raise ValueError(f"--uplink {spec!r}: expected NAME=/run/netns/<name>[,...]")
+    path, *opts = rest.split(",")
+    prefix = _NETNS_RUN_DIR + "/"
+    if not path.startswith(prefix):
+        raise ValueError(f"--uplink {name}: the netns must be under {_NETNS_RUN_DIR}")
+    kw: dict[str, Any] = {}
+    for opt in opts:
+        key, eq, value = opt.partition("=")
+        field_name = {"kind": "kind", "max": "max_jails", "total": "total_max",
+                      "allow": "allow", "exit": "exit"}.get(key)
+        if not eq or field_name is None or field_name in kw:
+            raise ValueError(f"--uplink {name}: unknown option {opt!r}")
+        if key in ("max", "total"):
+            if not value.isdecimal():
+                raise ValueError(f"--uplink {name}: {key} must be a number")
+            kw[field_name] = int(value)
+        elif key == "allow":
+            kw[field_name] = tuple(value.split("+"))
+        else:
+            kw[field_name] = value
+    # AD3-S (marla round 13): an ABSENT exit= (an --uplink from before exit= existed) disables
+    # ONLY that uplink -- see NO_EXIT. A present but empty or invalid one stays a parse refusal.
+    if "exit" in kw and kw["exit"] not in UPLINK_EXITS:
+        raise ValueError(f"--uplink {name}: exit must be one of {', '.join(UPLINK_EXITS)}")
+    return Uplink(name=name, netns=path[len(prefix):], **kw)
+
+
+def no_exit_reason(name: str) -> str:
+    """Why an uplink declared without exit= serves no networked jail (AD3-S)."""
+    return (f"no exit= declared (--uplink {name}=/run/netns/<ns>,exit=tor|openvpn|wireguard); "
+            "networked jails on it refused, offline jails served")
+
+
+def _parse_pool(label: str, value: str) -> ipaddress.IPv4Network:
+    try:
+        net = ipaddress.IPv4Network(value)
+    except ValueError as exc:
+        raise ValueError(f"{label} {value!r}: {exc}") from exc
+    lo, hi = _POOL_PREFIX_RANGE
+    # RFC1918 only: is_private also admits link-local (a guest could be 169.254.169.254),
+    # loopback, "this network", benchmark and reserved space.
+    if not any(net.subnet_of(block) for block in _RFC1918) or not lo <= net.prefixlen <= hi:
+        raise ValueError(f"{label} {value}: must be inside RFC1918 and a /{lo}../{hi}")
+    return net
+
+
+@dataclass(frozen=True)
+class NsInfo:
+    ino: int
+    nstype: int
+    userns_ino: int
+    #: The kernel's namespace ID (NS_GET_ID: unique, never reused), or its netns cookie; None
+    #: on a weak-identity host (then no uplink is offered: see ``probe_identity_method``).
+    nsid: "int | None" = None
+
+    @property
+    def gen(self) -> int:
+        """The namespace's IDENTITY for "is this still the same gateway": the never-reused ID
+        when the kernel has one, else the (recyclable) inode."""
+        return self.nsid if self.nsid is not None else self.ino
+
+
+def _inspect_netns(path: str, method: "str | None" = None) -> NsInfo:
+    """What a namespace file IS, from the kernel: its inode, its type (NS_GET_NSTYPE, which
+    only an nsfs file answers), its owning user namespace (NS_GET_USERNS) and, for a network
+    namespace, its ID by ``method`` (default: this host's, probed once). With ``nsid`` or
+    ``cookie`` a failed ID read raises OSError -- never a silent inode. Operator paths are
+    opened O_NOFOLLOW; /proc/<pid>/ns/* are kernel magic links."""
+    if method is None:
+        method = _host_identity_method()
+    flags = os.O_RDONLY | os.O_CLOEXEC | (0 if path.startswith("/proc/") else os.O_NOFOLLOW)
+    fd = os.open(path, flags)
+    try:
+        nstype = fcntl.ioctl(fd, _NS_GET_NSTYPE)
+        ino = os.fstat(fd).st_ino
+        nsid = _namespace_id(fd, method) if nstype == _CLONE_NEWNET else None
+        try:
+            ufd = fcntl.ioctl(fd, _NS_GET_USERNS)
+        except OSError:
+            if nstype != 0x10000000:      # a user namespace has no owning-userns to fetch
+                raise
+            return NsInfo(ino=ino, nstype=nstype, userns_ino=ino, nsid=nsid)
+        try:
+            uino = os.fstat(ufd).st_ino
+        finally:
+            os.close(ufd)
+    finally:
+        os.close(fd)
+    return NsInfo(ino=ino, nstype=nstype, userns_ino=uino, nsid=nsid)
+
+
+#: _IOR(0xb7, 13, __u64): the namespace's 64-bit ID, unique for the boot and never reused.
+_NS_GET_ID = 0x8008B70D
+_SO_NETNS_COOKIE = 71
+
+
+#: How long a cookie read's setns thread may take before the read counts as FAILED.
+_COOKIE_JOIN_S = 2.0
+IDENTITY_NSID, IDENTITY_COOKIE, IDENTITY_INODE = "nsid", "cookie", "inode"
+#: Ruling M (marla round 7): the probe has no DEFINITE answer yet -- re-probed lazily, reads
+#: fail closed meanwhile, and no uplink is offered.
+IDENTITY_PENDING = "pending"
+PENDING_IDENTITY = "netns identity pending"
+#: Why a weak-identity host offers no uplink (hello's ``error``).
+WEAK_IDENTITY = ("weak netns identity (kernel lacks NS_GET_ID and SO_NETNS_COOKIE, needs "
+                 ">=5.14): networked warm restores are off, egress runs cold")
+
+
+def _ns_get_id(fd: int) -> int:
+    raw = fcntl.ioctl(fd, _NS_GET_ID, bytes(8))
+    value = int.from_bytes(raw[:8], sys.byteorder)
+    if not value:
+        raise OSError(errno.EIO, "NS_GET_ID returned 0")
+    return value
+
+
+def _netns_cookie(fd: int) -> int:
+    """The netns cookie (SO_NETNS_COOKIE, Linux 5.14+) of a socket made inside that netns on a
+    short-lived thread (setns is per thread). Raises OSError on ANY failure, a thread that
+    cannot start or does not finish in ``_COOKIE_JOIN_S`` included."""
+    found: "list[int]" = []
+    errs: "list[BaseException]" = []
+
+    def _cookie() -> None:
+        try:
+            os.setns(fd, _CLONE_NEWNET)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                found.append(int.from_bytes(
+                    sock.getsockopt(socket.SOL_SOCKET, _SO_NETNS_COOKIE, 8)[:8], sys.byteorder))
+        except (OSError, AttributeError) as exc:
+            errs.append(exc)
+    t = threading.Thread(target=_cookie, daemon=True, name="fcj-netns-cookie")
+    try:
+        t.start()
+    except RuntimeError as exc:
+        raise OSError(errno.EAGAIN, f"netns cookie: cannot start a thread: {exc}") from exc
+    t.join(_COOKIE_JOIN_S)
+    if t.is_alive():
+        raise OSError(errno.ETIMEDOUT, f"netns cookie: no answer in {_COOKIE_JOIN_S}s")
+    if not found or not found[0]:
+        err = errs[0] if errs else None
+        # The INNER errno is kept (ruling G): it separates "absent" from "late/failed".
+        code = (errno.ENOSYS if isinstance(err, AttributeError)
+                else getattr(err, "errno", None) or errno.EIO)
+        raise OSError(code, f"netns cookie: {err or 'no cookie'}")
+    return found[0]
+
+
+def _namespace_id(fd: int, method: str) -> "int | None":
+    """The namespace's ID by the host's ``method`` (decided once, at startup): NS_GET_ID, the
+    netns cookie, or None for ``inode``. A strong method that fails raises OSError."""
+    if method == IDENTITY_NSID:
+        return _ns_get_id(fd)
+    if method == IDENTITY_COOKIE:
+        return _netns_cookie(fd)
+    if method == IDENTITY_PENDING:
+        raise OSError(errno.EAGAIN, PENDING_IDENTITY)
+    return None
+
+
+#: errnos that prove a mechanism ABSENT (ruling G); anything else is indefinite and retried.
+_ABSENT_NSID = frozenset({errno.ENOTTY, errno.EINVAL, errno.ENOSYS})
+_ABSENT_COOKIE = frozenset({errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS})
+_PROBE_ATTEMPTS = 3
+_PROBE_BACKOFF_S = 0.2
+
+
+def probe_identity_method(path: str = "/proc/self/ns/net", attempts: "int | None" = None) -> str:
+    """Which namespace identity this host has, probed on the helper's own netns: ``nsid``
+    (NS_GET_ID), ``cookie`` (SO_NETNS_COOKIE), ``inode`` (BOTH definitely absent: weak and
+    recyclable, so no uplink is offered) or ``pending``. Only a DEFINITE errno proves a
+    mechanism absent; an indefinite failure (a late or unstartable cookie thread, EPERM, ...)
+    is retried, and one that stays indefinite is ``pending`` (ruling M) -- never latched."""
+    attempts = _PROBE_ATTEMPTS if attempts is None else attempts
+    for attempt in range(attempts):
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            try:
+                _ns_get_id(fd)
+                return IDENTITY_NSID
+            except OSError as exc:
+                nsid_absent = exc.errno in _ABSENT_NSID
+            try:
+                _netns_cookie(fd)
+                return IDENTITY_COOKIE
+            except OSError as exc:
+                cookie_absent = exc.errno in _ABSENT_COOKIE
+        finally:
+            os.close(fd)
+        if nsid_absent and cookie_absent:
+            return IDENTITY_INODE
+        if attempt + 1 < attempts:
+            time.sleep(_PROBE_BACKOFF_S * (attempt + 1))
+    _log.warning("fc_jail.identity_probe_indefinite: neither NS_GET_ID nor SO_NETNS_COOKIE "
+                 "answered definitely in %d attempt(s); identity pending (re-probed lazily, "
+                 "no uplink offered meanwhile)", attempts)
+    return IDENTITY_PENDING
+
+
+_HOST_IDENTITY: "list[str]" = []
+
+
+def _host_identity_method() -> str:
+    if not _HOST_IDENTITY:
+        _HOST_IDENTITY.append(probe_identity_method())
+    return _HOST_IDENTITY[0]
+
+
+class AddrPool:
+    """Fixed-size subnets of one pool, by index. FIFO like UidPool: a freed subnet is reused as
+    late as possible. Given back only after a CONFIRMED teardown."""
+
+    def __init__(self, pool: ipaddress.IPv4Network, prefixlen: int) -> None:
+        self.pool = pool
+        self.prefixlen = prefixlen
+        self._step = 1 << (32 - prefixlen)
+        self._free: deque[int] = deque(range(pool.num_addresses // self._step))
+        self._lock = threading.Lock()
+
+    def take(self) -> int:
+        with self._lock:
+            if not self._free:
+                raise HelperError("exhausted", f"address pool {self.pool} exhausted")
+            return self._free.popleft()
+
+    def give(self, idx: int) -> None:
+        with self._lock:
+            self._free.append(idx)
+
+    def net(self, idx: int) -> ipaddress.IPv4Network:
+        base = int(self.pool.network_address) + idx * self._step
+        return ipaddress.IPv4Network((base, self.prefixlen))
+
+
+@dataclass(frozen=True)
+class NetLease:
+    """A networked jail's addressing: one guest /30 and one veth /31, plus the gateway-side
+    peer name. Owned by the jail; freed with it."""
+
+    uplink: Uplink
+    guest_idx: int
+    guest_net: ipaddress.IPv4Network      # .1 = tap0 (the guest's gateway), .2 = the guest
+    link_idx: int
+    link_net: ipaddress.IPv4Network       # [0] = a (gateway side), [1] = b (up0)
+    peer: str
+    uplink_ino: int
+
+    @property
+    def gateway_ipv4(self) -> str:
+        return str(self.guest_net[1])
+
+    @property
+    def guest_cidr(self) -> str:
+        return f"{self.guest_net[2]}/30"
+
+    @property
+    def uplink_addr(self) -> str:
+        return str(self.link_net[0])
+
+    @property
+    def jail_addr(self) -> str:
+        return str(self.link_net[1])
+
+
+def _ns_sysctl(cfg: "HelperConfig", ns: str, settings: "tuple[str, ...]") -> "list[str]":
+    return [cfg.ip, "netns", "exec", ns, cfg.sysctl, "-q", "-w", *settings]
+
+
+def _jail_blackholes(cfg: "HelperConfig", allow: "tuple[str, ...]",
+                     host: "tuple[str, ...]" = ()) -> "list[str]":
+    """The prefixes a networked jail blackholes, each ONCE (a repeat is EEXIST). The two pools
+    come first and ALWAYS (they are the other jails; no allow can lift them). A reserved block
+    equal to a pool is the pool's blackhole already; an RFC1918 block equal to an allowed prefix
+    is replaced by the route net_up adds."""
+    pools = [str(ipaddress.IPv4Network(cfg.net_pool)), str(ipaddress.IPv4Network(cfg.link_pool))]
+    out = list(dict.fromkeys(pools))
+    for prefix in JAIL_BLACKHOLES:
+        if prefix in out or (prefix in _RFC1918_BLACKHOLES and prefix in allow):
+            continue
+        out.append(prefix)
+    # Every ``local`` and ``broadcast`` route in any of the host's routing tables (interface
+    # addresses, subnet broadcasts, lo prefixes, AnyIP routes), re-read at startup, spawn and
+    # net_up: an allow never overlaps one (effective_allow), so a gateway that NATs out can
+    # never hand the guest a host-bound service.
+    out += [p for p in dict.fromkeys(host) if p not in out]
+    return out
+
+
+def net_plumb_argvs(cfg: "HelperConfig", ns: str, uid: int, lease: "NetLease | None",
+                    host_blackholes: "tuple[str, ...]" = (),
+                    allow: "tuple[str, ...] | None" = None) -> "list[list[str]]":
+    """What ``spawn`` runs to give jail netns ``ns`` its network, in order. A boot jail
+    (``lease`` None) gets only its tap: the base needs the NIC, never a path out. Links stay
+    DOWN and forwarding OFF here; only ``net_up`` opens the jail."""
+    ip = cfg.ip
+    argvs = [
+        _ns_sysctl(cfg, ns, NS_SYSCTLS),
+        # Persistent, owned by the jail uid/gid: Firecracker (as that uid, no capability)
+        # attaches with TUNSETIFF. It lives in the jail netns, never the host's.
+        [ip, "-n", ns, "tuntap", "add", "dev", TAP_NAME, "mode", "tap",
+         "user", str(uid), "group", str(uid)],
+    ]
+    if lease is None:
+        return argvs + [_ns_sysctl(cfg, ns, IF_SYSCTLS[:1])]
+    upns = lease.uplink.netns
+    return argvs + [
+        [ip, "-n", ns, "link", "add", UP_NAME, "type", "veth", "peer", "name", lease.peer,
+         "netns", upns],
+        _ns_sysctl(cfg, ns, IF_SYSCTLS),
+        [ip, "-n", ns, "addr", "add", f"{lease.gateway_ipv4}/30", "dev", TAP_NAME],
+        [ip, "-n", ns, "addr", "add", f"{lease.jail_addr}/31", "dev", UP_NAME],
+        # The pools (the other jails) and the non-RFC1918 blocks are ALWAYS blackholed. Only an
+        # allowed prefix EQUAL to an RFC1918 block replaces that block's blackhole (net_up
+        # routes it to the gateway); adding the route over the blackhole would be EEXIST.
+        *([ip, "-n", ns, "route", "add", "blackhole", prefix]
+          for prefix in _jail_blackholes(
+              cfg, lease.uplink.allow if allow is None else allow, host_blackholes)),
+        [ip, "-n", upns, "addr", "add", f"{lease.uplink_addr}/31", "dev", lease.peer],
+        [ip, "-n", upns, "link", "set", lease.peer, "up"],
+        [ip, "-n", upns, "route", "add", str(lease.guest_net), "via", lease.jail_addr,
+         "dev", lease.peer, "onlink"],
+    ]
+
+
+def net_up_argvs(cfg: "HelperConfig", ns: str, lease: NetLease, *,
+                 add_blackholes: "tuple[str, ...]" = (),
+                 allow: "tuple[str, ...] | None" = None) -> "list[list[str]]":
+    """Open a SEALED jail's network: any blackhole that became necessary since spawn (a host
+    address that appeared), links, the default route, the allowed routes, forwarding LAST."""
+    ip = cfg.ip
+    return [
+        *([ip, "-n", ns, "route", "add", "blackhole", prefix] for prefix in add_blackholes),
+        [ip, "-n", ns, "link", "set", UP_NAME, "up"],
+        [ip, "-n", ns, "link", "set", TAP_NAME, "up"],
+        [ip, "-n", ns, "route", "add", "default", "via", lease.uplink_addr, "dev", UP_NAME],
+        *([ip, "-n", ns, "route", "add", prefix, "via", lease.uplink_addr, "dev", UP_NAME]
+          for prefix in (lease.uplink.allow if allow is None else allow)),
+        _ns_sysctl(cfg, ns, ("net.ipv4.ip_forward=1",)),
+    ]
+
+
+class HostBroadcast(str):
+    """A /32 ``broadcast`` route of the host (any table): blackholed like every host
+    prefix, but an allow that merely CONTAINS it stays routed -- the /32 blackhole exists before
+    any allow route and wins by LPM (AG2)."""
+
+    __slots__ = ()
+
+
+def effective_allow(up: Uplink, host: "tuple[str, ...]") -> "tuple[str, ...]":
+    """``up.allow`` minus every prefix that OVERLAPS a host prefix (an interface address or a
+    ``local`` entry, either side the supernet): the host blackhole always wins (D1, AG2) --
+    such an allow is skipped, loudly, never routed over it. A broadcast /32 skips only an allow
+    equal to it (EEXIST); one it merely contains is blackholed underneath it."""
+    hosts = [(ipaddress.IPv4Network(h), isinstance(h, HostBroadcast)) for h in host]
+    out = []
+    for prefix in up.allow:
+        net = ipaddress.IPv4Network(prefix)
+        hit = next((h for h, bcast in hosts if (h == net if bcast else h.overlaps(net))), None)
+        if hit is not None:
+            _log.error("fc_jail.allow_skipped uplink=%s allow=%s overlaps host destination %s: "
+                       "the host blackhole wins; that allow is not routed", up.name, prefix, hit)
+            continue
+        out.append(prefix)
+    return tuple(out)
+
+
+def net_isolate_argvs(cfg: "HelperConfig", ns: str, lease: "NetLease | None") -> "list[list[str]]":
+    """Cut a jail off before it is killed: forwarding first, then the links."""
+    ip = cfg.ip
+    argvs = [_ns_sysctl(cfg, ns, ("net.ipv4.ip_forward=0",)),
+             [ip, "-n", ns, "link", "set", TAP_NAME, "down"]]
+    if lease is not None:
+        argvs.append([ip, "-n", ns, "link", "set", UP_NAME, "down"])
+    return argvs
 
 
 # --------------------------------------------------------------------------- configuration
@@ -443,10 +1001,32 @@ class HelperConfig:
     spawn_timeout_s: float = 10.0
     copy_timeout_s: float = 600.0
     bounding_caps: "tuple[str, ...]" = JAILER_BOUNDING_CAPS
+    #: net/1. Uplinks come ONLY from here (root-owned CLI): a client can name one, never add one.
+    uplinks: "tuple[Uplink, ...]" = ()
+    net_pool: str = "10.252.0.0/16"       # guest /30 leases (fc-netd's 10.250/16 avoided)
+    link_pool: str = "10.251.0.0/16"      # veth /31s
+    sysctl: str = "/usr/sbin/sysctl"
 
     def __post_init__(self) -> None:
+        guest = _parse_pool("--net-pool", self.net_pool)
+        link = _parse_pool("--link-pool", self.link_pool)
+        if guest.overlaps(link):
+            raise ValueError(f"--net-pool {guest} and --link-pool {link} overlap")
+        for up in self.uplinks:
+            for prefix in up.allow:
+                allowed = ipaddress.IPv4Network(prefix)
+                # ANY overlap with a lease pool -- inside, equal or a supernet -- is refused:
+                # the pools are the other jails, and their blackholes are never negotiable.
+                for label, pool in (("--net-pool", guest), ("--link-pool", link)):
+                    if allowed.overlaps(pool):
+                        raise ValueError(f"uplink {up.name}: allow {prefix} overlaps the lease "
+                                         f"pool {label} {pool}")
+        names = [u.name for u in self.uplinks]
+        nss = [u.netns for u in self.uplinks]
+        if len(set(names)) != len(names) or len(set(nss)) != len(nss):
+            raise ValueError("uplink names and netns must each be unique")
         for label, path in (("chroot base", str(self.chroot_base)),):
-            if not _SAFE_PATH_RE.match(path) or "/.." in path or "/./" in path:
+            if not _SAFE_PATH_RE.fullmatch(path) or "/.." in path or "/./" in path:
                 raise ValueError(f"{label} {path!r} must be an absolute path of [A-Za-z0-9/_.-]")
         if not (0 < self.uid_min <= self.uid_max):
             raise ValueError(f"bad uid range {self.uid_min}..{self.uid_max}")
@@ -503,6 +1083,9 @@ class Gen:
     mem_bytes: int
     refs: "set[str]" = field(default_factory=set)
     retired: bool = False
+    #: The uplink its base was booted with (None = no NIC). A restore must name the SAME one:
+    #: a NIC generation is never restored offline, an offline one never with a network.
+    net: "str | None" = None
 
 
 @dataclass
@@ -537,6 +1120,24 @@ class Jail:
     #: Guards pidfd's lifetime only (never held across slow work): a signal must not be sent
     #: through a number destroy has closed and the kernel has reused for another process.
     pidfd_lock: threading.Lock = field(default_factory=threading.Lock)
+    #: net/1: the uplink this jail was spawned with (None = today's empty netns).
+    net: "str | None" = None
+    #: Restore jails only: the addresses and peer. Freed only after a confirmed teardown.
+    net_lease: "NetLease | None" = None
+    #: down -> tried -> up; net_up is a single attempt.
+    net_state: str = "down"
+    net_isolated: bool = False
+    net_released: bool = False
+    #: When teardown first found the peer still present (monotonic; 0 = not yet).
+    net_peer_seen: float = 0.0
+    #: Prefixes blackholed in this jail's netns so far (plumb, then any net_up added).
+    net_holes: "tuple[str, ...]" = ()
+    #: Serialises net_up against isolation (signal/kill/reap): never left forwarding.
+    net_lock: Any = field(default_factory=threading.RLock)
+
+    @property
+    def net_peer(self) -> "str | None":
+        return self.net_lease.peer if self.net_lease is not None else None
 
     def exited(self) -> bool:
         if self.proc is None:
@@ -822,8 +1423,72 @@ class Helper:
                  fchown: "Callable[[int, int, int], None]" = os.fchown,
                  lchown: "Callable[[str | Path, int, int], None]" = (
                      lambda p, u, g: os.chown(p, u, g, follow_symlinks=False)),
-                 netns_dir: Path = Path("/run/netns")) -> None:
+                 netns_dir: Path = Path("/run/netns"),
+                 ns_inspect: "Callable[[str], NsInfo] | None" = None,
+                 identity: "str | None" = None,
+                 ns_ino: "Callable[[str], int] | None" = None) -> None:
         self.cfg = cfg
+        #: Z6 (marla full sweep): a namespace's INODE only -- what every "is it the host's /
+        #: mine / the caller's / a jail's" comparison needs. Only the uplink's own netns gets
+        #: the (costly, on a cookie host a setns thread) identity read.
+        self._ns_ino: "Callable[[str], int]" = ns_ino or (
+            (lambda path: os.stat(path).st_ino) if ns_inspect is None
+            else (lambda path: self._ns_inspect(path).ino))
+        if ns_inspect is None:
+            # Ruling B (marla round 5): the identity method is decided ONCE, here, on the
+            # helper's own netns -- never per call by timing.
+            self.identity = identity or probe_identity_method()
+            # Reads the CURRENT identity: a pending one that latches rebinds the inspector.
+            self._ns_inspect: "Callable[[str], NsInfo]" = (
+                lambda path: _inspect_netns(path, self.identity))
+        else:
+            self._ns_inspect = ns_inspect
+            self.identity = identity or (
+                IDENTITY_NSID if ns_inspect("/proc/self/ns/net").nsid is not None
+                else IDENTITY_INODE)
+        if self.identity == IDENTITY_INODE and cfg.uplinks:
+            _log.warning("fc_jail.weak_identity %s", WEAK_IDENTITY)
+        for up in cfg.uplinks:
+            if not up.exit:
+                _log.error("fc_jail.uplink_disabled %s: %s", up.name, no_exit_reason(up.name))
+        #: Ruling M: a pending identity is re-probed (one attempt, at most every
+        #: _IDENTITY_REPROBE_S) on hello and on every spawn/net_up verification.
+        self._probe: "Callable[[], str]" = lambda: probe_identity_method(attempts=1)
+        self._identity_lock = threading.Lock()
+        self._identity_next = 0.0
+        self._uplink_map_written: "Path | None" = None
+        self._uplinks = {u.name: u for u in cfg.uplinks}
+        self._guest_pool = AddrPool(ipaddress.IPv4Network(cfg.net_pool), 30)
+        self._link_pool = AddrPool(ipaddress.IPv4Network(cfg.link_pool), 31)
+        #: How long a teardown waits for the kernel to finish deleting a veth pair.
+        self._peer_wait_s = 2.0
+        #: A peer still present this long after its jail netns went is deleted by hand.
+        self._peer_grace_s = 5.0
+        #: uplink name -> the gateway netns generation (namespace ID, cookie, or inode only
+        #: under ``identity=inode``) already swept and pool-checked.
+        self._prepared_ino: dict[str, int] = {}
+        #: uplink name -> why it is unavailable (a gateway route inside a pool, a sweep that
+        #: failed). Never fatal to the helper: offline jails keep running; spawns and net_up
+        #: on that uplink are refused, naming it. Re-checked on the next networked spawn.
+        self._uplink_bad: dict[str, str] = {}
+        #: Set while a HOST route conflicts with a pool: every uplink is unavailable. The
+        #: CURRENT verdict -- re-checked at every networked spawn, cleared by a clean read (Z3).
+        self._net_bad = ""
+        #: The last failed host-route read ("" after a good one): transient, never latched.
+        self._host_routes_err = ""
+        #: AB-S (marla round 11): ONE leaf lock serialises every host read (routes and
+        #: addresses) with its verdict and publish -- a read is ~2 ms. Reads never overlap, so
+        #: completion order is execution order and the last read to finish is the freshest.
+        #: Nothing under it takes _lock, net_lock or a prepare lock.
+        self._host_read_lock = threading.Lock()
+        #: How long an op waits for the lock (the read's own timeout); then it is refused.
+        self.host_read_timeout = 10.0
+        #: Every IPv4 address on the host's interfaces as /32 (re-read per spawn and net_up).
+        self._host_blackholes: "tuple[str, ...]" = ()
+        #: The last failed read's error ("" after a good one): transient, never latched.
+        self._host_addrs_err = ""
+        self._prepare_locks: dict[str, threading.Lock] = {
+            u.name: threading.Lock() for u in cfg.uplinks}
         self._fchown = fchown
         self._lchown = lchown
         self._netns_dir = netns_dir
@@ -872,6 +1537,14 @@ class Helper:
                                f"virtio-rng host-memory DoS)")
         if not Path("/dev/kvm").exists():
             raise RuntimeError("/dev/kvm is missing: no hardware virtualisation on this host")
+        if self.cfg.uplinks:
+            _check_root_owned_exec("sysctl", self.cfg.sysctl)
+            self._netns_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            # Uplinks are NAMES under this directory: whoever could write it could swap a
+            # gateway netns for the host's (re-verified per spawn, but never invite it).
+            _check_root_dir(self._netns_dir)
+            self.check_net_pools()
+            self.read_host_addresses()
         self._prepare_state_tree()
         self._setup_cgroups()
 
@@ -925,13 +1598,13 @@ class Helper:
                   if self.cfg.cgroup_parent_rel else None)
         if parent is not None and parent.is_dir():
             for leaf in parent.iterdir():
-                if leaf.is_dir() and JAIL_ID_RE.match(leaf.name):
+                if leaf.is_dir() and JAIL_ID_RE.fullmatch(leaf.name):
                     _kill_cgroup(str(leaf))
         entries = list(base.iterdir()) if base.is_dir() else []
         loaded = set(_loaded_profiles()) if self.apparmor else set()
         for entry in entries:
             jail_id = entry.name[len("firecracker-"):] if entry.name.startswith("firecracker-") else ""
-            if JAIL_ID_RE.match(jail_id):
+            if JAIL_ID_RE.fullmatch(jail_id):
                 if (self._netns_dir / f"bbfcj-{jail_id}").exists():
                     self._run([self.cfg.ip, "netns", "del", f"bbfcj-{jail_id}"],
                               capture_output=True, check=False, timeout=10)
@@ -939,6 +1612,483 @@ class Helper:
                     _remove_profile(profile_name(jail_id))
             if entry.name.startswith("firecracker-") or entry.name in ("gens", "assets"):
                 shutil.rmtree(entry, ignore_errors=True)
+        if self.cfg.uplinks:
+            # AFTER the jail netns are gone (their veth ends die with them), BEFORE the
+            # listener opens: the address pools start empty only if no peer survived.
+            self.sweep_uplinks()
+
+    # ------------------------------------------------------------------ net/1 host checks
+    def check_net_pools(self) -> bool:
+        """The CURRENT verdict on the pools against the HOST routes (a lease would shadow, or
+        be shadowed by, a real network): a conflict sets ``_net_bad`` and a clean read clears
+        it -- re-checked at startup and at every networked spawn, never latched (Z3, the S2
+        pattern). Read-only and never fatal to the helper. False when the route table could
+        not be read: that refuses only the CURRENT op (transient)."""
+        return self._check_net_pools()[0]
+
+    def _check_net_pools(self) -> "tuple[bool, str]":
+        """(ok, the CURRENT read's own failure reason). Read, verdict and publish happen under
+        _host_read_lock (AB-S); a holder wedged past the timeout refuses this op."""
+        held = self._acquire_host_read("route")
+        if held:
+            return False, held
+        try:
+            try:
+                proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all"],
+                                 capture_output=True, check=True, timeout=10)
+                routes = json.loads((proc.stdout or b"[]").decode() or "[]")
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                why = str(exc) or type(exc).__name__
+                self._host_routes_err = why
+                return False, why
+            try:
+                self._check_routes_against_pools(routes, "host")
+                why = ""
+            except (RuntimeError, ValueError) as exc:
+                why = str(exc) or type(exc).__name__
+            self._host_routes_err = ""
+            if why and why != self._net_bad:
+                _log.error("fc_jail.net_disabled %s: networked jails refused; re-checked at "
+                           "each networked spawn", why)
+            elif not why and self._net_bad:
+                _log.warning("fc_jail.net_enabled: the host-route conflict (%s) is gone",
+                             self._net_bad)
+            self._net_bad = why
+            return True, ""
+        finally:
+            self._host_read_lock.release()
+
+    def _host_view(self, jail: Jail, *, fresh: bool = True
+                   ) -> "tuple[tuple[str, ...], tuple[str, ...]]":
+        """(host /32s, the jail's effective allow) as of NOW: the addresses are re-read, and an
+        unreadable list refuses THIS op (fail-closed, never a stale list) without latching."""
+        # AC4 (marla round 12): ONE snapshot -- host and allow from the same list, never two
+        # unlocked reads a concurrent publish can land between.
+        host = self._host_blackholes
+        if self.cfg.uplinks and fresh:
+            ok, why, host = self._read_host_addresses()
+            if not ok:
+                raise HelperError("uplink_unavailable", f"cannot read the host's addresses: {why}")
+        lease = jail.net_lease
+        allow = effective_allow(lease.uplink, host) if lease else ()
+        return host, allow
+
+    def read_host_addresses(self) -> bool:
+        """The host's own IPv4 destinations -- interface addresses (/32) and every local and
+        broadcast route in any of its routing tables -- blackholed in every networked jail. False when
+        they could not be read: the CURRENT op is refused, and the error (``_host_addrs_err``)
+        clears on the next good read -- a transient failure never latches (S2)."""
+        return self._read_host_addresses()[0]
+
+    def _acquire_host_read(self, kind: str) -> str:
+        """Take _host_read_lock for a ``kind`` ("route"/"address") dump: "" once held, else
+        the reason THIS op is refused -- naming the dump that HOLDS the lock (AC5)."""
+        if self._host_read_lock.acquire(timeout=self.host_read_timeout):
+            self._host_read_holder = (kind, time.monotonic())
+            return ""
+        holder, since = getattr(self, "_host_read_holder", ("unknown", time.monotonic()))
+        why = (f"another host read ({holder} dump, running {time.monotonic() - since:.0f}s) is "
+               "still running")
+        _log.warning("fc_jail.host_read_lock_timeout %s read refused: %s", kind, why)
+        return why
+
+    def _read_host_addresses(self) -> "tuple[bool, str, tuple[str, ...]]":
+        """(ok, the CURRENT read's own failure reason, the host /32s it published), serialised
+        like _check_net_pools."""
+        held = self._acquire_host_read("address")
+        if held:
+            return False, held, self._host_blackholes
+        try:
+            try:
+                proc = self._run([self.cfg.ip, "-j", "-4", "addr", "show"], capture_output=True,
+                                 check=True, timeout=10)
+                links = json.loads((proc.stdout or b"[]").decode() or "[]")
+                found: list[str] = []
+                for link in links if isinstance(links, list) else []:
+                    for info in (link.get("addr_info") or []) if isinstance(link, dict) else []:
+                        local = info.get("local") if isinstance(info, dict) else None
+                        if info.get("family") != "inet" or not isinstance(local, str):
+                            continue
+                        addr = ipaddress.IPv4Address(local)
+                        if not addr.is_loopback:
+                            found.append(f"{addr}/32")
+                # AG2/AH2: what the kernel delivers locally is every ``local``/``broadcast``
+                # route in ANY table a policy rule consults (table local, main -- rule 32766 --
+                # or a numbered one), not the interface list. Read by TYPE so the dump is never
+                # the pool check's ``table all`` (each read names its own error, AB-S). Same lock,
+                # same refusal: a failed read publishes nothing.
+                entries: list[Any] = []
+                for rtype in ("local", "broadcast"):
+                    proc = self._run([self.cfg.ip, "-j", "-4", "route", "show", "table", "all",
+                                      "type", rtype], capture_output=True, check=True, timeout=10)
+                    got = json.loads((proc.stdout or b"[]").decode() or "[]")
+                    entries += got if isinstance(got, list) else []
+                bcast: list[str] = []
+                for ent in entries if isinstance(entries, list) else []:
+                    kind = ent.get("type") if isinstance(ent, dict) else None
+                    dst = ent.get("dst") if isinstance(ent, dict) else None
+                    if kind not in ("local", "broadcast") or not isinstance(dst, str):
+                        continue
+                    # AI1: iproute2 prints a 0.0.0.0/0 dst as "default" (TPROXY's ``local
+                    # 0.0.0.0/0 dev lo table N``); anything else unparsable still fails closed.
+                    pfx = ipaddress.IPv4Network("0.0.0.0/0" if dst == "default" else dst)
+                    if pfx.prefixlen == 0 and str(ent.get("table", "main")) in _CONSULTED_TABLES:
+                        # AJ1: in local/main/default (no rule needed) the host delivers EVERY
+                        # destination locally, and a jail cannot blackhole 0/0: refuse (this
+                        # op only, re-read at every spawn and net_up -- never latched). AL1:
+                        # ALWAYS, table default included -- a listed main default proves
+                        # nothing (a throw route, or a default the kernel skips, falls through).
+                        raise ValueError(EVERYTHING_LOCAL)
+                    if pfx.prefixlen == 0:
+                        # Any other table is consulted only under a policy (fwmark) rule --
+                        # TPROXY: blackholing 0/0 would cut all egress, so it is skipped,
+                        # loudly -- never a blackhole and never an allow overlap.
+                        _log.warning("fc_jail.host_local_skipped %s %s (table %s): a /0 %s "
+                                     "route is not blackholed", kind, pfx,
+                                     ent.get("table", "main"), kind)
+                        continue
+                    if pfx.subnet_of(_LOOPBACK):
+                        continue
+                    # AH3: only a /32 broadcast is exempt from the overlap rule (its blackhole
+                    # beats any allow by LPM); a shorter one is matched like a local prefix.
+                    (bcast if kind == "broadcast" and pfx.prefixlen == 32
+                     else found).append(str(pfx))
+            except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+                why = str(exc) or type(exc).__name__
+                self._host_addrs_err = why
+                _log.error("fc_jail.host_addresses_unreadable %s (this op refused; retried on "
+                           "the next)", why)
+                return False, why, self._host_blackholes
+            # A broadcast equal to a local/interface prefix stays the stricter (local) entry.
+            host = tuple(dict.fromkeys([*found, *(HostBroadcast(b) for b in bcast
+                                                  if b not in found)]))
+            self._host_blackholes = host
+            self._host_addrs_err = ""
+            return True, "", host
+        finally:
+            self._host_read_lock.release()
+
+    def _uplink_peers(self, up: Uplink) -> "list[str]":
+        proc = self._run([self.cfg.ip, "-n", up.netns, "-o", "link", "show"],
+                         capture_output=True, check=False, timeout=10)
+        if proc.returncode != 0:
+            raise RuntimeError(f"uplink {up.name}: cannot list links in {up.netns}")
+        names = []
+        for line in (proc.stdout or b"").decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                name = parts[1].rstrip(":").split("@", 1)[0]
+                if PEER_RE.fullmatch(name):
+                    names.append(name)
+        return names
+
+    def sweep_uplinks(self) -> None:
+        """At startup: for each configured uplink whose netns is present, delete every ``bbu*``
+        peer no live jail owns (a previous helper's) and refuse a gateway netns whose own routes
+        overlap a lease pool. An uplink whose netns is absent is skipped -- its gateway may not
+        be up yet -- and is prepared the same way before its first spawn. A peer that will not
+        go, or an overlap, marks THAT uplink unavailable (logged; re-checked at its next
+        networked spawn): the helper starts, and offline jails are unaffected."""
+        for up in self.cfg.uplinks:
+            try:
+                ino = self._verify_uplink(up)
+            except HelperError as exc:
+                _log.warning("fc_jail.uplink_unavailable %s: %s (not swept)", up.name, exc.detail)
+                continue
+            try:
+                self._prepare_uplink(up, ino)
+            except RuntimeError as exc:     # _prepare_uplink wraps every failure in it
+                _log.error("fc_jail.uplink_unavailable %s: %s (offline jails unaffected)",
+                           up.name, exc)
+
+    def _prepare_uplink(self, up: Uplink, ino: int) -> None:
+        """Sweep orphan peers and check pool overlap in one gateway netns INSTANCE (by its
+        generation: namespace ID, cookie, or inode only under ``identity=inode``), once. Raises
+        RuntimeError."""
+        if self._prepared_ino.get(up.name) == ino and up.name not in self._uplink_bad:
+            return
+        try:
+            self._prepare_uplink_once(up, ino)
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            # A wedged gateway (ip timing out), an unreadable one or garbled JSON: that uplink
+            # is unavailable, never the helper.
+            why = (str(exc) if isinstance(exc, RuntimeError)
+                   else f"uplink {up.name}: {type(exc).__name__}: {exc}")
+            self._uplink_bad[up.name] = why
+            raise RuntimeError(why) from exc
+        self._uplink_bad.pop(up.name, None)
+
+    def _live_peers(self) -> "set[str]":
+        with self._lock:
+            return {p for j in self._jails.values() if (p := j.net_peer)}
+
+    def _still_generation(self, up: Uplink, ino: int) -> bool:
+        try:
+            return self._verify_uplink(up, reprobe=False) == ino
+        except HelperError:
+            return False
+
+    def _prepare_uplink_once(self, up: Uplink, ino: int) -> None:
+        # Z4 (marla full sweep): a prepare whose generation went stale before it took the
+        # prepare lock must not sweep the REPLACEMENT gateway (it works on the netns name).
+        if not self._still_generation(up, ino):
+            return                      # the next spawn re-prepares the current generation
+        deadline = time.monotonic() + self._peer_wait_s
+        attempted = False
+        while True:
+            # LIST first, THEN snapshot the live set: a jail registers in _jails before _start
+            # creates its veth, so every listed peer of a live jail is in the snapshot.
+            listed = self._uplink_peers(up)
+            live = self._live_peers()
+            orphans = [n for n in listed if n not in live]
+            if not orphans:
+                break
+            if attempted and time.monotonic() >= deadline:
+                raise RuntimeError(f"uplink {up.name}: sweep could not delete {orphans}")
+            for name in orphans:
+                self._run([self.cfg.ip, "-n", up.netns, "link", "del", name],
+                          capture_output=True, check=False, timeout=10)
+            attempted = True
+            time.sleep(0.02)
+        proc = self._run([self.cfg.ip, "-n", up.netns, "-j", "-4", "route", "show", "table",
+                          "all"], capture_output=True, check=False, timeout=10)
+        if proc.returncode != 0:
+            raise RuntimeError(f"uplink {up.name}: cannot read routes in {up.netns}")
+        self._check_routes_against_pools(
+            json.loads((proc.stdout or b"[]").decode() or "[]"), f"uplink {up.name}",
+            skip=self._live_peers())
+        if not self._still_generation(up, ino):
+            return                      # replaced meanwhile: never record a stale generation
+        self._prepared_ino[up.name] = ino
+        _log.info("fc_jail.uplink_prepared %s ino=%d", up.name, ino)
+
+    def _check_routes_against_pools(self, routes: object, where: str, *,
+                                    skip: "Collection[str]" = ()) -> None:
+        """Refuse any route in ``routes`` (``ip -j route``) overlapping a lease pool, except
+        the ones through a live jail's own peer (``skip``)."""
+        pools = [("--net-pool", ipaddress.IPv4Network(self.cfg.net_pool)),
+                 ("--link-pool", ipaddress.IPv4Network(self.cfg.link_pool))]
+        for route in routes if isinstance(routes, list) else []:
+            if not isinstance(route, dict) or route.get("dev") in skip:
+                continue
+            dst = route.get("dst")
+            if not isinstance(dst, str) or dst == "default":
+                continue
+            try:
+                net = ipaddress.IPv4Network(dst, strict=False)
+            except ValueError:
+                continue
+            # A SUPERNET of a pool (OpenVPN def1's 0.0.0.0/1, a pushed 10.0.0.0/8) never
+            # mis-delivers: the per-lease /30 and /31 are more specific. Conflicts are a route
+            # INSIDE a pool, or an on-link (connected) network overlapping one.
+            # Connected = a kernel-made subnet route (an interface address). A device route an
+            # operator or a VPN added (wg-quick's `10.0.0.0/8 dev wg0`, tun2socks' `0/1 dev
+            # tun0`) is scope link too but is a supernet, harmless like any other.
+            connected = route.get("protocol") == "kernel"
+            for label, pool in pools:
+                if net.subnet_of(pool) or (connected and pool.overlaps(net)):
+                    raise RuntimeError(f"{label} {pool} overlaps {where} route {dst}")
+
+    def write_uplink_map(self, path: Path) -> None:
+        """The operator's uplink config, for a ROOT preflight (which the helper never answers):
+        root:<socket group> 0640 next to the socket. Names, netns names, kinds and caps only."""
+        self._uplink_map_written = path
+        data = {"features": list(FEATURES), "identity": self.identity, "uplinks": {
+            u.name: {"netns": u.netns, "kind": u.kind, "exit": u.exit, "max": u.max_jails,
+                     "total": u.total_max, "allow": list(u.allow)} for u in self.cfg.uplinks}}
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                     0o640)
+        try:
+            os.write(fd, json.dumps(data, sort_keys=True).encode())
+            os.fchmod(fd, 0o640)
+            self._fchown(fd, 0, self.cfg.socket_gid)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+
+    _IDENTITY_REPROBE_S = 1.0
+
+    def _reprobe_identity(self) -> None:
+        """Ruling M: while the identity is pending, re-probe (rate-limited, serialised); the
+        first DEFINITE answer latches, and the uplink map is rewritten to say so."""
+        if self.identity != IDENTITY_PENDING:
+            return
+        # Ruling O (marla round 8): never queue behind a probe in flight -- a caller that finds
+        # one stays pending (fail closed, transient); the rate limit is stamped AFTER the probe.
+        if not self._identity_lock.acquire(blocking=False):
+            return
+        try:
+            if self.identity != IDENTITY_PENDING or time.monotonic() < self._identity_next:
+                return
+            try:
+                got = self._probe()
+            except OSError as exc:
+                _log.warning("fc_jail.identity_reprobe_failed %s (still pending)", exc)
+                got = IDENTITY_PENDING
+            finally:
+                self._identity_next = time.monotonic() + self._IDENTITY_REPROBE_S
+            if got == IDENTITY_PENDING:
+                return
+            self.identity = got
+        finally:
+            self._identity_lock.release()
+        _log.warning("fc_jail.identity_latched %s (was pending)", got)
+        if self._uplink_map_written is not None:
+            with contextlib.suppress(OSError):
+                self.write_uplink_map(self._uplink_map_written)
+
+    def _verify_uplink(self, up: Uplink, *, expect_ino: "int | None" = None,
+                       owner: "Owner | None" = None, reprobe: bool = True) -> int:
+        """Re-verify, from the kernel, that the uplink's netns is a NETWORK namespace owned by
+        the initial user namespace and is none of: the host's, the helper's own, a jail's.
+        Returns its GENERATION (the namespace ID). Called at every networked spawn and net_up."""
+        if not up.exit:
+            raise HelperError("uplink_unavailable", f"{up.name}: {no_exit_reason(up.name)}")
+        if reprobe:
+            self._reprobe_identity()
+        if self.identity == IDENTITY_PENDING:
+            raise HelperError("uplink_unavailable", f"{up.name}: {PENDING_IDENTITY} (transient)")
+        path = _jp(str(self._netns_dir), up.netns)
+        try:
+            info = self._ns_inspect(path)
+            if info.nstype == _CLONE_NEWNET and info.nsid is None:
+                # Never judged by its recyclable inode: the stale-slot machinery and the
+                # prepare fast path need a never-reused ID. Weak host: no uplink at all;
+                # strong host: a failed read, refused as transient (ruling B).
+                raise OSError(errno.EIO, WEAK_IDENTITY if self.identity == IDENTITY_INODE
+                              else "cannot read the gateway netns ID (transient)")
+            host = self._ns_ino("/proc/1/ns/net")
+            own = self._ns_ino("/proc/self/ns/net")
+            init_user = self._ns_ino("/proc/1/ns/user")
+            # The CALLER's own netns (its dispatcher container): never a gateway for its jails.
+            caller = (self._ns_ino(f"/proc/{owner.pid}/ns/net")
+                      if owner is not None else None)
+        except OSError as exc:
+            raise HelperError("uplink_unavailable", f"{up.name}: {exc.strerror or exc}") from exc
+        why = ""
+        if info.nstype != _CLONE_NEWNET:
+            why = "not a network namespace"
+        elif info.ino in (host, own):
+            why = "is the host's (or the helper's own) network namespace"
+        elif caller is not None and info.ino == caller:
+            why = "is the calling dispatcher's own network namespace"
+        elif info.userns_ino != init_user:
+            why = "not owned by the initial user namespace"
+        elif expect_ino is not None and info.gen != expect_ino:
+            # Its own code: the SLOT is stale (its veth went with the old gateway), not the job
+            # and not the uplink -- the client recycles every slot of that gateway generation.
+            raise HelperError("uplink_replaced",
+                              f"{up.name}: the gateway netns was replaced since this jail was "
+                              f"spawned (gen {expect_ino} -> {info.gen})", current_gen=info.gen)
+        else:
+            with self._lock:
+                netns = [j.netns for j in self._jails.values() if not j.destroyed]
+            for name in netns:
+                with contextlib.suppress(OSError):
+                    if self._ns_ino(_jp(str(self._netns_dir), name)) == info.ino:
+                        why = "is a jail's network namespace"
+                        break
+        if why:
+            raise HelperError("uplink_unavailable", f"{up.name}: {why}")
+        # The gateway's GENERATION: the never-reused namespace ID when the kernel has one (an
+        # nsfs inode is recycled as soon as the old gateway is gone).
+        return info.gen
+
+    def _allocate_lease(self, up: Uplink, ino: int) -> NetLease:
+        gi = self._guest_pool.take()
+        try:
+            li = self._link_pool.take()
+        except BaseException:
+            self._guest_pool.give(gi)
+            raise
+        with self._lock:
+            taken = {j.net_peer for j in self._jails.values() if j.net_peer}
+        peer = ""
+        while not peer or peer in taken:
+            peer = "bbu" + secrets.token_hex(6)[:11]
+        return NetLease(uplink=up, guest_idx=gi, guest_net=self._guest_pool.net(gi), link_idx=li,
+                        link_net=self._link_pool.net(li), peer=peer, uplink_ino=ino)
+
+    def _release_lease(self, lease: NetLease) -> None:
+        self._guest_pool.give(lease.guest_idx)
+        self._link_pool.give(lease.link_idx)
+
+    def _net_run(self, argvs: "list[list[str]]") -> None:
+        for argv in argvs:
+            try:
+                self._run(argv, check=True, capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise HelperError("net_failed", f"{argv[1:5]}: {type(exc).__name__}") from exc
+
+    def _isolate_net(self, jail: Jail) -> None:
+        """Forwarding off, links down -- before a networked jail is signalled or reaped. Under
+        the jail's net_lock, so it never interleaves with a net_up in flight (it runs after it),
+        and from then on net_up is refused: a jail being stopped is never opened again."""
+        if jail.net is None or jail.proc is None:
+            return
+        with jail.net_lock:
+            if jail.net_isolated:
+                return
+            jail.net_isolated = True
+            if jail.net_state != "down":
+                jail.net_state = "isolated"
+            for argv in net_isolate_argvs(self.cfg, jail.netns, jail.net_lease):
+                with contextlib.suppress(Exception):
+                    self._run(argv, check=False, capture_output=True, timeout=10)
+
+    def _teardown_net(self, jail: Jail) -> None:
+        """Free a networked jail's addresses ONLY once the netns is gone AND the gateway-side
+        peer is confirmed absent (veth deletion finishes asynchronously, in cleanup_net). Never
+        waits: one look per call, and the monitor (1/s) retries. A peer still present
+        ``_peer_grace_s`` after the first look is deleted by hand (its jail end is long gone,
+        so that deletes nothing else) and confirmed on the same call."""
+        lease = jail.net_lease
+        if lease is None or jail.net_released:
+            return
+        if os.path.lexists(_jp(str(self._netns_dir), jail.netns)):
+            jail.orphaned = True
+            raise HelperError("cleanup_failed", f"{jail.id}: netns still present")
+        try:
+            info = self._ns_inspect(_jp(str(self._netns_dir), lease.uplink.netns))
+            # U1: compare GENERATIONS (what lease.uplink_ino holds), never the inode. (A None
+            # ID only comes from test seams: the strong inspector raises instead.)
+            cur: "int | None" = lease.uplink_ino if info.nsid is None else info.gen
+        except FileNotFoundError:
+            cur = None                  # the gateway netns is unbound: its old peer routes nothing
+        except OSError:
+            # V1 (ruling F): an unreadable ID (a late cookie thread, EAGAIN) is "maybe the
+            # same gateway": look for the peer by name before releasing anything.
+            cur = lease.uplink_ino
+
+        def peer_gone() -> bool:
+            if cur != lease.uplink_ino:
+                # The gateway netns at that name was replaced (or removed): the old one, where
+                # this peer lived, routes no new jail, so the lease cannot be mis-delivered.
+                return True
+            # Ruling L: only a SUCCESSFUL listing without the peer is "gone". A non-zero rc
+            # (255: cannot enter the netns), a failed spawn or a timeout proves nothing.
+            try:
+                return lease.peer not in self._uplink_peers(lease.uplink)
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                return False
+
+        gone = peer_gone()
+        if not gone:
+            now = time.monotonic()
+            if not jail.net_peer_seen:
+                jail.net_peer_seen = now
+            if now >= jail.net_peer_seen + self._peer_grace_s:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    self._run([self.cfg.ip, "-n", lease.uplink.netns, "link", "del",
+                               lease.peer], capture_output=True, check=False, timeout=10)
+                gone = peer_gone()
+        if not gone:
+            jail.orphaned = True
+            raise HelperError("cleanup_failed", f"{jail.id}: gateway peer {lease.peer} remains")
+        jail.net_released = True
+        self._release_lease(lease)
 
     # ------------------------------------------------------------------ owners
     def owner_for(self, pid: int, pidfd: int) -> Owner:
@@ -1077,8 +2227,43 @@ class Helper:
 
     # ------------------------------------------------------------------ ops
     def op_hello(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
+        # net/1 is ADDITIVE: an old dispatcher reads only protocol and ready_port. Each uplink's
+        # inode is re-read now (None = its gateway netns is absent or failed verification).
+        self._reprobe_identity()
+        ident = self.identity          # ONE snapshot for the whole reply (ruling O)
+        uplinks: dict[str, Any] = {}
+        for up in self.cfg.uplinks:
+            bad = self._net_bad or self._uplink_bad.get(up.name, "") or (
+                "" if up.exit else no_exit_reason(up.name))
+            if not bad and ident == IDENTITY_INODE:
+                bad = WEAK_IDENTITY
+            elif not bad and ident == IDENTITY_PENDING:
+                bad = PENDING_IDENTITY
+            try:
+                ino: "int | None" = None if bad else self._verify_uplink(up, reprobe=False)
+            except HelperError:
+                ino = None
+            netns_ino = None
+            if ino is not None:
+                with contextlib.suppress(OSError):
+                    netns_ino = self._ns_inspect(_jp(str(self._netns_dir), up.netns)).ino
+            uplinks[up.name] = {"kind": up.kind, "exit": up.exit, "netns_ino": netns_ino,
+                                "netns_id": ino}
+            if bad:
+                uplinks[up.name]["error"] = bad
+            elif ino is None:
+                pass                 # AA6: unverified -- the gateway hint, not a host read
+            elif self._host_addrs_err == EVERYTHING_LOCAL:
+                uplinks[up.name]["error"] = EVERYTHING_LOCAL       # AK1: definite, not transient
+            elif self._host_addrs_err:
+                uplinks[up.name]["error"] = ("transient: cannot read the host's addresses: "
+                                             f"{self._host_addrs_err}")
+            elif self._host_routes_err:
+                uplinks[up.name]["error"] = ("transient: cannot read the host's routes: "
+                                             f"{self._host_routes_err}")
         return {"protocol": PROTOCOL_VERSION, "firecracker": self.fc_version,
-                "apparmor": self.apparmor, "ready_port": READY_PORT}, []
+                "apparmor": self.apparmor, "ready_port": READY_PORT,
+                "features": list(FEATURES), "uplinks": uplinks, "identity": ident}, []
 
     def op_asset(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         st = os.fstat(fds[0])
@@ -1200,6 +2385,9 @@ class Helper:
         jail_id = req["jail"]
         mode = req["mode"]
         cfg = self.cfg
+        # A gateway netns seen for the first time is swept and route-checked HERE, outside the
+        # global lock (a slow dump must not stall every client); _spawn_net then requires it.
+        self._prepare_for_spawn(owner, req)
         with self._lock:
             if owner.dead:
                 # Reaped while this request was in flight: a jail registered now would belong to
@@ -1231,9 +2419,15 @@ class Helper:
                     raise HelperError("unknown_gen", req["gen"])
                 assets.append(gen.rootfs)
                 mem_mib = max(req["mem_mib"], (gen.mem_bytes + (1 << 20) - 1) >> 20)
+            net, lease = self._spawn_net(owner, req, gen)
             # The uid FIRST: exhaustion raises, and must not leave the reference counts below
             # incremented with no jail to ever release them.
-            uid = self._uids.take()
+            try:
+                uid = self._uids.take()
+            except BaseException:
+                if lease is not None:
+                    self._release_lease(lease)
+                raise
             for aid in assets:
                 self._assets[aid].refs += 1
             name = exec_name(jail_id)
@@ -1243,6 +2437,7 @@ class Helper:
                 root=_jp(top, jail_id, "root"), netns=f"bbfcj-{jail_id}",
                 cgroup=_jp(str(cfg.cgroup_root), cfg.cgroup_parent_rel, jail_id),
                 mem_mib=mem_mib, gen=gen.id if gen else None, assets=assets,
+                net=net, net_lease=lease,
             )
             if gen is not None:
                 gen.refs.add(jail_id)
@@ -1259,7 +2454,98 @@ class Helper:
             with contextlib.suppress(Exception):
                 self._destroy(jail)
             raise
-        return {"jail": jail_id}, ([listener_fd] if listener_fd is not None else [])
+        reply: dict[str, Any] = {"jail": jail_id}
+        if jail.net is not None:
+            lease = jail.net_lease
+            # All of it OUTPUT: the guest helper is told these; the client chose none of them.
+            reply["net"] = {
+                "uplink": jail.net, "mac": GUEST_MAC,
+                "guest_cidr": lease.guest_cidr if lease else None,
+                "gateway_ipv4": lease.gateway_ipv4 if lease else None,
+                "uplink_addr": lease.uplink_addr if lease else None,
+                # The gateway netns instance this jail's veth lives in (S4): a later
+                # `uplink_replaced` refusal invalidates every slot of this generation.
+                "uplink_gen": lease.uplink_ino if lease else None,
+                # AD1-S: what the gateway behind it IS, bound to that generation -- a helper
+                # restarted with a re-declared exit is seen at the next spawn, never stale.
+                "uplink_exit": lease.uplink.exit if lease else None,
+            }
+        return reply, ([listener_fd] if listener_fd is not None else [])
+
+    def _spawn_net(self, owner: Owner, req: "dict[str, Any]",
+                   gen: "Gen | None") -> "tuple[str | None, NetLease | None]":
+        """Validate spawn.net and allocate the lease. Called under ``_lock``, before the uid, so
+        a refusal leaves nothing taken. Every check here runs before any privileged step."""
+        name = req.get("net")
+        if gen is not None and name != gen.net:
+            # A NIC generation restored offline, an offline one restored with a network, or a
+            # BUILD generation restored on another uplink: never.
+            raise HelperError("bad_request", f"generation net {gen.net!r} != requested {name!r}")
+        if name is None:
+            return None, None
+        up = self._uplinks.get(name)
+        if up is None:
+            raise HelperError("bad_request", f"no such uplink {name!r}")
+        if gen is None:
+            # A boot jail gets only its tap (the base needs the NIC); it never reaches the
+            # uplink, so the gateway does not have to be up for a base to boot.
+            return name, None
+        on = [j for j in self._jails.values()
+              if j.net_lease is not None and j.net == name and not j.destroyed]
+        mine = sum(1 for j in on if j.owner is owner)
+        for count, cap, knob in ((mine, up.max_jails, "max"), (len(on), up.total_max, "total")):
+            if count >= cap:
+                # LOUD: a warm pool larger than the cap otherwise just stops growing.
+                _log.error("fc_jail.uplink_cap uplink=%s %s=%d reached (owner pid %d); raise "
+                           "--uplink %s,...,%s=N", name, knob, cap, owner.pid, name, knob)
+                raise HelperError("exhausted", f"uplink {name}: {knob}={cap} networked jails "
+                                               f"(--uplink {name},...,{knob}=N)")
+        bad = self._net_bad or self._uplink_bad.get(name)
+        if bad:
+            raise HelperError("uplink_unavailable", f"uplink {name}: {bad}")
+        # Under self._lock: never re-probe here (_prepare_for_spawn just did, outside it).
+        ino = self._verify_uplink(up, owner=owner, reprobe=False)
+        if self._prepared_ino.get(name) != ino:
+            raise HelperError("uplink_unavailable",
+                              f"uplink {name}: gateway netns changed during the spawn; retry")
+        return name, self._allocate_lease(up, ino)
+
+    def _prepare_for_spawn(self, owner: Owner, req: "dict[str, Any]") -> None:
+        """Sweep + route-check a networked restore's gateway netns instance once, before the
+        spawn takes the global lock (serialised per uplink). Refusals are left to _spawn_net."""
+        name = req.get("net")
+        up = self._uplinks.get(name) if isinstance(name, str) else None
+        if up is None or req.get("mode") != "restore":
+            return
+        with self._lock:
+            gen = self._gens.get(req["gen"]) if req.get("gen") else None
+            # Only for a request _spawn_net would accept: nothing runs for a refused one.
+            if gen is None or gen.owner is not owner or gen.retired or gen.net != name:
+                return
+        # AC6 (marla round 12): the host-wide reads come FIRST -- a transient verify failure
+        # below must never leave this spawn to an older read's verdict.
+        ok, why, _host = self._read_host_addresses()
+        if not ok:
+            # Refused (capacity), never plumbed with a stale list.
+            raise HelperError("uplink_unavailable", f"cannot read the host's addresses: {why}")
+        ok, why = self._check_net_pools()
+        if not ok:
+            raise HelperError("uplink_unavailable", f"cannot read the host's routes: {why}")
+        try:
+            self._verify_uplink(up)      # (re-probes a pending identity, outside _lock)
+        except HelperError:
+            return                       # _spawn_net refuses it, on THIS request's own reads
+        if self._net_bad:
+            return                    # _spawn_net refuses it, naming the conflict
+        with self._prepare_locks.setdefault(up.name, threading.Lock()):
+            try:
+                ino = self._verify_uplink(up, reprobe=False)   # Z4: the generation NOW
+            except HelperError:
+                return
+            try:
+                self._prepare_uplink(up, ino)
+            except RuntimeError as exc:
+                raise HelperError("uplink_unavailable", str(exc)) from exc
 
     def _start(self, jail: Jail, req: "dict[str, Any]", gen: "Gen | None") -> "int | None":
         cfg = self.cfg
@@ -1349,11 +2635,21 @@ class Helper:
         try:
             self._run([cfg.ip, "netns", "add", jail.netns], check=True, capture_output=True,
                       timeout=10)
+            if jail.net is not None:
+                # Inside the jail's OWN netns, as root, before the jailer exists: the tap must be
+                # there before a snapshot load opens it. Links down, forwarding off.
+                # Read by _prepare_for_spawn just before (outside the global lock).
+                host, allow = self._host_view(jail, fresh=False)
+                self._net_run(net_plumb_argvs(cfg, jail.netns, jail.uid, jail.net_lease, host,
+                                              allow))
+                if jail.net_lease is not None:
+                    jail.net_holes = tuple(_jail_blackholes(cfg, allow, host))
             if self.apparmor:
                 jail.profile = profile_name(jail.id)
                 text = render_profile(cfg, jail.id, boot=jail.mode == "boot",
                                       listener_host_path=str(jail.listener_path)
-                                      if jail.listener_path else None)
+                                      if jail.listener_path else None,
+                                      net=jail.net is not None)
                 self._run([cfg.apparmor_parser, "-r", "-K", "-q"], input=text.encode(),
                           check=True, capture_output=True, timeout=30)
             cgroups = {
@@ -1451,15 +2747,81 @@ class Helper:
                 if pfd is not None:
                     os.close(pfd)
                     vsock = True
-        out: dict[str, Any] = {"returncode": rc, "vsock": vsock, "sealed": jail.sealed}
+        out: dict[str, Any] = {"returncode": rc, "vsock": vsock, "sealed": jail.sealed,
+                               "net": None if jail.net is None else
+                               {"uplink": jail.net, "up": jail.net_state == "up"}}
         if rc is not None:
             out["log"] = _tail(jail)
         return out, []
 
     def op_signal(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         jail = self._jail_of(owner, req["jail"])
+        # A jail being stopped is cut off first (forwarding, links), then signalled.
+        self._isolate_net(jail)
         self._signal(jail, SIGNALS[req["sig"]])
         return {}, []
+
+    def op_net_up(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
+        """Open a networked restore's path to its uplink. ONE attempt, only after seal: the
+        earliest possible egress is a VMM whose confinement was verified, and it still goes only
+        to the operator's gateway, whose standing policy is the enforcement."""
+        jail = self._jail_of(owner, req["jail"])
+        if jail.net is None or jail.net_lease is None:
+            raise HelperError("bad_request", "not a networked restore jail")
+        with jail.net_lock:                 # never interleaved with an isolation
+            if jail.destroyed:
+                raise HelperError("unknown_jail", jail.id)
+            if jail.net_state != "down":
+                raise HelperError("net_up_done", jail.id)
+            if jail.net_isolated:
+                raise HelperError("isolated", "the jail is being stopped")
+            if jail.proc is None or jail.exited():
+                raise HelperError("exited", jail.id)
+            if not jail.sealed:
+                raise HelperError("not_sealed", "seal the jail before net_up")
+            lease = jail.net_lease
+            bad = self._net_bad or self._uplink_bad.get(jail.net)
+            if bad:
+                raise HelperError("uplink_unavailable", f"uplink {jail.net}: {bad}")
+            ino = self._verify_uplink(lease.uplink, expect_ino=lease.uplink_ino, owner=owner)
+            # On every kernel: the jail's up0 and its gateway-side peer must both still exist.
+            # A gateway that died took the veth pair with it -- even when its replacement got
+            # the same (recycled) identity, this jail's path is gone: the SLOT is stale (T1).
+            for ns, dev in ((jail.netns, UP_NAME), (lease.uplink.netns, lease.peer)):
+                show = self._run([self.cfg.ip, "-n", ns, "link", "show", "dev", dev],
+                                 capture_output=True, check=False, timeout=10)
+                if show.returncode != 0:
+                    # No current_gen (ruling C): this proves only THIS jail's path is gone. The
+                    # gen just matched, so the gateway is unchanged and its siblings are fine.
+                    raise HelperError("uplink_replaced",
+                                      f"uplink {jail.net}: {dev} is gone (the gateway this "
+                                      "jail was spawned against died)")
+            # The host's addresses NOW (DHCP, a late docker bridge): any new /32 is blackholed
+            # before forwarding, and an allow that now covers one is skipped.
+            host, allow = self._host_view(jail)
+            needed = _jail_blackholes(self.cfg, allow, host)
+            add = tuple(p for p in needed if p not in jail.net_holes)
+            # An allow whose block is blackholed in this jail (it covered a host address at
+            # spawn) stays closed: routing over it would be EEXIST.
+            allow = tuple(p for p in allow if p not in jail.net_holes)
+            jail.net_state = "tried"
+            try:
+                self._net_run(net_up_argvs(self.cfg, jail.netns, lease, add_blackholes=add,
+                                           allow=allow))
+                jail.net_holes = (*jail.net_holes, *add)
+            except HelperError:
+                jail.net_isolated = False
+                self._isolate_net(jail)
+                raise
+            jail.net_state = "up"
+        evidence = {"uplink": jail.net, "kind": lease.uplink.kind, "exit": lease.uplink.exit,
+                    "netns_id": ino,
+                    "uplink_addr": lease.uplink_addr, "guest_cidr": lease.guest_cidr,
+                    "gateway_ipv4": lease.gateway_ipv4, "jail_addr": lease.jail_addr}
+        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+        _log.info("fc_jail.net_up jail=%s uplink=%s guest=%s", jail.id, jail.net, lease.guest_cidr)
+        return {"uplink": jail.net, "exit": lease.uplink.exit, "netns_id": ino,
+                "uplink_addr": lease.uplink_addr, "state_digest": digest}, []
 
     def op_seal(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         jail = self._jail_of(owner, req["jail"])
@@ -1618,10 +2980,13 @@ class Helper:
             rootfs = jail.assets[1]
             self._assets[rootfs].refs += 1
             self._gens[gid] = Gen(id=gid, owner=owner, dir=gdir, rootfs=rootfs,
-                                  mem_bytes=mem_bytes)
+                                  mem_bytes=mem_bytes, net=jail.net)
             owner.gens.add(gid)
         _log.info("fc_jail.published gen=%s from=%s mem=%d", gid, jail.id, mem_bytes)
-        return {"gen": gid, "dir": gdir}, []
+        out: dict[str, Any] = {"gen": gid, "dir": gdir}
+        if jail.net is not None:
+            out["net"] = jail.net
+        return out, []
 
     def op_destroy(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         jail = self._jail_of(owner, req["jail"])
@@ -1642,6 +3007,7 @@ class Helper:
     def _kill_and_wait(self, jail: Jail, *, timeout: float) -> bool:
         if jail.exited():
             return True
+        self._isolate_net(jail)
         self._signal(jail, signal.SIGKILL)
         if jail.proc is None:
             return False
@@ -1675,7 +3041,15 @@ class Helper:
         if not jail.lock.acquire(blocking=wait):
             raise HelperError("busy", f"{jail.id} is in use; retried")
         try:
-            self._destroy_locked(jail)
+            # Z5 (marla full sweep): an in-flight net_up holds net_lock across its checks and
+            # argvs -- it finishes against its OWN netns before the netns (and the id) go.
+            # Lock order: jail.lock -> jail.net_lock (nothing holds net_lock waiting for lock).
+            if not jail.net_lock.acquire(blocking=wait):
+                raise HelperError("busy", f"{jail.id}: a net_up is in flight; retried")
+            try:
+                self._destroy_locked(jail)
+            finally:
+                jail.net_lock.release()
         finally:
             jail.lock.release()
 
@@ -1700,8 +3074,20 @@ class Helper:
         if jail.profile is not None:
             _remove_profile(jail.profile)
             jail.profile = None
-        self._run([self.cfg.ip, "netns", "del", jail.netns], capture_output=True,
-                  check=False, timeout=10)
+        # net/1: the addresses stay this jail's until its netns AND its gateway-side peer are
+        # confirmed gone; otherwise this raises and the monitor retries. ANY failure here
+        # reaches the monitor (ruling L): a plain exception must never bypass it.
+        jail.net_isolated = True          # every later net_up on this jail is refused (Z5)
+        try:
+            self._run([self.cfg.ip, "netns", "del", jail.netns], capture_output=True,
+                      check=False, timeout=10)
+            self._teardown_net(jail)
+        except HelperError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - routed to the monitor, never swallowed
+            jail.orphaned = True
+            raise HelperError("cleanup_failed",
+                              f"{jail.id}: network teardown: {type(exc).__name__}: {exc}") from exc
         with contextlib.suppress(FileNotFoundError):
             os.unlink(_jp(str(self.cfg.bin_dir), exec_name(jail.id)))
         errs: list[str] = []
@@ -1830,6 +3216,12 @@ class Helper:
             raise
         finally:
             os.close(dir_fd)
+        uplink_map = uplink_map_path(cfg.socket_path)
+        if cfg.uplinks:
+            self.write_uplink_map(uplink_map)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(uplink_map)
         srv.settimeout(1.0)
         threading.Thread(target=self._monitor_loop, daemon=True, name="fcj-monitor").start()
         slots = threading.BoundedSemaphore(self.cfg.max_conns)
@@ -1955,7 +3347,8 @@ class Helper:
                 result, out_fds = self.handle(owner, req, fds)
                 reply = {"ok": True, **result}
             except HelperError as exc:
-                reply = {"ok": False, "error": exc.code, "detail": exc.detail[:2000]}
+                reply = {**exc.extra, "ok": False, "error": exc.code,
+                         "detail": exc.detail[:2000]}
             except Exception as exc:  # noqa: BLE001 - reported, never crashes the helper
                 _log.exception("fc_jail.op_failed op=%s", req.get("op"))
                 reply = {"ok": False, "error": "internal", "detail": type(exc).__name__}
@@ -2189,6 +3582,12 @@ def _resolution_nodes(path: str) -> "list[str]":
     return seen
 
 
+def uplink_map_path(socket_path: Path) -> Path:
+    """Where a helper publishes its uplink map: named after ITS socket, so helpers sharing a
+    socket directory never read, replace or remove each other's."""
+    return socket_path.with_name(socket_path.name + ".uplinks.json")
+
+
 def private_socket_prefix(socket_path: Path) -> str:
     """The prefix of the names a helper binds before renaming its socket into place: short and
     fixed-length (sun_path), and distinct per configured socket name (a shared directory)."""
@@ -2262,7 +3661,19 @@ def parse_args(argv: "list[str] | None" = None) -> HelperConfig:
     ap.add_argument("--max-gens-per-owner", type=int, default=4)
     ap.add_argument("--max-conns", type=int, default=128)
     ap.add_argument("--max-conns-per-peer", type=int, default=32)
+    ap.add_argument("--uplink", action="append", default=[], metavar="NAME=/run/netns/NS[,..]",
+                    help="net/1: a gateway netns networked jails may use, "
+                         "NAME=/run/netns/<ns>,exit=tor|openvpn|wireguard[,kind=routed|proxy-only][,max=N] "
+                         "(repeatable; exit= is what the gateway IS, required)")
+    ap.add_argument("--net-pool", default="10.252.0.0/16",
+                    help="guest /30 leases (default avoids fc-netd's 10.250.0.0/16)")
+    ap.add_argument("--link-pool", default="10.251.0.0/16", help="jail<->gateway veth /31s")
+    ap.add_argument("--sysctl", default="/usr/sbin/sysctl")
     ns = ap.parse_args(argv)
+    try:
+        uplinks = tuple(parse_uplink(spec) for spec in ns.uplink)
+    except ValueError as exc:
+        ap.error(str(exc))
     try:
         gid = int(ns.socket_group)
     except ValueError:
@@ -2279,7 +3690,8 @@ def parse_args(argv: "list[str] | None" = None) -> HelperConfig:
         jail_pids_max=ns.jail_pids_max, max_jails=ns.max_jails,
         max_jails_per_owner=ns.max_jails_per_owner, max_owners=ns.max_owners,
         max_gens_per_owner=ns.max_gens_per_owner, max_conns=ns.max_conns,
-        max_conns_per_peer=ns.max_conns_per_peer,
+        max_conns_per_peer=ns.max_conns_per_peer, uplinks=uplinks, net_pool=ns.net_pool,
+        link_pool=ns.link_pool, sysctl=ns.sysctl,
     )
 
 

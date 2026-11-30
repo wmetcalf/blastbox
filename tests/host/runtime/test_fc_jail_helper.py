@@ -94,6 +94,10 @@ def test_well_formed_requests_validate():
     _spawn_req(ready_listener=1),
     _spawn_req(mode="exec"),
     _spawn_req(kernel="/boot/vmlinuz"),
+    # `$` also matches before a trailing newline: every id must match IN FULL.
+    {"op": "status", "jail": JID + "\n"},
+    {"op": "discard", "gen": "g" + "a" * 32 + "\n"},
+    _spawn_req(kernel="a" + "0" * 32 + "\n"),
 ])
 def test_malformed_requests_are_refused(bad):
     with pytest.raises(h.ProtocolError):
@@ -178,8 +182,18 @@ def test_profile_is_per_jail_and_names_the_exact_listener_path(tmp_path):
 
 
 # --------------------------------------------------------------------------- live helper
+def spawn_fake_fc(root) -> "subprocess.Popen[bytes]":
+    """A fake Firecracker child. It dies with the test PROCESS (its stdin is a lifetime pipe),
+    and the runtime conftest reaps every live one after each test, pass or fail (AB7, AC7)."""
+    return subprocess.Popen([sys.executable, "-c", FAKE_FC, str(root)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
 FAKE_FC = r"""
-import os, signal, socket, sys, time
+import os, signal, socket, sys, threading, time
+# AC7: die with the test PROCESS, never orphaned -- stdin is a lifetime pipe whose EOF comes
+# when the test process exits (PR_SET_PDEATHSIG fired on the CREATING THREAD's exit instead).
+threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
 root = sys.argv[1]
 os.chdir(root)
 api = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -197,8 +211,10 @@ while True:
 class _SameUid:
     def __init__(self) -> None:
         self._free = [os.getuid()]
+        self.taken = 0          # counted, so "no uid was taken" can actually fail
 
     def take(self) -> int:
+        self.taken += 1
         return os.getuid()
 
     def give(self, uid: int) -> None:
@@ -244,8 +260,7 @@ class _Env:
         self.argvs.append(list(argv))
         jail_id = argv[argv.index("--id") + 1]
         root = self.cfg.chroot_base / h.exec_name(jail_id) / jail_id / "root"
-        return subprocess.Popen([sys.executable, "-c", FAKE_FC, str(root)],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return spawn_fake_fc(root)
 
     def asset(self, kind: str, data: bytes) -> str:
         p = self.tmp / f"src-{kind}"

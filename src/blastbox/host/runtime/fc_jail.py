@@ -32,6 +32,7 @@ from blastbox.errors import HostDiskTimeout
 from blastbox.host.runtime.fc_jail_helper import (
     JAIL_API_SOCK,
     MAX_MSG,
+    NET_FEATURE,
     PROTOCOL_VERSION,
     READY_PORT,
     decode,
@@ -71,7 +72,8 @@ _SLOW_OPS = {"asset": 900.0, "spawn": 900.0, "publish": 900.0}
 _TICK_BUDGET_S = 5.0
 #: spawn errors the helper raises before the jail is registered: nothing to clean up.
 _REFUSED_BEFORE_REGISTRATION = frozenset({"unknown_asset", "unknown_gen", "exists", "exhausted",
-                                          "bad_request", "unknown_jail"})
+                                          "bad_request", "unknown_jail", "uplink_unavailable",
+                                          "uplink_replaced"})
 _BUSY_RETRIES = 6
 
 
@@ -82,11 +84,46 @@ class JailError(RuntimeError):
         super().__init__(f"fc jail helper: {code}{': ' + detail if detail else ''}")
         self.code = code
         self.detail = detail
+        #: Structured facts of a refusal (e.g. ``current_gen`` for uplink_replaced).
+        self.info: dict[str, Any] = {}
         #: The helper answered and the answer will not change by retrying (this uid is not
         #: allowed, the protocols disagree): a startup gate must DECIDE on it, not defer it.
         self.decided = decided or code == "forbidden"
         if code in INFRA_CODES:
             self.host_io = True
+
+
+@dataclass(frozen=True)
+class JailNet:
+    """A networked jail's addressing, as the helper chose it (spawn reply ``net``). A boot jail
+    has only its NIC: no lease, so the addresses are None."""
+
+    uplink: str
+    mac: str
+    guest_cidr: "str | None"
+    gateway_ipv4: "str | None"
+    uplink_addr: "str | None"
+    #: The gateway netns generation (its namespace ID, cookie, or inode only under the helper's
+    #: ``identity=inode``) this jail was spawned against; None from a helper that predates it.
+    uplink_gen: "int | None" = None
+
+    @classmethod
+    def from_reply(cls, raw: object) -> "JailNet":
+        if not isinstance(raw, dict):
+            raise JailError("protocol", "spawn: malformed net reply")
+        try:
+            return cls(uplink=str(raw["uplink"]), mac=str(raw["mac"]),
+                       guest_cidr=_opt_str(raw["guest_cidr"]),
+                       gateway_ipv4=_opt_str(raw["gateway_ipv4"]),
+                       uplink_addr=_opt_str(raw["uplink_addr"]),
+                       uplink_gen=(int(raw["uplink_gen"]) if isinstance(raw.get("uplink_gen"), int)
+                                   and not isinstance(raw.get("uplink_gen"), bool) else None))
+        except KeyError as exc:
+            raise JailError("protocol", f"spawn: net reply lacks {exc}") from exc
+
+
+def _opt_str(value: object) -> "str | None":
+    return None if value is None else str(value)
 
 
 @dataclass(frozen=True)
@@ -110,6 +147,15 @@ class JailSettings:
         return cls(enabled=enabled, socket_path=sock)
 
 
+def error_from_reply(reply: object) -> JailError:
+    """The JailError a refusal reply stands for, structured facts kept in ``.info``."""
+    if not isinstance(reply, dict):
+        return JailError("protocol", "")
+    exc = JailError(str(reply.get("error", "error")), str(reply.get("detail", "")))
+    exc.info = {k: v for k, v in reply.items() if k not in ("ok", "error", "detail")}
+    return exc
+
+
 def opt_out_hint() -> str:
     return (f"set {ENV_JAILER}=off to run Firecracker unjailed (NOT recommended), or install "
             f"and start the jail helper (docs/HOST-PREP.md, 'Firecracker jail helper')")
@@ -124,6 +170,7 @@ class JailClient:
         self._assets: dict[tuple[str, tuple[int, ...]], str] = {}
         self._assets_lock = threading.Lock()
         self.info: dict[str, Any] = {}
+        self._spawn_net: dict[str, JailNet] = {}
 
     # ------------------------------------------------------------------ transport
     def call(self, op: str, *, fds: "tuple[int, ...]" = (), timeout_s: "float | None" = None,
@@ -216,9 +263,7 @@ class JailClient:
         if not isinstance(reply, dict) or not reply.get("ok"):
             for fd in got:
                 os.close(fd)
-            code = reply.get("error", "error") if isinstance(reply, dict) else "protocol"
-            detail = reply.get("detail", "") if isinstance(reply, dict) else ""
-            raise JailError(str(code), str(detail))
+            raise error_from_reply(reply)
         return reply, got
 
     def _one_fd(self, op: str, **fields: Any) -> "tuple[dict[str, Any], int]":
@@ -240,6 +285,26 @@ class JailClient:
                             decided=True)
         self.info = reply
         return reply
+
+    @property
+    def supports_net(self) -> bool:
+        """The helper speaks net/1 (from hello). Without it networked FC is unavailable on this
+        host -- and a ``net`` key is never sent: an old helper refuses unknown keys."""
+        features = self.info.get("features")
+        return isinstance(features, list) and NET_FEATURE in features
+
+    @property
+    def identity(self) -> "str | None":
+        """How the helper identifies gateway netns (hello): ``nsid``, ``cookie`` or ``inode``
+        (weak: it offers no uplink, so a networked pool serves offline). None = an older helper."""
+        value = self.info.get("identity") if self.supports_net else None
+        return value if isinstance(value, str) else None
+
+    @property
+    def uplinks(self) -> "dict[str, dict[str, Any]]":
+        raw = self.info.get("uplinks") if self.supports_net else None
+        return {str(k): v for k, v in raw.items() if isinstance(v, dict)} if isinstance(
+            raw, dict) else {}
 
     def asset(self, kind: str, path: str) -> "tuple[str, tuple[int, int, int, int]]":
         """Register ``path`` (opened HERE, with the dispatcher's own permissions) as a boot asset.
@@ -270,12 +335,26 @@ class JailClient:
 
     def spawn(self, jail_id: str, *, mode: str, mem_mib: int, vcpus: int,
               outdisk_mib: int = 16, kernel: "str | None" = None, rootfs: "str | None" = None,
-              gen: "str | None" = None, ready_listener: bool = False) -> "socket.socket | None":
-        """Start a jailed firecracker (API socket mode). Returns the READY listener when asked."""
+              gen: "str | None" = None, ready_listener: bool = False,
+              net: "str | None" = None) -> "socket.socket | None":
+        """Start a jailed firecracker (API socket mode). Returns the READY listener when asked.
+
+        ``net`` names an uplink the helper advertised (net/1); the jail's addressing is then
+        available from :meth:`last_spawn_net`. Without ``net`` the request is byte-identical to
+        a pre-net/1 dispatcher's."""
+        fields: dict[str, Any] = {}
+        if net is not None:
+            if not self.supports_net or net not in self.uplinks:
+                raise JailError("net_unsupported",
+                                f"the jail helper does not offer uplink {net!r} (features "
+                                f"{self.info.get('features')}, uplinks {sorted(self.uplinks)})",
+                                decided=True)
+            fields["net"] = net
         try:
             reply, fds = self.call("spawn", jail=jail_id, mode=mode, kernel=kernel,
                                    rootfs=rootfs, gen=gen, outdisk_mib=outdisk_mib,
-                                   mem_mib=mem_mib, vcpus=vcpus, ready_listener=ready_listener)
+                                   mem_mib=mem_mib, vcpus=vcpus, ready_listener=ready_listener,
+                                   **fields)
         except JailError as exc:
             if exc.code not in _REFUSED_BEFORE_REGISTRATION:
                 # The helper may have STARTED the jail and only the reply was lost (a timeout,
@@ -285,6 +364,18 @@ class JailClient:
 
                 _park_or_destroy(JailedProcess(self, jail_id))
             raise
+        if net is not None:
+            try:
+                jnet = JailNet.from_reply(reply.get("net"))
+            except JailError:
+                for fd in fds:
+                    os.close(fd)
+                from blastbox.host.runtime.fc_snapshot_launcher import _park_or_destroy
+
+                _park_or_destroy(JailedProcess(self, jail_id))
+                raise
+            with self._assets_lock:
+                self._spawn_net[jail_id] = jnet
         if ready_listener:
             if len(fds) != 1:
                 for fd in fds:
@@ -302,6 +393,17 @@ class JailClient:
 
     def status(self, jail_id: str, timeout_s: "float | None" = None) -> "dict[str, Any]":
         return self.call("status", jail=jail_id, timeout_s=timeout_s)[0]
+
+    def last_spawn_net(self, jail_id: str) -> "JailNet | None":
+        """The addressing of networked jail ``jail_id`` (taken once, by its runtime)."""
+        with self._assets_lock:
+            return self._spawn_net.pop(jail_id, None)
+
+    def net_up(self, jail_id: str) -> "dict[str, Any]":
+        """Open a SEALED networked jail's path to its uplink; returns the Safety Label evidence
+        (uplink, gateway netns generation, uplink address, state digest)."""
+        reply = self.call("net_up", jail=jail_id)[0]
+        return {k: reply.get(k) for k in ("uplink", "netns_id", "uplink_addr", "state_digest")}
 
     def signal(self, jail_id: str, sig: str) -> None:
         self.call("signal", jail=jail_id, sig=sig)
@@ -448,6 +550,9 @@ class JailedProcess:
 
     def seal(self) -> None:
         self._client.seal(self.jail_id)
+
+    def net_up(self) -> "dict[str, Any]":
+        return self._client.net_up(self.jail_id)
 
     def copy_outdisk(self, dest: Path) -> None:
         """Copy the jail's output disk into ``dest`` (a dispatcher-owned file), sparsely.

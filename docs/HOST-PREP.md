@@ -365,6 +365,95 @@ descriptors, never as paths.
 - **Not jailed:** `blastbox`'s build-time CPU-feature probe (`cpu_probe`) still runs firecracker
   directly; it boots the operator's own image, never a sample.
 
+#### Networked jails (net/1 uplinks)
+
+A jail is offline (an empty netns) unless the dispatcher asks for one of the **uplinks the operator
+declared** on the helper's command line. Design: `docs/design/fc-network-through-jail.md`.
+
+```sh
+--uplink mailtor=/run/netns/bbgw-mailtor,exit=tor[,kind=routed|proxy-only][,max=16][,total=64][,allow=P+P]
+--net-pool 10.252.0.0/16    # guest /30 leases (inside RFC1918, /16../28, no overlap with a host route)
+--link-pool 10.251.0.0/16   # jail<->gateway veth /31s (same rules, disjoint from --net-pool)
+--sysctl /usr/sbin/sysctl
+```
+
+`exit=` (required: `tor`, `openvpn` or `wireguard`) is what the gateway behind the uplink IS --
+declared here, by root, never by the dispatcher. With the networked dispatcher (PR 5), a warm job
+runs on the uplink only when its personality's exit matches; a mismatch runs cold. On a node with a
+certificate, an `openvpn` / `wireguard` uplink needs the `credentials` grant for its warm jobs.
+
+**Upgrading the jail helper:** every `--uplink` now declares what its gateway IS with
+`exit=tor|openvpn|wireguard`. An `--uplink` without it is disabled (logged at ERROR, reported by
+hello, `uplinks.json` and the PR 4 preflight's fc-net check); offline jails keep running and
+dispatchers on that uplink run egress cold. Add `exit=` and restart the helper (this kills every
+live microVM); with the networked dispatcher (PR 5), each dispatcher re-admits the uplink at the base
+rebuild that restart forces, so no dispatcher restart is needed. Choose `exit=` from the gateway
+container, never from the personalities' labels: a label that differs from it routes cold.
+
+**Migrating from fc-netd:** fc-netd (0.1.46+g8089a91) uses `10.250.0.0/16` on host taps. Keep the
+helper's `--net-pool` distinct while any fc-netd stack still runs (the default, `10.252.0.0/16`, is).
+A pool that overlaps a host route refuses networked jails only while the overlap exists: the host
+routes are re-checked at every networked spawn, so no helper restart is needed once those leases
+are gone.
+
+An uplink is a **gateway container's network namespace**, bound under `/run/netns` by the operator
+(for example `ip netns attach bbgw-mailtor <gateway pid>`). The gateway image owns ALL policy (tor
+TransPort, wg, an allowlist proxy) and must drop sibling-to-sibling forwarding
+(`iifname "bbu*" oifname "bbu*" drop`) or, for `kind=proxy-only`, run with forwarding off. The
+helper never writes the host's firewall, and writes no netfilter anywhere: for a networked restore
+it creates, INSIDE the jail's own netns, a persistent `tap0` owned by the jail uid and a veth `up0`
+whose peer `bbu<11 hex>` it moves into the gateway netns, with strict `rp_filter`, IPv6 disabled and
+forwarding off until the dispatcher's `net_up` (accepted only after `seal`). In the gateway netns it
+adds only the peer's /31 address, brings it up, and adds the route to that jail's /30.
+
+- Before forwarding is turned on, every networked jail netns gets **blackhole routes** for both
+  lease pools (the other jails), every `local` and `broadcast` route in any of the host's routing
+  tables (`ip -4 route show table all type local|broadcast`: interface addresses, subnet broadcasts,
+  lo prefixes, AnyIP routes, in table local, main or a numbered table; 127/8 is blackholed whole;
+  a /0 such route in a numbered table -- TPROXY's, consulted only under an fwmark rule -- is skipped
+  with a warning, while one in local, main or default refuses networked jails ("host treats every
+  destination as local"), even behind a default route in main), read with the address list at helper start and RE-READ at
+  every spawn and net_up, so a DHCP or late docker-bridge address is
+  covered for jails that reach net_up after it appears; an unreadable list refuses only that
+  spawn/net_up and clears on the next good read; the unit orders the helper after
+  `network-online.target`), 169.254/16, Azure's WireServer 168.63.129.16, 127/8, 0/8, 100.64/10, 224/4,
+  198.18/15, 240/4 and RFC1918: sibling,
+  host and metadata isolation is the helper's guarantee, not the gateway image's. An uplink whose
+  upstream is legitimately RFC1918 names EXACT prefixes with `allow=10.20.0.0/16+192.168.5.0/24`
+  (an allow overlapping a host address, a `local` route or a broadcast route shorter than /32 is
+  skipped, with an error
+  naming it -- the host blackhole always wins; an allow that merely contains a host subnet
+  broadcast stays routed, with that /32 blackholed; root config only; canonicalised; refused if it overlaps a lease pool in any way, or is not inside
+  RFC1918); those are routed to its gateway. The pool and non-RFC1918 blackholes are never lifted.
+- `max` is per dispatcher (one stack cannot starve another), `total` (default 4 x `max`) across all
+  of them; hitting either fails the spawn with `exhausted` and logs an error naming the knob.
+- The helper writes `<socket>.uplinks.json` (e.g. `helper.sock.uplinks.json`, root:<socket
+  group> 0640) next to its socket -- named per socket, so helpers sharing a directory never touch
+  each other's: the uplink names,
+  netns names, kinds and caps, for a root `blastbox preflight` (PR 4; the helper never answers root).
+- The uplink netns name must start with a letter (iproute2 reads an all-digit `netns` as a PID).
+- The uplink netns is re-verified at every networked spawn (a network namespace owned by the initial
+  user namespace; not the host's, the helper's, the calling dispatcher's or a jail's). The first
+  time a gateway netns instance is used (by namespace ID: NS_GET_ID, else SO_NETNS_COOKIE; a
+  kernel with neither, 5.10 LTS, offers no uplink and (PR 4) preflight fc-net WARNs; a probe with no
+  definite answer at startup is `pending`: re-probed lazily by the helper, no uplink offered
+  meanwhile; a running networked dispatcher (PR 5) re-decides at its next base rebuild -- restart it
+  to re-decide now), its orphan peers are swept and its routes are
+  checked against the pools: a route INSIDE a pool, or a kernel (connected, `proto kernel`) subnet
+  overlapping one, is a conflict; supernets (OpenVPN `def1` 0.0.0.0/1 + 128.0.0.0/1, a pushed
+  10.0.0.0/8, wg-quick's `10.0.0.0/8 dev wg0`, tun2socks' `0.0.0.0/1 dev tun0`) are not. An uplink
+  marked unavailable is re-checked on the next networked spawn and recovers once its routes are
+  fixed.
+- Nothing about one uplink is fatal to the helper: a gateway that is not up, a conflicting route
+  or a peer that will not go marks THAT uplink unavailable (hello reports `netns_id: null` and
+  `error`; spawns and `net_up` on it are refused, naming it) and offline jails keep running. A
+  host route conflicting with a pool disables networked jails the same way.
+- Addresses are freed only after the jail's netns is gone AND its gateway-side peer is confirmed
+  absent. At startup (and on first use of a gateway netns) the helper deletes `bbu*` peers a
+  previous instance left there. One uplink netns belongs to one helper instance.
+- Unjailed Firecracker (`BLASTBOX_FC_JAILER=off`) has no networked mode: networked FC requires this
+  helper.
+
 Removal: `sudo systemctl disable --now blastbox-fc-jail-helper && sudo rm
 /etc/systemd/system/blastbox-fc-jail-helper.service && sudo rm -r /usr/local/libexec/blastbox
 /srv/blastbox-fc-jail` (the helper removes its network namespaces, `bbfcj-*`, and AppArmor profiles,
