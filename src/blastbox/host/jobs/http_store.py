@@ -49,16 +49,23 @@ Nothing here tries to be cleverer than the reclaim path.
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import json as _json
 import logging
+import math
 import os
+import re
+import stat
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterator, Literal, Protocol
 
 from blastbox.host import node_auth
 
@@ -71,7 +78,40 @@ _log = logging.getLogger("blastbox.host.jobs.http_store")
 Response = tuple[int, "dict[str, Any] | None"]
 Transport = Callable[..., Response]
 
+
+class StreamResponse(Protocol):
+    """One streamed response: its status, case-insensitive headers and the body in chunks."""
+
+    status: int
+    headers: Any
+
+    def chunks(self) -> Iterator[bytes]: ...
+
+
+#: ``stream(method, path, *, headers, body, content_length)`` -> a context manager yielding a
+#: :class:`StreamResponse`. The data plane's seam: inputs and result tars are streamed, never
+#: held in memory, and the default implementation never follows a redirect.
+StreamTransport = Callable[..., "contextlib.AbstractContextManager[StreamResponse]"]
+
 DEFAULT_TIMEOUT_S = 30.0
+#: Socket timeout for the streamed routes. A result PUT is answered only after the control
+#: plane has spooled, vetted, extracted and fsynced the whole tree, so the JSON timeout is too
+#: short for it.
+STREAM_TIMEOUT_S = 300.0
+
+#: The same job-id shape the Go agent accepts (`wire.ValidJobID`). It names a path segment on
+#: the wire and a file under claims_dir here, so anything else is refused before either.
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+#: put_result: retries after the first attempt, and the ceiling on any one Retry-After.
+_PUT_RETRIES = 5
+_RETRY_AFTER_CAP_S = 30.0
+_RETRY_AFTER_DEFAULT_S = 2.0
+#: A JSON answer on a streamed route is a few dozen bytes; refuse to buffer more than this.
+_MAX_STREAM_JSON = 64 * 1024
+#: A persisted claim file is a few hundred bytes; anything bigger is not one of ours.
+_MAX_CLAIM_FILE = 64 * 1024
+_CLAIM_TMP_PREFIX = ".claim-"
 
 #: How many claims to remember. Bounds the map while keeping a settled job readable long
 #: enough for dispatch's terminal `finally` to read it back three times. A dispatcher does not
@@ -117,6 +157,51 @@ class NodeStoreUnsupported(NotImplementedError):
 _MAX_SENT_EXCLUDE = 256
 
 
+@dataclass(frozen=True)
+class PutResult:
+    """What the control plane said about an uploaded result tar.
+
+    ``accepted`` (stored, the finalizer will judge it), ``done`` / ``failed`` (a replay of an
+    upload the finalizer has already judged), ``retry`` (the retries ran out: nothing is known
+    to be stored), ``lost`` (403/409: this node no longer holds the claim).
+    """
+
+    status: Literal["accepted", "done", "failed", "retry", "lost"]
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class PersistedClaim:
+    """A claim this node wrote to ``claims_dir`` so a restart can release or fail it."""
+
+    job_id: str
+    claim_id: str
+    receipt: str
+    claimed_at: float
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: the 3xx surfaces as an HTTPError carrying its status.
+
+    Following one would re-send the session token and the claim receipt headers to whatever
+    the Location names, and on the input route would accept bytes from somewhere other than
+    the control plane. The Go agent refuses redirects the same way (`CheckRedirect`).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+class _UrllibStream:
+    def __init__(self, resp: Any) -> None:
+        self._resp = resp
+        self.status: int = int(resp.getcode())
+        self.headers = resp.headers
+
+    def chunks(self) -> Iterator[bytes]:
+        return iter(lambda: self._resp.read(1 << 20), b"")
+
+
 class HttpJobStore:
     """A node's view of the queue: only what it is entitled to, over an authenticated link."""
 
@@ -133,8 +218,10 @@ class HttpJobStore:
         key_path: "Path | str | None" = None,
         ca_path: "Path | str | None" = None,
         transport: Transport | None = None,
+        stream_transport: StreamTransport | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         env_only: bool = True,
+        claims_dir: "Path | str | None" = None,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._timeout = timeout_s
@@ -158,6 +245,16 @@ class HttpJobStore:
             or (Path(os.environ.get("BLASTBOX_PKI_DIR", "/var/lib/blastbox/pki")
                      if env_only else self._cert_path.parent) / "ca.crt"))
         self._transport = transport or self._urllib_transport
+        self._stream_transport: StreamTransport = stream_transport or self._urllib_stream
+        #: Where each held claim is persisted (``<job_id>.json``, 0600) so a restarted node
+        #: can release or fail what it held. None: not persisted (embedders, tests). Created
+        #: on the first claim, never at construction.
+        self._claims_dir: Path | None = Path(claims_dir) if claims_dir is not None else None
+        #: Serialises claim-FILE writes and removals, so a release of one generation cannot
+        #: delete the file a concurrent re-claim just wrote. Never held across a request.
+        self._claims_io_lock = threading.Lock()
+        #: put_result's back-off sleep; a seam so tests need not wait.
+        self._sleep: Callable[[float], None] = time.sleep
         # ONE lock over the session, because a dispatcher claims from several threads and
         # an unsynchronised renew would have each of them open its own session -- N
         # handshakes per expiry instead of one, and a thundering herd every 10 minutes.
@@ -185,7 +282,25 @@ class HttpJobStore:
         req.add_header("content-type", "application/json")
         for k, v in (headers or {}).items():
             req.add_header(k, v)
-        context = None
+        try:
+            with self._opener(url).open(req, timeout=self._timeout) as resp:
+                raw = resp.read()
+                return resp.status, (_json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                return exc.code, (_json.loads(raw) if raw else None)
+            except ValueError:
+                return exc.code, None
+
+    def _opener(self, url: str) -> urllib.request.OpenerDirector:
+        """An opener that NEVER follows a redirect, for both the JSON and the streamed routes.
+
+        `urlopen` follows 301/302/303/307 for a GET and copies every header onto the next
+        request -- the session token and the claim receipt included -- so a redirect from
+        anything between the node and its control plane would hand both to the Location host.
+        """
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
         if url.lower().startswith("https://"):
             from blastbox.tls import client_ssl_context
 
@@ -196,18 +311,26 @@ class HttpJobStore:
                 raise ValueError(
                     f"control-plane CA {self._ca_path} not found; copy ca.crt from the "
                     "issuing host (the PUBLIC half only) or set BLASTBOX_NODE_CA")
-            context = client_ssl_context(str(self._ca_path))
+            handlers.append(urllib.request.HTTPSHandler(
+                context=client_ssl_context(str(self._ca_path))))
+        return urllib.request.build_opener(*handlers)
+
+    @contextlib.contextmanager
+    def _urllib_stream(self, method: str, path: str, *, headers: dict | None = None,
+                       body: "BinaryIO | None" = None,
+                       content_length: int | None = None) -> Iterator[StreamResponse]:
+        url = self._base + path
+        req = urllib.request.Request(url, data=body, method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        if body is not None:
+            req.add_header("content-length", str(content_length or 0))
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout,
-                                        context=context) as resp:
-                raw = resp.read()
-                return resp.status, (_json.loads(raw) if raw else None)
+            resp = self._opener(url).open(req, timeout=max(self._timeout, STREAM_TIMEOUT_S))
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            try:
-                return exc.code, (_json.loads(raw) if raw else None)
-            except ValueError:
-                return exc.code, None
+            resp = exc                  # a status like any other, a 3xx included
+        with contextlib.closing(resp):
+            yield _UrllibStream(resp)
 
     # -- session -----------------------------------------------------------------
     def _handshake(self) -> str:
@@ -382,6 +505,8 @@ class HttpJobStore:
             # claims. Position describes the claim, exactly as membership does.
             self._claims.pop(job_id, None)
             self._claims[job_id] = (claim_id, receipt)
+        # OUTSIDE the session lock (file I/O), under the claim-file lock.
+        self._persist_claim(job_id, claim_id, receipt)
 
     def get(self, job_id: str) -> "Job | None":
         """The job, if this node can prove it holds it. Otherwise RAISE -- never None.
@@ -442,6 +567,7 @@ class HttpJobStore:
         if job.status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.EXPIRED,
                           JobStatus.QUEUED):
             self._mark_settled(job_id, generation)
+            self._forget_generation(job_id, generation)
         self._evict_tracked()
         return job
 
@@ -520,6 +646,7 @@ class HttpJobStore:
             if (raw if isinstance(raw, JobStatus) else JobStatus(str(raw))) in (
                     JobStatus.DONE, JobStatus.FAILED, JobStatus.EXPIRED, JobStatus.QUEUED):
                 self._mark_settled(job_id, generation)
+                self._forget_generation(job_id, generation)
         self._evict_tracked()
         return True
 
@@ -549,6 +676,314 @@ class HttpJobStore:
         if expect_status is not None:
             payload["expect_status"] = expect_status
         return self._call("POST", f"/v1/nodes/jobs/{job_id}", json=payload)
+
+    # -- the data plane ------------------------------------------------------------
+    @property
+    def node_id(self) -> str:
+        """This node's id, parsed from its own certificate (see `_node_id_from_cert`)."""
+        return _node_id_from_cert(self._cert_path.read_bytes())
+
+    def node_key_pem(self) -> bytes:
+        """This node's private key, for signing observations. Never logged."""
+        return self._key_path.read_bytes()
+
+    @property
+    def claims_dir(self) -> "Path | None":
+        return self._claims_dir
+
+    def _claim_headers(self, job_id: str) -> "dict[str, str] | None":
+        held = self._claims.get(job_id)
+        if held is None:
+            return None
+        return {"x-blastbox-claim-id": held[0], "x-blastbox-receipt": held[1]}
+
+    @contextlib.contextmanager
+    def _stream_call(self, method: str, path: str, *, headers: dict[str, str],
+                     body_path: "Path | None" = None) -> Iterator[StreamResponse]:
+        """A streamed request with the session header, re-handshaking ONCE on 401 (as `_call`).
+
+        The body is re-opened for the retry: a file half-sent on the first attempt cannot be
+        rewound reliably by every transport.
+        """
+        for attempt in (0, 1):
+            h = dict(headers)
+            h.update(self._auth())
+            with contextlib.ExitStack() as stack:
+                body: "BinaryIO | None" = None
+                length: int | None = None
+                if body_path is not None:
+                    body = stack.enter_context(open(body_path, "rb"))
+                    st = os.fstat(body.fileno())
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"{body_path} is not a regular file")
+                    length = st.st_size
+                resp = stack.enter_context(self._stream_transport(
+                    method, path, headers=h, body=body, content_length=length))
+                if resp.status == 401 and attempt == 0:
+                    with self._lock:
+                        self._token = None
+                    continue
+                yield resp
+                return
+
+    def fetch_input(self, job_id: str, dest: Path, *, max_bytes: int) -> str:
+        """Stream this job's input to *dest* and return its sha256.
+
+        Every failure is a :class:`BlobFetchError`, so dispatch's bounded release applies
+        exactly as it does to a blob store. The body is refused when it is longer than
+        `Content-Length` or *max_bytes*, shorter than `Content-Length`, or does not hash to
+        the `x-blastbox-input-sha256` header; a redirect is never followed. *dest* appears
+        only complete (written beside it, fsynced, renamed into place) and mode 0600.
+        """
+        from blastbox.host.blobs.base import BlobFetchError
+
+        dest = Path(dest)
+        try:
+            return self._fetch_input(job_id, dest, max_bytes)
+        except BlobFetchError:
+            raise
+        except Exception as exc:        # noqa: BLE001 - one failure type for the caller
+            raise BlobFetchError(
+                f"input for job {job_id} could not be fetched ({type(exc).__name__})") from exc
+
+    def _fetch_input(self, job_id: str, dest: Path, max_bytes: int) -> str:
+        from blastbox.host.blobs.base import BlobFetchError, BlobIntegrityError
+
+        if not _valid_job_id(job_id):
+            raise BlobFetchError("invalid job id")
+        if max_bytes <= 0:
+            raise BlobFetchError("no input size limit")
+        claim = self._claim_headers(job_id)
+        if claim is None:
+            raise BlobFetchError(f"no claim receipt held for job {job_id}")
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self._stream_call("GET", f"/v1/nodes/jobs/{job_id}/input",
+                               headers=claim) as resp:
+            if 300 <= resp.status < 400:
+                raise BlobFetchError(
+                    f"control plane answered the input route with a redirect (HTTP "
+                    f"{resp.status}); redirects are never followed")
+            if resp.status != 200:
+                raise BlobFetchError(f"input route answered HTTP {resp.status}")
+            declared: int | None = None
+            raw_len = resp.headers.get("content-length")
+            if raw_len is not None:
+                if not str(raw_len).strip().isdigit():
+                    raise BlobFetchError("malformed Content-Length")
+                declared = int(raw_len)
+                if declared > max_bytes:
+                    raise BlobFetchError(f"input larger than the {max_bytes}-byte limit")
+            want = str(resp.headers.get("x-blastbox-input-sha256") or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", want):
+                raise BlobFetchError("input route sent no usable x-blastbox-input-sha256")
+            limit = max_bytes if declared is None else declared
+            fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.",
+                                       suffix=".part")
+            try:
+                h = hashlib.sha256()
+                got = 0
+                with os.fdopen(fd, "wb") as f:
+                    for chunk in resp.chunks():
+                        got += len(chunk)
+                        if got > limit:
+                            raise BlobFetchError(
+                                "input body longer than Content-Length" if declared is not None
+                                else f"input larger than the {max_bytes}-byte limit")
+                        h.update(chunk)
+                        f.write(chunk)
+                    if declared is not None and got != declared:
+                        raise BlobFetchError("input body shorter than Content-Length")
+                    if h.hexdigest() != want:
+                        raise BlobIntegrityError("input hash differs from the header")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, dest)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+        _fsync_dir_quietly(dest.parent)
+        return want
+
+    def put_result(self, job_id: str, tar_path: Path, *, observation: str | None,
+                   worker_runtime: str, started_at_ms: int,
+                   finished_at_ms: int) -> PutResult:
+        """Upload the raw result tar for the finalizer to judge, and say what became of it.
+
+        401 re-handshakes once (as every call does). 503 -- and any 5xx, 404 from whatever
+        fronts the ingress, 408, 429, or a dropped connection -- is retried up to
+        `_PUT_RETRIES` times, sleeping for `Retry-After` capped at 30 s; when they run out the
+        answer is ``retry`` and nothing is known to be stored. 403/409 are ``lost`` at once
+        and NEVER retried: the claim is someone else's now. Any other refusal (400, 413) is
+        ``failed``: the control plane judged this result and a resend cannot change that.
+        """
+        if not _valid_job_id(job_id):
+            raise ValueError("invalid job id")
+        if not Path(tar_path).is_file():
+            # Checked once, up front: a missing tar is our bug, not the link's, and must not
+            # burn the retry budget as if it were transient.
+            raise ValueError(f"result tar {tar_path} is not a regular file")
+        claim = self._claim_headers(job_id)
+        if claim is None:
+            _log.warning("http_store: no claim receipt held for job=%s; its result cannot be "
+                         "delivered", job_id)
+            return PutResult("lost", "no claim receipt held")
+        headers = {**claim, "content-type": "application/x-tar",
+                   "x-blastbox-worker-runtime": worker_runtime,
+                   "x-blastbox-started-at-ms": str(int(started_at_ms)),
+                   "x-blastbox-finished-at-ms": str(int(finished_at_ms))}
+        if observation is not None:
+            headers["x-blastbox-node-observation"] = observation
+        path = f"/v1/nodes/jobs/{job_id}/result"
+        reason = "no attempt made"
+        for attempt in range(_PUT_RETRIES + 1):
+            delay = _RETRY_AFTER_DEFAULT_S
+            try:
+                with self._stream_call("PUT", path, headers=headers,
+                                       body_path=Path(tar_path)) as resp:
+                    code = resp.status
+                    retry_after = resp.headers.get("retry-after")
+                    body = _read_small_json(resp)
+            except OSError as exc:      # the link, not the answer: retryable
+                reason = f"transport error ({type(exc).__name__})"
+            else:
+                expected = {200: "done", 202: "accepted", 422: "failed"}.get(code)
+                if expected is not None and body is not None and body.get("status") == expected:
+                    r = body.get("reason")
+                    return PutResult(expected,  # type: ignore[arg-type]
+                                     r if isinstance(r, str) and expected == "failed" else None)
+                if code in (403, 409):
+                    _log.warning("http_store: result for job=%s refused with HTTP %d: the "
+                                 "claim is lost", job_id, code)
+                    return PutResult("lost", f"HTTP {code}")
+                if expected is None and 400 <= code < 500 and code not in (401, 404, 408, 429):
+                    detail = body.get("detail") if body else None
+                    return PutResult("failed", f"HTTP {code}" + (
+                        f": {detail[:200]}" if isinstance(detail, str) else ""))
+                reason = f"HTTP {code}"
+                delay = _retry_after_s(retry_after)
+            if attempt == _PUT_RETRIES:
+                break
+            _log.info("http_store: result upload for job=%s not taken (%s); retrying in %.0fs "
+                      "(%d/%d)", job_id, reason, delay, attempt + 1, _PUT_RETRIES)
+            self._sleep(delay)
+        _log.warning("http_store: result upload for job=%s gave up after %d retries (%s)",
+                     job_id, _PUT_RETRIES, reason)
+        return PutResult("retry", reason)
+
+    def heartbeat(self, body: dict) -> dict:
+        """POST /v1/nodes/heartbeat. *body* carries lease receipts, so it is never logged."""
+        status, out = self._call("POST", "/v1/nodes/heartbeat", json=body)
+        if status != 200 or not isinstance(out, dict):
+            raise RuntimeError(f"control plane heartbeat failed (HTTP {status})")
+        return out
+
+    # -- persisted claims ------------------------------------------------------------
+    def _claim_file(self, job_id: str) -> "Path | None":
+        if self._claims_dir is None or not _valid_job_id(job_id):
+            return None
+        return self._claims_dir / f"{job_id}.json"
+
+    def _persist_claim(self, job_id: str, claim_id: str, receipt: str) -> None:
+        """Write ``<claims_dir>/<job_id>.json`` atomically, mode 0600.
+
+        A failure is LOGGED, not raised: the job is already ours on the control plane, and
+        refusing to run it would orphan it exactly as a lost file does. The cost of a lost file
+        is the pre-existing one -- the reclaim timeout picks the job up after a restart.
+        """
+        if self._claims_dir is None:
+            return
+        path = self._claim_file(job_id)
+        if path is None:
+            _log.warning("http_store: job id %r cannot name a claim file; claim not persisted",
+                         job_id[:64])
+            return
+        doc = {"job_id": job_id, "claim_id": claim_id, "receipt": receipt,
+               "claimed_at": time.time()}
+        with self._claims_io_lock:
+            if self._claims.get(job_id) != (claim_id, receipt):
+                return                  # superseded by a newer claim before we got here
+            tmp: str | None = None
+            try:
+                d = self._claims_dir
+                d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                st = d.lstat()
+                if not stat.S_ISDIR(st.st_mode):
+                    raise NotADirectoryError(str(d))
+                if stat.S_IMODE(st.st_mode) != 0o700:
+                    os.chmod(d, 0o700)
+                fd, tmp = tempfile.mkstemp(dir=d, prefix=_CLAIM_TMP_PREFIX, suffix=".tmp")
+                with os.fdopen(fd, "w") as f:
+                    _json.dump(doc, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+                tmp = None
+                _fsync_dir_quietly(d)
+            except OSError as exc:
+                _log.warning("http_store: could not persist the claim on job=%s in %s "
+                             "(errno=%s); a restart will lose it", job_id, self._claims_dir,
+                             exc.errno)
+            finally:
+                if tmp is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+
+    def forget_claim(self, job_id: str) -> None:
+        """Remove this job's claim file. Quiet when there is none."""
+        self._forget_generation(job_id, None)
+
+    def _forget_generation(self, job_id: str, generation: "tuple[str, str] | None") -> None:
+        """Remove the claim file -- unless *generation* is given and is no longer current.
+
+        The same race `_mark_settled` guards: thread A releases job J while thread B re-claims
+        it, and A's removal landing after B's write would delete the file of B's LIVE claim.
+        """
+        path = self._claim_file(job_id)
+        if path is None:
+            return
+        with self._claims_io_lock:
+            if generation is not None and self._claims.get(job_id) != generation:
+                return
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                _log.warning("http_store: could not remove the claim file for job=%s "
+                             "(errno=%s)", job_id, exc.errno)
+
+    def load_persisted_claims(self) -> "list[PersistedClaim]":
+        """Every readable claim file, restored into this store so writes can use it.
+
+        An unreadable file is skipped and LOGGED by name (never by content: it holds a
+        receipt). Restored claims are live, so a restarted node can release or fail them.
+        """
+        d = self._claims_dir
+        if d is None:
+            return []
+        try:
+            names = sorted(e.name for e in os.scandir(d))
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            _log.warning("http_store: cannot list claims dir %s (errno=%s)", d, exc.errno)
+            return []
+        out: list[PersistedClaim] = []
+        for name in names:
+            if not name.endswith(".json") or name.startswith(_CLAIM_TMP_PREFIX):
+                continue
+            try:
+                pc = _read_claim_file(d / name)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                _log.warning("http_store: skipping unreadable claim file %s (%s)", name,
+                             type(exc).__name__)
+                continue
+            out.append(pc)
+        with self._lock:
+            for pc in out:
+                if pc.job_id not in self._claims:
+                    self._claims[pc.job_id] = (pc.claim_id, pc.receipt)
+            self._evict_locked()
+        return out
 
     # -- the surface a node must NOT have ----------------------------------------
     def create(self, job: "Job") -> None:
@@ -648,6 +1083,69 @@ class HttpJobStore:
         if status_code != 200 or not body:
             raise RuntimeError(f"control plane backlog failed (HTTP {status_code})")
         return int(body["queued"])
+
+
+def _valid_job_id(job_id: str) -> bool:
+    return bool(_JOB_ID_RE.fullmatch(job_id)) and job_id not in (".", "..")
+
+
+def _retry_after_s(raw: "str | None") -> float:
+    """Retry-After in seconds, clamped to [0, 30]. A missing or HTTP-date value gets the
+    default: the control plane only ever sends delta-seconds."""
+    try:
+        v = float(str(raw).strip()) if raw is not None else _RETRY_AFTER_DEFAULT_S
+    except ValueError:
+        v = _RETRY_AFTER_DEFAULT_S
+    if not math.isfinite(v):
+        v = _RETRY_AFTER_DEFAULT_S
+    return min(max(v, 0.0), _RETRY_AFTER_CAP_S)
+
+
+def _read_small_json(resp: StreamResponse) -> "dict[str, Any] | None":
+    buf = bytearray()
+    for chunk in resp.chunks():
+        buf += chunk
+        if len(buf) > _MAX_STREAM_JSON:
+            return None
+    try:
+        doc = _json.loads(bytes(buf)) if buf else None
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _fsync_dir_quietly(d: Path) -> None:
+    with contextlib.suppress(OSError):
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _read_claim_file(path: Path) -> PersistedClaim:
+    """One claim file, strictly: regular (never through a symlink), small, and well-formed."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        raw = f.read(_MAX_CLAIM_FILE + 1)
+    if len(raw) > _MAX_CLAIM_FILE:
+        raise ValueError("too large")
+    doc = _json.loads(raw)
+    if not isinstance(doc, dict):
+        raise TypeError("not an object")
+    job_id, claim_id, receipt = doc["job_id"], doc["claim_id"], doc["receipt"]
+    claimed_at = doc["claimed_at"]
+    if not all(isinstance(x, str) and x for x in (job_id, claim_id, receipt)):
+        raise TypeError("ids must be non-empty strings")
+    if not _valid_job_id(job_id) or path.name != f"{job_id}.json":
+        raise ValueError("job id does not match the file name")
+    if isinstance(claimed_at, bool) or not isinstance(claimed_at, (int, float)) \
+            or not math.isfinite(claimed_at):
+        raise TypeError("claimed_at must be a number")
+    return PersistedClaim(job_id=job_id, claim_id=claim_id, receipt=receipt,
+                          claimed_at=float(claimed_at))
 
 
 def _node_id_from_cert(cert_pem: bytes) -> str:
