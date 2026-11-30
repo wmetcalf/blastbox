@@ -464,12 +464,14 @@ def test_refused_set_is_bounded_and_pruned_once_not_queued():
     s = PlacementRefusedSet(limit=3)
     for i in range(5):
         s.add(f"j{i}")
-    assert s.ids() == ("j2", "j3", "j4")           # LRU: oldest dropped
+    assert s.ids() == ("j0", "j1", "j2")           # full: the OLDEST (the wall's head) kept
     store = InMemoryJobStore()
-    for jid, st in (("j2", JobStatus.QUEUED), ("j3", JobStatus.DONE)):
+    for jid, st in (("j0", JobStatus.QUEUED), ("j1", JobStatus.DONE)):
         store.create(Job(job_id=jid, engine="e", filename="f", status=st, created_at=0.0))
-    s.prune(store, force=True)                     # j4 no longer exists, j3 is terminal
-    assert s.ids() == ("j2",)
+    s.prune(store, force=True)                     # j2 no longer exists, j1 is terminal
+    assert s.ids() == ("j0",)
+    s.add("j9")                                    # pruning made room again
+    assert s.ids() == ("j0", "j9")
 
 
 def test_cert_pem_not_read_for_a_job_without_nodes(tmp_path, monkeypatch):
@@ -495,3 +497,59 @@ def test_cert_pem_not_read_for_a_job_without_nodes(tmp_path, monkeypatch):
     assert base.local_placement_refusal(job) is None
     assert base.local_placement_refusal(job) is None
     assert len(reads) == 1
+
+
+@pytest.mark.parametrize("kind", ["db", "vm"])
+def test_a_full_refused_set_keeps_the_head_of_the_wall(tmp_path, monkeypatch, kind):
+    """The OLDEST refused ids are what oldest-first `claim_next` offers next. Evicting them when
+    the set is full put the head of the wall back in front of local work on every pass."""
+    from blastbox.host.jobs.base import PlacementRefusedSet
+    from blastbox.host.runtime.vm_dispatch import VmJobDispatcher
+
+    _clean_env(monkeypatch)
+    limit = 2
+    store = InMemoryJobStore()
+    t0 = time.time()
+    foreign = []
+    for i in range(limit + 3):
+        j = _make_job()
+        j.input_sha256 = "a" * 64
+        j.placement = {"orgs": ["globex"]}
+        j.created_at = t0 - 100 + i
+        store.create(j)
+        foreign.append(j.job_id)
+    local = _make_job()
+    local.input_sha256 = "b" * 64
+    local.created_at = t0
+    store.create(local)
+
+    if kind == "db":
+        blobs = _RecordingBlobs()
+        d = _dispatcher(store, tmp_path, blobs, [])
+
+        def poll():
+            d.dispatch_once()
+            return bool(blobs.fetched)
+    else:
+        d = VmJobDispatcher(store, str(tmp_path), lambda p: ({}, True), engine=_ENGINE_NAME)
+
+        def poll():
+            job = d._claim_next_job()
+            return job is not None and d._claim_is_ours(job) and job.job_id == local.job_id
+    d._placement_refused = PlacementRefusedSet(limit=limit)
+
+    def polls_to_local(cap):
+        for n in range(1, cap + 1):
+            if poll():
+                return n
+        return None
+
+    assert polls_to_local(len(foreign) + 1) is not None          # first pass: judge them all
+    assert d._placement_refused.ids() == tuple(foreign[:limit]), "the head was evicted"
+    # time passes: every deferral expires and the local job is queued again
+    if kind == "db":
+        blobs.fetched.clear()
+    for jid in [*foreign, local.job_id]:
+        store.update(jid, status=JobStatus.QUEUED, claim_id=None, claimable_after=None)
+    # the excluded head is skipped by the store; only the overflow is walked again
+    assert polls_to_local(len(foreign) - limit + 1) is not None, "local work starved"

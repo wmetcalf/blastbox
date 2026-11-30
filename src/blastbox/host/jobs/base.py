@@ -356,7 +356,7 @@ class PlacementRefusedSet:
 
     Placement never changes after submit, so a refusal is permanent for (job, host). Without
     this a DB-backed dispatcher re-claimed the same foreign wall every defer window and never
-    reached local work behind it. Bounded LRU (oldest dropped first); ids are pruned once their
+    reached local work behind it. Bounded, oldest kept (see :meth:`add`); ids are pruned once their
     job is no longer QUEUED (taken by a peer, finished, gone), checked in rotating batches at
     most every ``prune_every_s`` so the cost is bounded. Thread-safe.
     """
@@ -375,11 +375,14 @@ class PlacementRefusedSet:
         self._lock = threading.Lock()
 
     def add(self, job_id: str) -> None:
+        """Remember a refusal. FULL MEANS STOP ADDING -- never evict: the oldest refused ids are
+        the queue prefix oldest-first `claim_next` offers next, so evicting them put the head
+        of the wall back in front of local work. A new id past the limit stays deferred-only
+        until pruning (its peers being taken or finishing) frees room."""
         with self._lock:
-            self._ids.pop(job_id, None)
+            if job_id in self._ids or len(self._ids) >= self._limit:
+                return
             self._ids[job_id] = None
-            while len(self._ids) > self._limit:
-                self._ids.popitem(last=False)
 
     def __contains__(self, job_id: object) -> bool:
         with self._lock:
