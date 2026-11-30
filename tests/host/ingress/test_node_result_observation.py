@@ -196,3 +196,19 @@ def test_header_never_logged(tmp_path, pki_dir, caplog):  # noqa: F811
     assert put(c, hdr, body, **{OBSERVATION_HEADER: h}).status_code == 202
     payload, sig = h.split(".")
     assert payload not in caplog.text and sig not in caplog.text
+
+
+def test_warm_label_admitted_for_every_warm_tier():
+    """The dispatcher stamps "warm" on every warm tier (static and cascade included), so a
+    node granted ANY of them may say so. Tied to WARM_TIERS, not a copy of it."""
+    from blastbox.host.ingress.node_claim import RUNTIME_LABEL_TIERS
+    from blastbox.host.jobs.base import WARM_TIERS
+
+    assert RUNTIME_LABEL_TIERS["warm"] == frozenset(WARM_TIERS)
+    assert {"static", "cascade"} <= RUNTIME_LABEL_TIERS["warm"]
+
+
+@pytest.mark.parametrize("tier", ["static", "cascade"])
+def test_warm_label_from_a_network_endpoint_tier(tmp_path, pki_dir, tier):  # noqa: F811
+    _, c, hdr = _setup(tmp_path, _regrant(pki_dir, (tier,)))
+    assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": "warm"}).status_code == 202

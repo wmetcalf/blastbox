@@ -73,6 +73,7 @@ from pydantic import BaseModel, BeforeValidator, Field, StrictInt, StringConstra
 
 from blastbox.host import node_auth, node_renew
 from blastbox.host.jobs.base import NODE_CLAIM_PREFIX as _NODE_CLAIM_PREFIX
+from blastbox.host.jobs.base import WARM_TIERS
 
 if TYPE_CHECKING:                       # pragma: no cover - typing only
     from fastapi import FastAPI
@@ -94,6 +95,17 @@ DEFAULT_PKI_DIR = "/var/lib/blastbox/pki"
 #: credentials. A separate header lets the two coexist: the API key proves "this caller may
 #: talk to this service at all", the session proves "and it is this node".
 SESSION_HEADER = "x-blastbox-node-session"
+
+#: Which granted tiers (a cert's ``runtimes`` are target_tier names) may report each
+#: ``x-blastbox-worker-runtime`` label on a result upload. seatbelt/nsjail are a node's own
+#: sandboxes and need no grant. runc is the cold docker path, runsc is cold-under-gVisor or the
+#: gvisor tier, and warm is whatever the dispatcher stamps on EVERY warm tier -- tied to
+#: WARM_TIERS so a tier added there is admitted here too.
+RUNTIME_LABEL_TIERS: dict[str, frozenset[str]] = {
+    "runc": frozenset({"cold"}),
+    "runsc": frozenset({"cold", "gvisor"}),
+    "warm": frozenset(WARM_TIERS),
+}
 
 #: Fields a node may write. An ALLOWLIST, because `JobStore.update` accepts any `Job` field
 #: and an authenticated node could otherwise rewrite ``result_dir`` (pointing this host's
@@ -1919,24 +1931,13 @@ def register_node_claim_routes(
     # The ingress only QUARANTINES. It holds no attest key and runs no trust gate; the
     # node-finalizer (a separate process) does both. See blastbox.host.node_results.
     _runtimes_ok = frozenset({"seatbelt", "nsjail", "warm", "runsc", "runc"})
-    #: seatbelt/nsjail are a node's own sandboxes and need no grant. The other labels are what
-    #: the dispatcher stamps on worker_runtime, and the node's cert grants TIERS (target_tier
-    #: names), so each label is admitted only when a tier that produces it is granted: runc is
-    #: the cold docker path, runsc is cold-under-gVisor or the gvisor tier, warm is any warm
-    #: pool (firecracker, gvisor, the VM tiers).
     _ungranted_runtimes = frozenset({"seatbelt", "nsjail"})
-    _runtime_label_tiers = {
-        "runc": frozenset({"cold"}),
-        "runsc": frozenset({"cold", "gvisor"}),
-        "warm": frozenset({"firecracker", "gvisor", "libvirt-vm", "aws-ec2",
-                           "aws-ec2-hibernate", "aws-lambda-microvm", "aws-lambda-snapstart"}),
-    }
 
     def _runtime_granted(runtime: str, grants) -> bool:
         if runtime in _ungranted_runtimes:
             return True
         granted = set(getattr(grants, "runtimes", ()) or ())
-        return bool(granted & _runtime_label_tiers.get(runtime, frozenset()))
+        return bool(granted & RUNTIME_LABEL_TIERS.get(runtime, frozenset()))
 
     def _owned_any(job_id: str, node_id: str, claim_id: str | None, receipt: str | None,
                    org: str):
