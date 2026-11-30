@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import http.client
 import logging
 import os
 import secrets
@@ -124,14 +125,6 @@ def _spki(pub: object) -> bytes:
     return node_renew._spki(pub)
 
 
-def _key_spki(path: Path) -> bytes | None:
-    """SubjectPublicKeyInfo of the key at path; None if absent, unreadable or corrupt."""
-    try:
-        return _spki(_load_key(path).public_key())
-    except (OSError, ValueError):
-        return None
-
-
 def _cert_spki(pem: bytes) -> bytes | None:
     try:
         return _spki(x509.load_pem_x509_certificate(pem).public_key())
@@ -191,13 +184,65 @@ def _write_key_excl(path: Path, k: ec.EllipticCurvePrivateKey) -> None:
     _fsync_dir(path.parent)
 
 
+def _probe(path: Path) -> bytes | None:
+    """A small file's bytes; None ONLY when it is absent or not a usable file (`_Corrupt`).
+
+    Any other read failure (EACCES, EIO, fd exhaustion) is NOT evidence about the file, so
+    it raises `NodeRenewError` and the caller changes nothing.
+    """
+    try:
+        return _read_regular(path)
+    except FileNotFoundError:
+        return None
+    except _Corrupt:
+        return None
+    except OSError as exc:
+        raise NodeRenewError(f"cannot read {path}: {exc.strerror or exc}") from None
+
+
+def _probe_key(path: Path) -> bytes | None:
+    """SPKI of the key at ``path``; None when absent or corrupt, raises when unreadable."""
+    raw = _probe(path)
+    if raw is None:
+        return None
+    try:
+        k = serialization.load_pem_private_key(raw, password=None)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(k, ec.EllipticCurvePrivateKey) or not isinstance(k.curve, ec.SECP256R1):
+        return None
+    return _spki(k.public_key())
+
+
+def _probe_cert(path: Path) -> x509.Certificate | None:
+    raw = _probe(path)
+    if raw is None:
+        return None
+    try:
+        return x509.load_pem_x509_certificate(raw)
+    except ValueError:
+        return None
+
+
 class NodeRenewer:
     """Drives one node's online certificate renewal through its `HttpJobStore`.
 
     ``cert_path``/``key_path`` must be the store's own identity files: the store opens its
     sessions from them, so a renewal that swapped other files would never be used.
-    ``node_ca_path`` (default: the store's CA) verifies an issued cert before it is
-    installed -- a cert the CA did not sign, or for another node, is refused.
+    ``node_ca_path`` (default: the store's CA) is the node's ORG CA: the current cert must
+    verify against it before anything is sent, and an issued cert must verify against it
+    before it is installed. Where the control plane's TLS CA is not the org CA, pass it.
+
+    ONE PROCESS PER IDENTITY. Steps are serialised with an flock on ``<key>.lock``; that
+    lock does NOT interlock with the Go agent's ``<state_dir>/cert.lock``, so a Python node
+    and a Go agent must never share one key/cert pair. Several Python processes sharing an
+    identity are not supported either: the flock only keeps their swaps from interleaving,
+    each one's in-memory resubmit clock is its own.
+
+    Exceptions: :class:`NodeCertExpired` (expired current cert, nothing sent),
+    :class:`RenewRefusedError` (the control plane or the CA check refused), and
+    :class:`NodeRenewError` for everything transient (transport, lock wait, unreadable or
+    unparsable files). The old pair is kept in every case.
     """
 
     def __init__(self, store: "HttpJobStore", *, cert_path: Path, key_path: Path,
@@ -218,15 +263,16 @@ class NodeRenewer:
         self._next_key = _side(key_path, ".next")
         self._csr = _side(key_path, ".next.csr")
         self._prev_key = _side(key_path, ".prev")
+        self._displaced = _side(key_path, ".displaced")
         self._next_cert = _side(cert_path, ".next")
         self._lock_path = _side(key_path, ".lock")
         #: monotonic time of the last accepted POST in this process (None: none yet).
         self._submitted: float | None = None
 
-    # -- locking ---------------------------------------------------------------------
+    # -- locking and the exception contract -----------------------------------------
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
-        """One renewal step at a time per identity, across processes (flock)."""
+        """One renewal step at a time per identity (flock; see the class docstring)."""
         fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600)
         try:
@@ -237,46 +283,116 @@ class NodeRenewer:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"certificate lock {self._lock_path} is held") from None
+                        raise NodeRenewError(
+                            f"certificate lock {self._lock_path} is held") from None
                     time.sleep(0.05)
             yield
         finally:
             os.close(fd)
+
+    @contextlib.contextmanager
+    def _contract(self) -> Iterator[None]:
+        """Map stray faults onto the documented exceptions (never with key material)."""
+        try:
+            with self._locked():
+                yield
+        except NodeRenewError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise NodeRenewError(
+                f"certificate renewal step failed: {type(exc).__name__}: {exc}") from None
+
+    def _request(self, method: str, path: str, *, json: dict | None = None
+                 ) -> tuple[int, dict | None]:
+        try:
+            return self._store.node_call(method, path, json=json)
+        except NodeRenewError:
+            raise
+        except PermissionError as exc:
+            if exc.errno is None:        # the handshake's refusal, not a file's EACCES
+                raise RenewRefusedError(f"control plane refused this node: {exc}") from None
+            raise NodeRenewError(f"{method} {path}: {exc}") from None
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+            raise NodeRenewError(f"{method} {path} failed: {type(exc).__name__}: {exc}") from None
+
+    # -- verification ----------------------------------------------------------------
+    def _anchor(self) -> pki.TrustAnchor:
+        """The node CA. Unreadable -> OSError (transient); unparsable -> refused."""
+        raw = self._ca.read_bytes()
+        try:
+            return pki.TrustAnchor(x509.load_pem_x509_certificate(raw))
+        except ValueError:
+            raise RenewRefusedError(
+                f"node CA {self._ca} is not a PEM certificate (set node_ca_path)") from None
+
+    def _verified(self, pem: bytes) -> bool:
+        """Does ``pem`` verify against the node CA, unexpired, as THIS node's cert?"""
+        anchor = self._anchor()
+        try:
+            return pki.node_identity(anchor, pem).node_id == self._store.node_id
+        except ValueError:
+            return False
+
+    def _check_current(self, cert_pem: bytes) -> None:
+        """The current cert must be this node's under ``self._ca`` before anything is sent:
+        otherwise every issued cert would be refused after the CSR was queued."""
+        anchor = self._anchor()
+        try:
+            ident = pki.node_identity(anchor, cert_pem, allow_expired=True)
+        except ValueError as exc:
+            raise RenewRefusedError(
+                f"the current certificate does not verify against the node CA {self._ca} "
+                f"({exc}); pass node_ca_path= the node's org CA") from None
+        if ident.node_id != self._store.node_id:
+            raise RenewRefusedError(
+                f"the current certificate is for node {ident.node_id!r} under {self._ca}; "
+                "pass node_ca_path= the node's org CA")
 
     # -- recovery --------------------------------------------------------------------
     def recover_pair(self) -> None:
         """Finish or undo a key/cert swap a crash interrupted, leaving a MATCHING pair.
 
         Run at startup (and at the top of every renewal step). A no-op on a matching pair.
+        It never overwrites a key whose bytes are not durably saved elsewhere first, and a
+        key it cannot READ (as opposed to one that is absent or corrupt) stops it with
+        :class:`NodeRenewError` before anything changes.
         """
-        with self._locked():
+        with self._contract():
             self._recover()
 
-    def _verified(self, pem: bytes) -> bool:
-        """Does ``pem`` verify against the node CA, unexpired, as THIS node's cert?"""
-        try:
-            anchor = pki.TrustAnchor(x509.load_pem_x509_certificate(self._ca.read_bytes()))
-            return pki.node_identity(anchor, pem).node_id == self._store.node_id
-        except (OSError, ValueError):
-            return False
+    def _displace(self, raw: bytes) -> None:
+        """Durably keep a key that is about to be overwritten and is saved nowhere else."""
+        target = self._displaced
+        existing = _probe(target)
+        if existing is not None and existing != raw:
+            target = _side(self._key, f".displaced-{time.time_ns()}")
+        _write_atomic(target, raw, 0o600)
 
     def _recover(self) -> bool:
-        """Returns True when a renewed pair was promoted."""
-        cert_spki = None
-        with contextlib.suppress(OSError, ValueError):
-            cert_spki = _cert_spki(_read_regular(self._cert))
-        key_spki = _key_spki(self._key)
-        # 1. A verified <cert>.next for key.next (crash before the key rename) or for the
-        #    current key (crash between the renames): finish the swap.
-        nxt = None
-        with contextlib.suppress(OSError, ValueError):
-            nxt = _read_regular(self._next_cert)
-        if nxt is not None and (nspki := _cert_spki(nxt)) is not None and self._verified(nxt):
-            if _key_spki(self._next_key) == nspki:
-                self._install(cert_spki, key_spki)
+        """Returns True when a renewed pair was promoted (rolled forward)."""
+        cert = _probe_cert(self._cert)
+        cert_spki = _spki(cert.public_key()) if cert is not None else None
+        key_spki = _probe_key(self._key)
+        next_spki = _probe_key(self._next_key)
+        prev_spki = _probe_key(self._prev_key)
+        paired = cert_spki is not None and key_spki == cert_spki
+        nxt_raw = _probe(self._next_cert)
+        nxt = _probe_cert(self._next_cert) if nxt_raw is not None else None
+        # 1. Roll forward: a verified <cert>.next for key.next (crash before the key rename)
+        #    or for the current key (crash between the renames) finishes the swap.
+        if nxt is not None and nxt_raw is not None and self._verified(nxt_raw):
+            nspki = _spki(nxt.public_key())
+            if paired and cert is not None and \
+                    cert.not_valid_before_utc > nxt.not_valid_before_utc:
+                # The working pair is NEWER than the leftover (an operator re-enrolled
+                # by hand): never replace it with an older renewal.
+                _log.warning("node_renew: ignoring a leftover %s older than the current "
+                             "matching pair", self._next_cert)
+            elif next_spki == nspki:
+                self._install(paired)
                 _log.warning("node_renew: completed an interrupted certificate swap")
                 return True
-            if key_spki == nspki:
+            elif key_spki == nspki:
                 with self._store.identity_swap():
                     os.replace(self._next_cert, self._cert)
                     _fsync_dir(self._cert.parent)
@@ -284,40 +400,49 @@ class NodeRenewer:
                     os.unlink(self._csr)
                 _log.warning("node_renew: completed an interrupted certificate swap")
                 return True
-        if cert_spki is None or key_spki == cert_spki:
+        if cert_spki is None or paired:
             return False
-        # 2. The key does not match the cert and no verified <cert>.next finishes it: put
-        #    the working OLD pair back, keeping the displaced key as the pending key.next so
-        #    the issued cert for it can still be fetched and installed.
-        prev_spki = _key_spki(self._prev_key)
-        if prev_spki == cert_spki:
+        # 2. The key does not match the cert. Roll forward first: key.next IS the cert's.
+        key_raw = _probe(self._key)
+        if next_spki == cert_spki:
             with self._store.identity_swap():
-                if key_spki is not None and not self._next_key.exists():
-                    _write_atomic(self._next_key, _read_regular(self._key), 0o600)
-                _write_atomic(self._key, _read_regular(self._prev_key), 0o600)
-            _log.warning("node_renew: restored the previous key to match the current cert")
-            return False
-        if _key_spki(self._next_key) == cert_spki:
-            self._promote_next_key(key_spki)
+                if key_raw is not None:
+                    self._displace(key_raw)
+                os.replace(self._next_key, self._key)
+                _fsync_dir(self._key.parent)
             _log.warning("node_renew: promoted the pending key that matches the current cert")
+            return False
+        # 3. Roll back to the working old pair from key.prev, keeping the displaced key:
+        #    as key.next when free (so its issued cert can still be fetched and installed),
+        #    else in <key>.displaced -- durably, BEFORE the key is overwritten.
+        prev_raw = _probe(self._prev_key) if prev_spki == cert_spki else None
+        if prev_raw is not None:
+            with self._store.identity_swap():
+                if key_raw is not None:
+                    next_raw = _probe(self._next_key)
+                    if next_raw is None:
+                        if os.path.lexists(self._next_key):
+                            os.unlink(self._next_key)          # a corrupt leftover
+                        _write_atomic(self._next_key, key_raw, 0o600)
+                    elif next_raw != key_raw:
+                        self._displace(key_raw)
+                _write_atomic(self._key, prev_raw, 0o600)
+            _log.warning("node_renew: restored the previous key to match the current cert")
             return False
         _log.error("node_renew: key %s does not match cert %s and no saved key does; "
                    "re-enrol this node", self._key, self._cert)
         return False
 
-    def _promote_next_key(self, key_spki: bytes | None) -> None:
-        with self._store.identity_swap():
-            if key_spki is not None:
-                _write_atomic(self._prev_key, _read_regular(self._key), 0o600)
-            os.replace(self._next_key, self._key)
-            _fsync_dir(self._key.parent)
-
-    def _install(self, cert_spki: bytes | None, key_spki: bytes | None) -> None:
+    def _install(self, paired: bool) -> None:
         """Swap in key.next + <cert>.next (both present, verified, matching)."""
+        key_raw = _probe(self._key)
         with self._store.identity_swap():
-            if key_spki is not None and key_spki == cert_spki:
-                # The working pair's key, kept until the next success replaces it.
-                _write_atomic(self._prev_key, _read_regular(self._key), 0o600)
+            if key_raw is not None:
+                if paired:
+                    # The working pair's key, kept until the next success replaces it.
+                    _write_atomic(self._prev_key, key_raw, 0o600)
+                else:
+                    self._displace(key_raw)
             os.replace(self._next_key, self._key)
             # Durable before the cert rename: a power loss must never keep the new cert
             # while restoring the old key with <cert>.next gone.
@@ -328,24 +453,24 @@ class NodeRenewer:
             os.unlink(self._csr)
         self._submitted = None
 
+    def _paired(self) -> bool:
+        cert = _probe_cert(self._cert)
+        return cert is not None and _probe_key(self._key) == _spki(cert.public_key())
+
     # -- the renewal step ------------------------------------------------------------
     def renew_if_due(self, now: float | None = None) -> RenewState:
         """One renewal step: ``fresh``, ``queued``, ``renewed`` or ``waiting``.
 
         ``now`` (unix seconds; default the wall clock) decides whether the cert is due or
         expired. The proof's ``issued_at`` always uses the wall clock, which the ingress
-        checks against its own.
-
-        Raises :class:`NodeCertExpired` for an expired current cert, before any request;
-        :class:`RenewRefusedError` when the renewal or the issued cert is refused; and
-        :class:`NodeRenewError` for a transport or server fault. The old pair is kept in
-        every one of those cases.
+        checks against its own. Exceptions: see the class docstring.
         """
-        with self._locked():
+        with self._contract():
             return self._step(time.time() if now is None else now)
 
     def _step(self, now: float) -> RenewState:
         if self._recover():
+            self._submitted = None
             return "renewed"
         cert_pem = _read_regular(self._cert)
         cur = x509.load_pem_x509_certificate(cert_pem)
@@ -359,6 +484,7 @@ class NodeRenewer:
         pending = self._pending_key()
         if not due and not pending:
             return "fresh"
+        self._check_current(cert_pem)
         if pending and self._try_install():
             return "renewed"
         if not due:
@@ -390,22 +516,16 @@ class NodeRenewer:
     def _pending_key(self) -> bool:
         """Is a pending key.next present? A corrupt leftover is dropped (it can never
         match an issued cert); an unreadable one is kept and the step fails."""
-        try:
-            os.lstat(self._next_key)
-        except FileNotFoundError:
+        if not os.path.lexists(self._next_key):
             return False
-        try:
-            _load_key(self._next_key)
+        if _probe_key(self._next_key) is not None:     # raises NodeRenewError if unreadable
             return True
-        except _Corrupt:
-            os.unlink(self._next_key)
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(self._csr)
-            self._submitted = None
-            _log.warning("node_renew: dropped a corrupt pending key %s", self._next_key)
-            return False
-        except OSError as exc:
-            raise NodeRenewError(f"pending key {self._next_key} unreadable: {exc}") from None
+        os.unlink(self._next_key)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self._csr)
+        self._submitted = None
+        _log.warning("node_renew: dropped a corrupt pending key %s", self._next_key)
+        return False
 
     def _ensure_next_key(self) -> ec.EllipticCurvePrivateKey:
         try:
@@ -444,12 +564,12 @@ class NodeRenewer:
         at = int(time.time())
         csr = csr_pem.decode()
         sig = node_renew.sign_renew_proof(current, self._store.node_id, csr, at)
-        return self._store.node_call("POST", "/v1/nodes/renew", json={
+        return self._request("POST", "/v1/nodes/renew", json={
             "csr_pem": csr, "cert_pem": cert_pem.decode(), "issued_at": at, "signature": sig})
 
     def _try_install(self) -> bool:
         """Fetch the served cert; install it if it is for key.next and the CA signed it."""
-        status, body = self._store.node_call("GET", "/v1/nodes/cert")
+        status, body = self._request("GET", "/v1/nodes/cert")
         if status == 404:
             return False
         if status == 403:
@@ -459,17 +579,14 @@ class NodeRenewer:
             raise NodeRenewError(f"cert fetch failed (HTTP {status})")
         pem = body["cert_pem"].encode()
         served = _cert_spki(pem)
-        if served is None or served != _key_spki(self._next_key):
+        if served is None or served != _probe_key(self._next_key):
             return False                     # still the old certificate
         if not self._verified(pem):
             raise RenewRefusedError(
                 "issued certificate refused: it does not verify against the node CA as "
                 "this node's unexpired certificate")
         _write_atomic(self._next_cert, pem, 0o644)
-        cert_spki = None
-        with contextlib.suppress(OSError, ValueError):
-            cert_spki = _cert_spki(_read_regular(self._cert))
-        self._install(cert_spki, _key_spki(self._key))
+        self._install(self._paired())
         _log.info("node_renew: renewed certificate installed for node=%s",
                   self._store.node_id)
         return True
