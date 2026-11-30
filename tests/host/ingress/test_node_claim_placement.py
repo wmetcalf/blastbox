@@ -60,7 +60,8 @@ def test_no_placement_only_loadout_node_claims(tmp_path, store):
     _untouched(store)
     r = _claim(c, d, "toolz2-fc", engine="clamav")
     assert r.status_code == 200, r.text
-    assert r.json()["job"]["job_id"] == "job-1" and r.json()["node_org"] == "loadout"
+    assert r.json()["job"]["job_id"] == "job-1"
+    assert "node_org" not in r.json()               # default org: the v1 shape, unchanged
 
 
 def test_placement_acme_refused_to_loadout_node(tmp_path, store):
