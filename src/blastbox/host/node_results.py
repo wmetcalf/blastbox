@@ -11,6 +11,9 @@ Layout, per (job, claim)::
     <root>/<job_id>/<claim_digest>/upload.json   marker, written LAST (inside the dir before
                                                  it is renamed into place, so the final dir
                                                  never exists without it)
+    <root>/<job_id>/<claim_digest>/observation.json  the node's signed observation header and
+                                                 the cert to check it with, when the node sent
+                                                 one (written before the rename, like the marker)
     <root>/<job_id>/<claim_digest>/outcome.json  written by the finalizer
 
 ``claim_digest = sha256(claim_id)[:16]``. Directories are 0700 and files 0600 for the ingress
@@ -33,6 +36,7 @@ from typing import Any
 RESULTS_ENV = "BLASTBOX_NODE_RESULTS_DIR"
 MARKER = "upload.json"
 OUTCOME = "outcome.json"
+OBSERVATION = "observation.json"
 OUT = "out"
 # The finalizer's outcome reason when the blob upload failed and the sealed tree was retained
 # for the pending-upload sweep. Not final: that sweep may later repair the job to DONE.
@@ -77,16 +81,41 @@ class UploadMarker:
     received_at: float
     started_at_ms: int | None
     finished_at_ms: int | None
+    # Added with the node observation; absent from markers an older ingress wrote.
+    tar_sha256: str | None = None           #: sha256 (hex) of the uploaded tar, as received
+    node_org: str | None = None
+    node_anchor_sha256: str | None = None
 
 
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{time.monotonic_ns()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(data, fh)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_observation(d: Path, header: str | None, cert_pem: bytes) -> None:
+    """Store the node's observation header (None when it was over the size cap: the finalizer
+    reads that as malformed) beside the cert that must verify it. Never verified here."""
+    _atomic_write(d / OBSERVATION, {"header": header, "cert_pem": cert_pem.decode("ascii")})
+
+
+def read_observation(d: Path) -> dict[str, Any] | None:
+    try:
+        v = json.loads((d / OBSERVATION).read_text())
+    except (OSError, ValueError):
+        return None
+    return v if isinstance(v, dict) else None
 
 
 def fsync_tree(top: Path) -> None:

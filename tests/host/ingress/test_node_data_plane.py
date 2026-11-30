@@ -186,7 +186,7 @@ def test_result_accepted_and_marker_written(tmp_path, pki_dir):  # noqa: F811
 
 def test_worker_runtime_header_allowlisted(tmp_path, pki_dir):  # noqa: F811
     _, c, hdr = _setup(tmp_path, pki_dir)
-    assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": "runc"}).status_code == 400
+    assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": "docker"}).status_code == 400
     assert spool_dirs(tmp_path) == []
     assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": "seatbelt"}).status_code == 202
 
@@ -894,13 +894,13 @@ def test_a_result_published_before_the_lock_is_replayed_not_reprocessed(tmp_path
     node_results.write_outcome(d, "done", None)
     hidden = d.with_name(d.name + ".hidden")
     d.rename(hidden)                    # first _existing() sees nothing
-    real = node_results.node_cert_sha256
+    real = node_results.node_cert_info
 
     def cert_then_publish(*a, **k):
         hidden.rename(d)                # the peer's result lands during the cert lookup
         return real(*a, **k)
 
-    monkeypatch.setattr(node_results, "node_cert_sha256", cert_then_publish)
+    monkeypatch.setattr(node_results, "node_cert_info", cert_then_publish)
     r = put(c, hdr, b"placeholder, not a tar")
     assert r.status_code == 200 and r.json() == {"status": "done"}, r.text
 

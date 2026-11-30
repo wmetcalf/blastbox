@@ -1918,7 +1918,7 @@ def register_node_claim_routes(
     # ---- data plane: input to the node, result tar back into the quarantine spool ----------
     # The ingress only QUARANTINES. It holds no attest key and runs no trust gate; the
     # node-finalizer (a separate process) does both. See blastbox.host.node_results.
-    _runtimes_ok = frozenset({"seatbelt", "nsjail"})
+    _runtimes_ok = frozenset({"seatbelt", "nsjail", "warm", "runsc", "runc"})
 
     def _owned_any(job_id: str, node_id: str, claim_id: str | None, receipt: str | None,
                    org: str):
@@ -2053,7 +2053,9 @@ def register_node_claim_routes(
                          x_blastbox_receipt: str | None = Header(None),
                          x_blastbox_worker_runtime: str | None = Header(None),
                          x_blastbox_started_at_ms: str | None = Header(None),
-                         x_blastbox_finished_at_ms: str | None = Header(None)):
+                         x_blastbox_finished_at_ms: str | None = Header(None),
+                         x_blastbox_node_observation: str | None = Header(None)):
+        import hashlib
         import shutil
         import tempfile
 
@@ -2062,6 +2064,7 @@ def register_node_claim_routes(
 
         from blastbox.errors import HOST_RESOURCE_ERRNOS
         from blastbox.host import node_results as nr
+        from blastbox.host.node_observation import MAX_HEADER_BYTES as _OBS_MAX
         from blastbox.host.runtime import remote_http as _remote_http
         from blastbox.limits import Limits
 
@@ -2113,9 +2116,16 @@ def register_node_claim_routes(
         cap = nr.stream_cap(max_artifact_total=lim.max_total_artifact_bytes,
                             max_metadata=lim.max_metadata_bytes,
                             max_artifacts=lim.max_artifacts)
-        cert = await run_in_threadpool(nr.node_cert_sha256, resolved, node_id)
-        if cert is None:
+        cert_info = await run_in_threadpool(nr.node_cert_info, resolved, node_id)
+        if cert_info is None:
             raise HTTPException(status_code=403, detail=_REFUSED)
+        # The node's signed observation is STORED, never judged here: the finalizer verifies it.
+        # It can never fail the upload. Over the cap it is kept as null (the finalizer's
+        # "malformed") rather than written out at whatever size the node chose.
+        observation = x_blastbox_node_observation
+        if observation is not None and len(observation.encode("utf-8", "replace")) > _OBS_MAX:
+            observation = None
+        has_observation = x_blastbox_node_observation is not None
         jobdir = root / job_id
         jobdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         async def _receive_and_extract():
@@ -2126,10 +2136,12 @@ def register_node_claim_routes(
                 if declared and declared.isdigit() and int(declared) > cap:
                     raise HTTPException(status_code=413, detail="result too large")
                 got = 0
+                tar_hash = hashlib.sha256()
                 async for chunk in request.stream():
                     got += len(chunk)
                     if got > cap:
                         raise HTTPException(status_code=413, detail="result too large")
+                    tar_hash.update(chunk)
                     await run_in_threadpool(spool.write, chunk)
                 spool.flush()
                 spool.seek(0)
@@ -2160,11 +2172,19 @@ def register_node_claim_routes(
                     except HTTPException:
                         raise
                     assert partial is not None
+                    if has_observation:
+                        try:
+                            nr.write_observation(partial, observation, cert_info.pem)
+                        except Exception as exc:    # noqa: BLE001 - never fails the upload
+                            # the exception TYPE only: never the header, never a path that might echo it
+                            _log.warning("node_claim: could not store the node observation "
+                                         "job=%s: %s", job_id, type(exc).__name__)
                     nr.write_marker(partial, nr.UploadMarker(
                         job_id=job_id, claim_id=claim_id, node_id=node_id,
-                        node_cert_sha256=cert, worker_runtime=runtime,
+                        node_cert_sha256=cert_info.sha256, worker_runtime=runtime,
                         received_at=time.time(), started_at_ms=started,
-                        finished_at_ms=finished))
+                        finished_at_ms=finished, tar_sha256=tar_hash.hexdigest(),
+                        node_org=cert_info.org, node_anchor_sha256=cert_info.anchor_sha256))
                     # the marker and out/ are entries OF partial: persist them before the
                     # rename publishes the dir, or a crash can leave a quarantine with no marker
                     try:
