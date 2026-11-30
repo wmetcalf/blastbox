@@ -27,6 +27,7 @@ import json
 import mimetypes
 import contextlib
 import threading
+import time
 import os
 import re
 import shutil
@@ -35,7 +36,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry
 
 from blastbox import __version__
@@ -1458,6 +1459,53 @@ def build_app(
 
         _job_store.delete(job_id)
         return {"deleted": job_id}
+
+    @app.post("/v1/jobs/{job_id}/withdraw")
+    def withdraw_job(job_id: str):
+        """Let the submitter take back a job that no node has claimed.
+
+        The ONE atomic step is a ``QUEUED -> FAILED`` compare-and-set. ``claim_next``'s own
+        ``QUEUED -> RUNNING`` CAS makes "QUEUED" equal to "unclaimed" (a released job is QUEUED
+        with no claim, so it is withdrawable too). Nothing is checked outside the CAS, so there
+        is no check-then-act window: exactly one of {withdraw, node claim} wins. Only after the
+        CAS applies is the input removed, so a lost race never touches a running job's input.
+        """
+        _validate_job_id(job_id)
+
+        # Same job_root confinement as delete_job; checked before any write.
+        root, _, _ = _job_dirs(job_id)
+        try:
+            root.resolve(strict=False).relative_to(_job_root.resolve(strict=False))
+        except ValueError:
+            raise HTTPException(500, "job directory outside job_root")
+
+        try:
+            retention_s = float(os.environ.get("BLASTBOX_JOB_RETENTION_SECONDS") or "0")
+        except ValueError:
+            retention_s = 0.0
+        now = time.time()
+        applied = _job_store.update_if_status(
+            job_id, JobStatus.QUEUED,
+            status=JobStatus.FAILED, error="withdrawn by submitter", finished_at=now,
+            expires_at=(now + retention_s) if retention_s > 0 else None,
+        )
+        if not applied:
+            job = _job_store.get(job_id)
+            if job is None:
+                raise HTTPException(404, "job not found")
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "job already claimed or finished",
+                         "status": job.status.value},
+            )
+
+        # The job is ours alone now: nothing can claim a FAILED row.
+        shutil.rmtree(root, ignore_errors=True)
+        try:
+            _job_store.delete(job_id)
+        except Exception:  # noqa: BLE001 - row stays FAILED, unclaimable; retention reaps it
+            _log.warning("withdraw_row_delete_failed", job_id=job_id, exc_info=True)
+        return {"job_id": job_id, "status": "withdrawn"}
 
     # Context for product ingress extensions (job lookups + confined artifact serving).
     app.state.job_store = _job_store
