@@ -30,7 +30,9 @@ class NodeTarRefused(ValueError):
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+# O_NONBLOCK: a file swapped for a FIFO after the scan must fail the fstat check below, not
+# block the open forever. Cleared once the entry is known to be a regular file.
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 
 
 def _open(name: str, flags: int, dir_fd: int | None = None) -> int:
@@ -120,6 +122,7 @@ def write_result_tar(tree: Path, out: BinaryIO) -> str:
                 st = os.fstat(f.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     raise NodeTarRefused(f"not a regular file: {rel}")
+                os.set_blocking(f.fileno(), True)
                 emit(_header(rel, st.st_size))
                 left = st.st_size
                 while left:

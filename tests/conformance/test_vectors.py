@@ -494,6 +494,42 @@ def test_write_result_tar_refuses_dir_swapped_for_symlink_after_scan(tmp_path, m
     assert b"SECRET-outside" not in out.getvalue()
 
 
+def test_write_result_tar_refuses_file_swapped_for_fifo_without_hanging(tmp_path, monkeypatch):
+    import os
+    import threading
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "f").write_bytes(b"data")
+    from blastbox.host import node_tar
+
+    real_open_file = node_tar._open_file
+
+    def open_file(root_fd, rel):
+        os.unlink(tree / "f")                    # scan done: swap the file for a FIFO
+        os.mkfifo(tree / "f")
+        return real_open_file(root_fd, rel)
+
+    monkeypatch.setattr(node_tar, "_open_file", open_file)
+    result: list = []
+
+    def run():
+        try:
+            write_result_tar(tree, io.BytesIO())
+            result.append(None)
+        except BaseException as exc:  # noqa: BLE001
+            result.append(exc)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(5)
+    if t.is_alive():        # unblock the stuck open so the daemon thread can end
+        (tree / "f").open("wb").close()
+        t.join(2)
+        pytest.fail("write_result_tar hung opening a FIFO")
+    assert isinstance(result[0], NodeTarRefused)
+
+
 def test_v2_holds_every_v1_file():
     v1 = {p.relative_to(VECTORS) for p in VECTORS.rglob("*") if p.is_file()}
     v2 = {p.relative_to(V2) for p in V2.rglob("*") if p.is_file()}
