@@ -91,7 +91,7 @@ def test_v2_with_valid_wg_accepted(ca):
 
 def test_unknown_version_rejected(ca):
     with pytest.raises(ValueError, match="unsupported node-info version"):
-        pki.node_identity(ca, _forged(ca, _info(v=3)))
+        pki.node_identity(ca, _forged(ca, _info(v=4)))
 
 
 def test_v1_bytes_unchanged(ca):

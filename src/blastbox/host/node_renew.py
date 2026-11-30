@@ -292,7 +292,8 @@ def _intersect(a: NodeGrants | None, b: NodeGrants) -> NodeGrants:
         return b
     return NodeGrants(engines=tuple(sorted(set(a.engines) & set(b.engines))),
                       tiers=tuple(sorted(set(a.tiers) & set(b.tiers))),
-                      credentials=a.credentials and b.credentials)
+                      credentials=a.credentials and b.credentials,
+                      runtimes=tuple(sorted(set(a.runtimes) & set(b.runtimes))))
 
 
 @dataclasses.dataclass

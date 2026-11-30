@@ -81,6 +81,7 @@ def refusal(
     engine: str,
     tier: str | None = None,
     require_credentials: bool = False,
+    target_tier: str | None = None,
 ) -> str | None:
     """Why these grants forbid this work, or ``None`` if they permit it.
 
@@ -104,6 +105,9 @@ def refusal(
         return f"engine {engine!r} is not granted (granted: {list(grants.engines) or 'none'})"
     if tier is not None and not grants.allows_tier(tier):
         return f"netpolicy tier {tier!r} is not granted (granted: {list(grants.tiers) or 'none'})"
+    if target_tier is not None and not grants.allows_runtime(target_tier):
+        return (f"runtime {target_tier!r} is not granted "
+                f"(granted: {list(grants.runtimes) or 'none'})")
     if require_credentials and not grants.credentials:
         return ("this work needs a node that may hold provider credentials, and this "
                 "certificate grants credentials=False")
@@ -185,6 +189,7 @@ def fleet_grants(
                 engines=tuple(sorted(set(prior.engines) & set(ident.grants.engines))),
                 tiers=tuple(sorted(set(prior.tiers) & set(ident.grants.tiers))),
                 credentials=prior.credentials and ident.grants.credentials,
+                runtimes=tuple(sorted(set(prior.runtimes) & set(ident.grants.runtimes))),
             )
             if log:
                 log("placement_fleet_grants_conflict node_id=%s note=two verifiable certs "

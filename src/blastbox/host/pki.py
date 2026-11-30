@@ -106,6 +106,12 @@ class NodeGrants:
     #: global-mode worker node should be issued False — it forwards over the overlay and
     #: has no business holding a profile.
     credentials: bool = False
+    #: Execution runtimes (target_tier values, plus nsjail/seatbelt) this node may claim
+    #: target_tier-pinned jobs for. NOT ``tiers`` (network exit drivers). Empty = none.
+    runtimes: tuple[str, ...] = ()
+
+    def allows_runtime(self, rt: str) -> bool:
+        return rt in self.runtimes
 
     def allows_engine(self, engine: str) -> bool:
         return engine in self.engines
@@ -131,12 +137,20 @@ class NodeIdentity:
     #: the monotonic validity deadline, so a rolled-back clock cannot manufacture
     #: validity the CA never granted.
     not_before: datetime.datetime
-    #: node-info schema version (1 = WireGuard key mandatory, 2 = optional).
+    #: node-info schema version (1 = WireGuard key mandatory, 2 = optional, 3 = + runtimes grant).
     info_version: int = 1
 
     @property
     def expired(self) -> bool:
         return _now() >= self.not_after
+
+
+def _runtime_grant_names() -> tuple[str, ...]:
+    from blastbox.host.jobs.base import VALID_TIERS
+    return (*VALID_TIERS, "nsjail", "seatbelt")
+
+
+RUNTIME_GRANT_NAMES = _runtime_grant_names()
 
 
 def _node_info_bytes(node_id: str, wg_pubkey: str | None, grants: NodeGrants) -> bytes:
@@ -145,7 +159,7 @@ def _node_info_bytes(node_id: str, wg_pubkey: str | None, grants: NodeGrants) ->
     # is omitted rather than null so a v1-only reader fails on the version, not on a
     # confusing null key.
     info: dict[str, object] = {
-        "v": 1 if wg_pubkey is not None else 2,
+        "v": 3 if grants.runtimes else (1 if wg_pubkey is not None else 2),
         "node_id": node_id,
         "engines": list(grants.engines),
         "tiers": list(grants.tiers),
@@ -153,6 +167,9 @@ def _node_info_bytes(node_id: str, wg_pubkey: str | None, grants: NodeGrants) ->
     }
     if wg_pubkey is not None:
         info["wg"] = wg_pubkey
+    if grants.runtimes:
+        # v3 only when granted, so a cert without runtimes keeps its v1/v2 bytes.
+        info["runtimes"] = list(grants.runtimes)
     return json.dumps(info, separators=(",", ":"), sort_keys=True).encode()
 _UTC = datetime.timezone.utc
 
@@ -272,6 +289,10 @@ class CertAuthority:
                     "wg_pubkey is not a 32-byte base64 WireGuard public key")
             wg_pubkey = wg_pubkey.strip()
         grants = grants or NodeGrants()
+        bad = sorted(set(grants.runtimes) - set(RUNTIME_GRANT_NAMES))
+        if bad:
+            raise ValueError(
+                f"unknown runtime grant(s) {bad}; valid: {'/'.join(RUNTIME_GRANT_NAMES)}")
         builder = (
             x509.CertificateBuilder()
             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, node_id)]))
@@ -532,7 +553,7 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
     except json.JSONDecodeError as exc:
         raise ValueError(f"node-info extension is not valid JSON: {exc}") from exc
     version = info.get("v")
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         raise ValueError(f"unsupported node-info version {version!r}")
 
     cn = next((str(a.value) for a in cert.subject
@@ -542,7 +563,7 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
         raise ValueError(
             f"subject CN {cn!r} does not match the node id {node_id!r} in the extension")
     wg: str | None
-    if version == 2 and "wg" not in info:
+    if version in (2, 3) and "wg" not in info:
         wg = None          # v2 may omit the key; if present it is still validated
     else:
         wg = str(info.get("wg", ""))
@@ -555,6 +576,7 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
             engines=tuple(info.get("engines") or ()),
             tiers=tuple(info.get("tiers") or ()),
             credentials=bool(info.get("credentials", False)),
+            runtimes=tuple(info.get("runtimes") or ()) if version == 3 else (),
         ),
     )
 

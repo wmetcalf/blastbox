@@ -1713,7 +1713,8 @@ def _pki_cmd(args: argparse.Namespace) -> int:
     if args.pki_action == "issue-node":
         from blastbox.host.pki import NodeGrants
         grants = NodeGrants(engines=tuple(args.engine), tiers=tuple(args.tier),
-                            credentials=bool(args.credentials))
+                            credentials=bool(args.credentials),
+                            runtimes=tuple(args.runtime))
         try:
             issued = ca.issue_node(args.node_id, wg_pubkey=args.wg_pubkey,
                                    grants=grants, days=args.days)
@@ -1747,7 +1748,8 @@ def _pki_cmd(args: argparse.Namespace) -> int:
 
         from blastbox.host.pki import NodeGrants
         grants = NodeGrants(engines=tuple(args.engine), tiers=tuple(args.tier),
-                            credentials=bool(args.credentials))
+                            credentials=bool(args.credentials),
+                            runtimes=tuple(args.runtime))
         try:
             cert_pem = ca.sign_node_csr(Path(args.csr).read_bytes(), node_id=args.node_id,
                                         grants=grants, days=args.days)
@@ -2484,6 +2486,9 @@ def build_parser() -> argparse.ArgumentParser:
                          help="engine this node may be assigned (repeatable; default none)")
     pk_node.add_argument("--tier", action="append", default=[],
                          help="netpolicy tier this node may be assigned (repeatable)")
+    pk_node.add_argument("--runtime", action="append", default=[],
+                         help="execution runtime (target_tier) this node may claim "
+                              "pinned jobs for (repeatable; default none)")
     pk_node.add_argument("--credentials", action="store_true",
                          help="this node may hold provider credentials (a local VPN/proxy "
                               "sidecar). Leave OFF for a global-mode worker node.")
@@ -2513,6 +2518,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="engine this node may be assigned (repeatable)")
     pk_sc.add_argument("--tier", action="append", default=[],
                        help="netpolicy tier this node may be assigned (repeatable)")
+    pk_sc.add_argument("--runtime", action="append", default=[],
+                         help="execution runtime (target_tier) this node may claim "
+                              "pinned jobs for (repeatable; default none)")
     pk_sc.add_argument("--credentials", action="store_true",
                        help="this node may hold provider credentials")
     pk_sc.add_argument("--days", type=int, default=7)
