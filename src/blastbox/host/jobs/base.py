@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import enum
+import json
 import math
+import re
 import time
 import uuid
 from builtins import list as _list  # explicit ref: JobStore.list shadows the builtin
@@ -88,6 +90,11 @@ class Job:
     security_warnings: list[str] = field(default_factory=list)
     params: dict[str, str] = field(default_factory=dict)       # engine per-job options
     result_summary: dict | None = None  # small engine result summary for listing
+    # WHOSE HARDWARE MAY RUN THIS SAMPLE: {"orgs": [...]} or {"orgs": [...], "nodes": [...]},
+    # normalised by `parse_placement`. None means {"orgs": [DEFAULT_ORG]} -- fail closed, never
+    # "anywhere". Set by the SUBMITTER only; deliberately not in node_claim.NODE_WRITABLE_FIELDS.
+    # Read it through `placement_orgs` / `placement_nodes`, never directly.
+    placement: dict | None = None
 
     @classmethod
     def new(cls, *, engine: str, filename: str) -> "Job":
@@ -168,7 +175,114 @@ class Job:
             ),
             params=dict(d.get("params") or {}),
             result_summary=d.get("result_summary"),
+            placement=d.get("placement"),
         )
+
+
+#: The node-id shape (``pki._NODE_ID_RE``); org ids share it. Restated rather than imported so
+#: this module does not pull in the X.509 stack; test_job_placement pins the two together.
+_PLACEMENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+_MAX_PLACEMENT_ORGS = 32
+_MAX_PLACEMENT_NODES = 256
+#: A member of a malformed record's node set that matches no real node id.
+_NO_NODE = "\x00"
+
+
+def _placement_ids(raw: object, what: str, lo: int, hi: int) -> list[str]:
+    if not isinstance(raw, list):
+        raise ValueError(f"placement {what} must be a list")
+    if not lo <= len(raw) <= hi:
+        raise ValueError(f"placement {what} must hold {lo}-{hi} ids")
+    for v in raw:
+        if not isinstance(v, str) or not _PLACEMENT_ID_RE.match(v):
+            raise ValueError(f"placement {what} holds an invalid id")
+    return sorted(set(raw))
+
+
+def parse_placement(raw: "str | dict | None") -> dict | None:
+    """Validate and normalise a submitter's placement, or raise ``ValueError``.
+
+    ``{"orgs": [1-32 org ids]}``, optionally with ``"nodes": [0-256 node ids]``; each list is
+    returned sorted and unique and an empty ``nodes`` is dropped (org-only). Unknown keys are
+    REFUSED rather than ignored: a key this layer does not enforce must not look honoured.
+    A ``str`` is parsed as JSON (the submit form field); ``None`` stays ``None``.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise ValueError("placement is not valid JSON") from None
+    if not isinstance(raw, dict):
+        raise ValueError("placement must be an object")
+    unknown = set(raw) - {"orgs", "nodes"}
+    if unknown:
+        raise ValueError(
+            f"placement has unknown keys: {[k[:32] for k in sorted(map(str, unknown))[:4]]}")
+    if "orgs" not in raw:
+        raise ValueError("placement requires orgs")
+    out: dict = {"orgs": _placement_ids(raw["orgs"], "orgs", 1, _MAX_PLACEMENT_ORGS)}
+    if "nodes" in raw:
+        nodes = _placement_ids(raw["nodes"], "nodes", 0, _MAX_PLACEMENT_NODES)
+        if nodes:
+            out["nodes"] = nodes
+    return out
+
+
+def placement_orgs(job: "Job") -> frozenset[str]:
+    """The orgs whose nodes may run ``job``. Absent placement is the default org ONLY."""
+    from blastbox.host.pki import DEFAULT_ORG
+
+    if job.placement is None:
+        return frozenset({DEFAULT_ORG})
+    orgs = job.placement.get("orgs") if isinstance(job.placement, dict) else None
+    if not isinstance(orgs, list):
+        return frozenset()          # a malformed record admits nobody, never everybody
+    return frozenset(o for o in orgs if isinstance(o, str))
+
+
+def placement_nodes(job: "Job") -> frozenset[str]:
+    """The node ids that may run ``job``; empty means any node of an allowed org."""
+    if job.placement is None:
+        return frozenset()
+    nodes = job.placement.get("nodes") if isinstance(job.placement, dict) else _NO_NODE
+    if nodes is None or nodes == []:
+        return frozenset()
+    if not isinstance(nodes, list):
+        # Malformed: NOT "empty" (that would widen to the whole org). The sentinel is no
+        # node's id (NUL cannot be in an id, a certificate CN or an env var), so it admits none.
+        return frozenset({_NO_NODE})
+    return frozenset(n for n in nodes if isinstance(n, str)) or frozenset({_NO_NODE})
+
+
+def placement_refusal(job: "Job", *, org: str, node_id: str) -> str | None:
+    """Why a node ``node_id`` of ``org`` may not run ``job``, or None. Org first, then node."""
+    if org not in placement_orgs(job):
+        return f"placement excludes org {org!r}"
+    nodes = placement_nodes(job)
+    if nodes and node_id not in nodes:
+        return f"placement excludes node {node_id!r}"
+    return None
+
+
+def local_placement_refusal(job: "Job") -> str | None:
+    """`placement_refusal` for a dispatcher that claimed ``job`` from the store DIRECTLY.
+
+    Such a host never passes the ingress /claim check, so it judges itself: its org is
+    ``BLASTBOX_NODE_ORG`` (default :data:`pki.DEFAULT_ORG`), its id ``BLASTBOX_NODE_ID`` (unset
+    = listed in no ``nodes``). A NODE claim (``node:`` prefix) is exempt: the ingress already
+    judged it against the org the node's certificate was verified under, which outranks this
+    host's env -- and an acme node that never set BLASTBOX_NODE_ORG would bounce its own work.
+    """
+    import os
+
+    from blastbox.host.pki import DEFAULT_ORG
+
+    if is_node_claim(job.claim_id):
+        return None
+    org = os.environ.get("BLASTBOX_NODE_ORG", "").strip() or DEFAULT_ORG
+    return placement_refusal(job, org=org, node_id=os.environ.get("BLASTBOX_NODE_ID", "").strip())
 
 
 # Canonical dispatcher tier names. A warm sidecar's tier is its BLASTBOX_POOL_RUNTIME

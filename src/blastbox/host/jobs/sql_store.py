@@ -67,10 +67,11 @@ _COLUMNS = (
     "params",
     "result_summary",
     "claim_id",
+    "placement",
 )
 
 # Fields whose values are JSON-serialised for storage.
-_JSON_FIELDS = {"security_warnings", "params", "result_summary"}
+_JSON_FIELDS = {"security_warnings", "params", "result_summary", "placement"}
 
 
 _JSON1: "bool | None" = None
@@ -225,7 +226,8 @@ class SqlJobStore:
             security_warnings TEXT,
             params            TEXT,
             result_summary    TEXT,
-            claim_id          TEXT
+            claim_id          TEXT,
+            placement         TEXT
         )
         """
         # Per-page perceptual-hash index for generalized similarity search.
@@ -408,7 +410,7 @@ class SqlJobStore:
         """Add any columns that don't exist yet (forward-compat migrations)."""
         existing = self._existing_columns(conn)
         for col in ("engine", "params", "result_summary", "claim_id",
-                    "worker_tier", "target_tier", "net_policy"):
+                    "worker_tier", "target_tier", "net_policy", "placement"):
             if col not in existing:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
         # claimable_after is NUMERIC (compared against wall-clock in claim_next), not TEXT — a text

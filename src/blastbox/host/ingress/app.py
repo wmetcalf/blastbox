@@ -43,7 +43,7 @@ from blastbox.errors import sanitize_public_error
 from blastbox.host.blobs.base import BlobStore
 from blastbox.host.blobs.base import is_missing_blob as _blob_is_missing
 from blastbox.host.blobs.base import read_result_prefix as _read_result_prefix
-from blastbox.host.jobs.base import VALID_TIERS, Job, JobStatus, JobStore
+from blastbox.host.jobs.base import VALID_TIERS, Job, JobStatus, JobStore, parse_placement
 from blastbox.host.jobs.factory import build_job_store_from_env
 from blastbox.limits import Limits
 from blastbox.observability import (
@@ -74,6 +74,7 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 # Bounds on client-supplied job params (persisted on the Job + forwarded to the dispatcher).
 _MAX_PARAMS = 64
 _MAX_PARAM_LEN = 4096
+_MAX_PLACEMENT_LEN = 32 * 1024
 
 # Chunk size for streaming a BlobStore artifact (e.g. metadata.json) back to the client
 # without buffering the whole object in this process.
@@ -835,6 +836,7 @@ def build_app(
         params: list[str] = Form(default=[]),
         target_tier: str | None = Form(default=None),
         net_policy: str | None = Form(default=None),
+        placement: str | None = Form(default=None),
     ):
         """Submit a file for detonation by the named engine.
 
@@ -922,6 +924,20 @@ def build_app(
                 _log.info("net_policy_rejected_invalid_name", requested=np_raw[:64])
             else:
                 job.net_policy = np_raw.lower()
+
+        # WHOSE HARDWARE MAY RUN THIS SAMPLE (JSON {"orgs": [...], "nodes"?: [...]}). Not gated
+        # like the two hints above: it only NARROWS where a job may go, and absent it is
+        # {"orgs": ["loadout"]} (fail closed). Refused, never dropped, when malformed -- a
+        # submitter whose restriction was silently ignored would have their sample run on
+        # hardware they excluded. Length-capped before parsing (the largest valid value is
+        # ~19 KiB: 32 orgs + 256 node ids of 63 chars).
+        if placement is not None and placement.strip():
+            if len(placement) > _MAX_PLACEMENT_LEN:
+                raise HTTPException(400, f"placement too long (max {_MAX_PLACEMENT_LEN} chars)")
+            try:
+                job.placement = parse_placement(placement)
+            except ValueError as exc:
+                raise HTTPException(400, f"invalid placement: {exc}") from None
 
         root, input_dir, output_dir = _job_dirs(job.job_id)
 

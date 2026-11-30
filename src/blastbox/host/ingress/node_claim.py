@@ -1063,7 +1063,7 @@ def register_node_claim_routes(
         withheld and the job goes back to QUEUED with its claim cleared, which is the same
         state a crashed dispatcher leaves behind and the reclaim path already handles.
         """
-        from blastbox.host.jobs.base import JobStatus
+        from blastbox.host.jobs.base import JobStatus, placement_refusal
         from blastbox.host.placement import refusal
 
         node_id, node_org = _node_from_token(x_blastbox_node_session)
@@ -1126,8 +1126,10 @@ def register_node_claim_routes(
         job = None
         probes = 0
         skips = 0
-        # The refusal memo is per (node, GRANTS): see _REFUSAL_MEMO_TTL_S.
-        memo_key = f"{node_id}#{_grants_fingerprint(grants)}"
+        # The refusal memo is per (node, ORG, GRANTS): see _REFUSAL_MEMO_TTL_S. The org because a
+        # placement refusal is a verdict on it -- a node re-enrolled under another org is judged
+        # afresh, exactly as one re-issued with other grants is.
+        memo_key = f"{node_id}@{node_org}#{_grants_fingerprint(grants)}"
         try:
             while probes < _MAX_CLAIM_PROBES and skips < _MAX_CLAIM_SKIPS:
                 # EXCLUDE WHAT THIS NODE HAS ALREADY BEEN REFUSED, in the store query itself.
@@ -1195,6 +1197,13 @@ def register_node_claim_routes(
                     # unreadable driver ("Unreadable, not ungoverned").
                     why = ("this host cannot resolve the job's network personality, so the "
                            "tier and credentials grants cannot be checked")
+                if why is None:
+                    # WHOSE HARDWARE THE SUBMITTER ALLOWED. Judged against the org this
+                    # session was VERIFIED under (`_node_from_token`, which also checked it is
+                    # the node's org now) -- never one re-derived from the fleet, never a
+                    # default. Before the hand-over: a refused job is released below and the
+                    # node never sees the record or the input.
+                    why = placement_refusal(candidate, org=node_org, node_id=node_id)
                 if why is None:
                     job = candidate     # already stamped and re-read above
                     break
@@ -1316,16 +1325,20 @@ def register_node_claim_routes(
     _unrunnable = _UnrunnableSet()
 
     def _fleet_now() -> "dict[str, Any]":
-        """Every enrolled node's grants, from the same cache `_grants_now` keeps fresh."""
+        """Every enrolled node's FleetEntry (grants + org), from the cache `_grants_now` keeps
+        fresh."""
         _grants_now("")
-        return _grants_cache["map"]
+        return _grants_cache["ids"]
 
     def _fleet_fingerprint(fleet: "dict[str, Any]") -> str:
         """What the whole fleet is granted, as content. The exclusion is a function of THIS, so it
         is keyed on this -- not on the certificate files' (name, mtime, size), which a certificate
         replaced by metadata-preserving tooling leaves unchanged while its grants move. Grants are
-        re-read on content every _GRANTS_CACHE_TTL_S; the exclusion now follows the same read."""
-        return "|".join(f"{node}={_grants_fingerprint(g)}" for node, g in sorted(fleet.items()))
+        re-read on content every _GRANTS_CACHE_TTL_S; the exclusion now follows the same read.
+        The org is part of it: placement makes a job runnable by org, so a node moving org must
+        void every verdict exactly as a grant change does."""
+        return "|".join(f"{node}@{e.org}={_grants_fingerprint(e.grants)}"
+                        for node, e in sorted(fleet.items()))
 
     def _unrunnable_now() -> "tuple[str, ...]":
         return _unrunnable.current(_fleet_fingerprint(_fleet_now()))
@@ -1337,14 +1350,19 @@ def register_node_claim_routes(
         never excluded here."""
         from blastbox.host.placement import refusal as _refusal
 
+        from blastbox.host.jobs.base import placement_refusal
+
         fleet = _fleet_now()
         generation = _fleet_fingerprint(fleet)
         tier, needs_credentials, could_tell = _job_requirements(job)
         if not could_tell and _strict_tiers():
             return False, generation    # nobody can be shown to satisfy an unresolvable policy
-        return any(_refusal(g, engine=job.engine, tier=tier,
-                            require_credentials=needs_credentials) is None
-                   for g in fleet.values()), generation
+        # Placement too: a job whose orgs (or listed nodes) no enrolled node belongs to is a wall
+        # like any other, and goes into `_unrunnable` rather than being walked per node.
+        return any(placement_refusal(job, org=e.org, node_id=node) is None
+                   and _refusal(e.grants, engine=job.engine, tier=tier,
+                                require_credentials=needs_credentials) is None
+                   for node, e in fleet.items()), generation
 
     def _note_unrunnable(job, why: str, generation: str) -> None:
         if _unrunnable.note(job.job_id, why, generation=generation):
@@ -1451,6 +1469,11 @@ def register_node_claim_routes(
 
         # untargeted_only narrows to jobs with no target_tier -- the only jobs this node can
         # ever be handed -- so passing it through is a SUBSET of the granted count, never more.
+        #
+        # KNOWN RESIDUAL: this counts by engine and does NOT filter by job placement, so a node
+        # is told about queued work whose placement excludes its org or id (/claim then refuses
+        # it). It is a count, not a hand-over -- no record or input leaks -- and harmless while
+        # only org=loadout nodes enrol; a sizer over-count is the cost once other orgs do.
         return {
             "queued": int(job_store.count(JobStatus.QUEUED, engine=allowed,
                                           untargeted_only=untargeted_only)),

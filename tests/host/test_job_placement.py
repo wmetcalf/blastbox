@@ -1,0 +1,322 @@
+"""A job's ``placement: {orgs, nodes?}`` -- whose hardware may run the submitter's sample.
+
+The model, the store round-trip, the submit form field, the node-write allowlist and the
+DB-backed dispatcher's own guard. The hand-over check over HTTP is in
+tests/host/ingress/test_node_claim_placement.py.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+
+import fakeredis
+import pytest
+
+from blastbox.host.blobs.base import BlobFetchError
+from blastbox.host.dispatch import Dispatcher
+from blastbox.host.ingress.node_claim import NODE_WRITABLE_FIELDS
+from blastbox.host.jobs.base import (
+    Job,
+    JobStatus,
+    parse_placement,
+    placement_nodes,
+    placement_orgs,
+)
+from blastbox.host.jobs.memory import InMemoryJobStore
+from blastbox.host.jobs.redis_store import RedisJobStore
+from blastbox.host.jobs.sql_store import SqlJobStore
+from blastbox.host.pki import DEFAULT_ORG
+from tests.host.ingress.test_app import _make_client
+from tests.host.test_dispatch import _ENGINE_NAME, _engine_spec, _fake_runtime, _limits, _make_job
+
+# --- parse_placement ------------------------------------------------------------------------
+
+
+def test_parse_placement_valid():
+    assert parse_placement(None) is None
+    assert parse_placement({"orgs": ["loadout"]}) == {"orgs": ["loadout"]}
+    # sorted and unique
+    assert parse_placement({"orgs": ["loadout", "acme", "acme"]}) == {"orgs": ["acme", "loadout"]}
+    # the form field is a JSON string
+    assert parse_placement('{"orgs": ["acme"]}') == {"orgs": ["acme"]}
+    assert parse_placement({"orgs": ["o"] * 1}) == {"orgs": ["o"]}
+    assert len(parse_placement({"orgs": [f"o{i}" for i in range(32)]})["orgs"]) == 32
+
+
+def test_parse_placement_refuses_unknown_key():
+    with pytest.raises(ValueError):
+        parse_placement({"orgs": ["a"], "allow": []})
+
+
+@pytest.mark.parametrize("raw", [
+    {},                                         # orgs is required
+    {"orgs": []},                               # 1-32 orgs
+    {"orgs": [f"o{i}" for i in range(33)]},
+    {"orgs": "loadout"},                        # a list, not a string
+    {"orgs": ["Loadout"]},                      # node-id shape: lowercase
+    {"orgs": ["-bad"]},
+    {"orgs": ["a/b"]},
+    {"orgs": [""]},
+    {"orgs": [1]},
+    {"orgs": ["x" * 64]},
+    "not json",
+    "[]",
+    '"loadout"',
+    ["loadout"],
+    42,
+])
+def test_parse_placement_refuses_empty_and_bad_org(raw):
+    with pytest.raises(ValueError):
+        parse_placement(raw)
+
+
+def test_parse_placement_nodes_valid_and_empty_normalised():
+    assert parse_placement({"orgs": ["loadout"], "nodes": ["toolz3-fc", "toolz2-fc",
+                                                          "toolz2-fc"]}) == {
+        "orgs": ["loadout"], "nodes": ["toolz2-fc", "toolz3-fc"]}
+    # an empty nodes list means org-only, and is normalised away
+    assert parse_placement({"orgs": ["loadout"], "nodes": []}) == {"orgs": ["loadout"]}
+    assert len(parse_placement({"orgs": ["a"],
+                                "nodes": [f"n{i}" for i in range(256)]})["nodes"]) == 256
+
+
+@pytest.mark.parametrize("nodes", [
+    ["Toolz2"], ["a b"], [""], ["../x"], [7], "toolz2-fc", [f"n{i}" for i in range(257)],
+    ["y" * 64],
+])
+def test_parse_placement_refuses_bad_node_id(nodes):
+    with pytest.raises(ValueError):
+        parse_placement({"orgs": ["loadout"], "nodes": nodes})
+
+
+def test_placement_id_shape_is_the_node_id_shape():
+    from blastbox.host import pki
+    from blastbox.host.jobs import base
+
+    assert base._PLACEMENT_ID_RE.pattern == pki._NODE_ID_RE.pattern
+
+
+def test_malformed_stored_placement_admits_nobody():
+    job = Job.new(engine="clamav", filename="f")
+    job.placement = {"nodes": ["n1"]}                  # no orgs
+    assert placement_orgs(job) == frozenset()
+    job.placement = {"orgs": ["loadout"], "nodes": "n1"}   # nodes not a list
+    assert placement_nodes(job) and "n1" not in placement_nodes(job)
+
+
+def test_placement_helpers_default_is_loadout_only():
+    job = Job.new(engine="clamav", filename="f")
+    assert placement_orgs(job) == frozenset({DEFAULT_ORG}) == frozenset({"loadout"})
+    assert placement_nodes(job) == frozenset()
+    job.placement = {"orgs": ["acme", "loadout"], "nodes": ["n1"]}
+    assert placement_orgs(job) == frozenset({"acme", "loadout"})
+    assert placement_nodes(job) == frozenset({"n1"})
+
+
+# --- stores ---------------------------------------------------------------------------------
+
+
+def _stores(tmp_path):
+    return [InMemoryJobStore(),
+            SqlJobStore(f"sqlite:///{tmp_path / 'jobs.db'}"),
+            RedisJobStore(fakeredis.FakeRedis(), ttl_seconds=3600)]
+
+
+def test_placement_round_trips_all_stores(tmp_path):
+    for store in _stores(tmp_path):
+        a = Job.new(engine="clamav", filename="f")
+        a.placement = {"orgs": ["acme", "loadout"], "nodes": ["toolz2-fc"]}
+        b = Job.new(engine="clamav", filename="g")
+        store.create(a)
+        store.create(b)
+        assert store.get(a.job_id).placement == a.placement, type(store).__name__
+        assert store.get(b.job_id).placement is None, type(store).__name__
+        # survives a claim + update (the redis/sql rewrite paths)
+        claimed = store.claim_next()
+        assert claimed is not None and claimed.placement in (a.placement, None)
+        store.update(a.job_id, error="x")
+        assert store.get(a.job_id).placement == a.placement, type(store).__name__
+
+
+def test_sql_store_migrates_a_placement_column_into_an_old_table(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    SqlJobStore(f"sqlite:///{db}")                  # today's table, then take the column away
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE jobs DROP COLUMN placement")
+    conn.commit()
+    conn.close()
+    store = SqlJobStore(f"sqlite:///{db}")
+    job = Job.new(engine="clamav", filename="f")
+    job.placement = {"orgs": ["acme"]}
+    store.create(job)
+    assert store.get(job.job_id).placement == {"orgs": ["acme"]}
+
+
+# --- submit -----------------------------------------------------------------------------------
+
+
+def _submit(client, **data):
+    return client.post("/v1/jobs", data={"engine": "clippyshot", **data},
+                       files={"file": ("x.docx", b"data", "application/octet-stream")})
+
+
+def test_submit_with_placement_form_field(tmp_path):
+    client, store = _make_client(tmp_path)
+    r = _submit(client, placement=json.dumps({"orgs": ["loadout", "acme"],
+                                              "nodes": ["toolz2-fc"]}))
+    assert r.status_code == 202, r.text
+    assert store.get(r.json()["job_id"]).placement == {"orgs": ["acme", "loadout"],
+                                                      "nodes": ["toolz2-fc"]}
+    r = _submit(client)
+    assert r.status_code == 202, r.text
+    assert store.get(r.json()["job_id"]).placement is None
+
+
+@pytest.mark.parametrize("bad", [
+    "{", json.dumps({"orgs": []}), json.dumps({"orgs": ["a"], "allow": []}),
+    json.dumps({"orgs": ["BAD"]}), json.dumps({"orgs": ["a"], "nodes": ["BAD"]}),
+    "x" * 70_000,
+])
+def test_submit_bad_placement_400(tmp_path, bad):
+    client, store = _make_client(tmp_path)
+    r = _submit(client, placement=bad)
+    assert r.status_code == 400, r.text
+    assert store.list() == []
+
+
+# --- node writes ----------------------------------------------------------------------------
+
+
+def test_placement_not_node_writable():
+    assert "placement" not in NODE_WRITABLE_FIELDS
+
+
+# --- DB-backed dispatcher guard ---------------------------------------------------------------
+
+
+class _RecordingBlobs:
+    def __init__(self):
+        self.fetched: list[str] = []
+
+    def put_sample(self, sha256, src): ...
+
+    def get_sample(self, sha256, dest):
+        self.fetched.append(sha256)
+        raise BlobFetchError("recorded, not served")
+
+    def put_output(self, job_id, out_dir): ...
+    def open_output(self, job_id, name): ...
+    def delete_job(self, job_id): ...
+
+
+def _dispatcher(store, tmp_path, blobs, ran):
+    def runner(*a, **kw):
+        ran.append(a)
+        return subprocess.CompletedProcess(a[0], 0, "", "")
+
+    return Dispatcher(job_store=store, engines={_ENGINE_NAME: _engine_spec()}, limits=_limits(),
+                      job_root=tmp_path, runtime_selector=_fake_runtime,
+                      subprocess_runner=runner, blob_store=blobs,
+                      warm_requeue_backoff_s=0.0)
+
+
+@pytest.mark.parametrize("env,placement", [
+    ({}, {"orgs": ["acme"]}),                                         # default org loadout
+    ({"BLASTBOX_NODE_ORG": "acme"}, None),                            # absent == loadout
+    ({"BLASTBOX_NODE_ORG": "acme"}, {"orgs": ["loadout"]}),
+    ({"BLASTBOX_NODE_ID": "toolz3-fc"}, {"orgs": ["loadout"], "nodes": ["toolz2-fc"]}),
+    ({}, {"orgs": ["loadout"], "nodes": ["toolz2-fc"]}),              # unset id = not listed
+])
+def test_db_dispatcher_requeues_foreign_placement(tmp_path, monkeypatch, env, placement):
+    monkeypatch.delenv("BLASTBOX_NODE_ORG", raising=False)
+    monkeypatch.delenv("BLASTBOX_NODE_ID", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    store = InMemoryJobStore()
+    job = _make_job()
+    job.input_sha256 = "a" * 64
+    job.placement = placement
+    store.create(job)
+    blobs, ran = _RecordingBlobs(), []
+    before = time.time()
+    assert _dispatcher(store, tmp_path, blobs, ran).dispatch_once() is True
+    after = store.get(job.job_id)
+    assert after.status == JobStatus.QUEUED
+    assert after.claim_id is None
+    assert after.claimable_after is not None and after.claimable_after > before
+    assert after.placement == placement
+    assert blobs.fetched == [] and ran == []
+    assert not (tmp_path / job.job_id / "input").exists()
+
+
+@pytest.mark.parametrize("env,placement", [
+    ({}, None),
+    ({"BLASTBOX_NODE_ORG": "acme"}, {"orgs": ["acme", "loadout"]}),
+    ({"BLASTBOX_NODE_ID": "toolz2-fc"}, {"orgs": ["loadout"], "nodes": ["toolz2-fc"]}),
+])
+def test_db_dispatcher_runs_allowed_placement(tmp_path, monkeypatch, env, placement):
+    """The guard must not fire for work this node may run: it gets as far as materialising."""
+    monkeypatch.delenv("BLASTBOX_NODE_ORG", raising=False)
+    monkeypatch.delenv("BLASTBOX_NODE_ID", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    store = InMemoryJobStore()
+    job = _make_job()
+    job.input_sha256 = "a" * 64
+    job.placement = placement
+    store.create(job)
+    blobs, ran = _RecordingBlobs(), []
+    _dispatcher(store, tmp_path, blobs, ran).dispatch_once()
+    assert blobs.fetched == ["a" * 64]
+
+
+def test_db_dispatcher_does_not_rejudge_a_node_claim(tmp_path, monkeypatch):
+    """A `node:` claim was judged by the ingress against the node's VERIFIED org. An acme node
+    that never set BLASTBOX_NODE_ORG must not bounce the acme job the ingress gave it."""
+    monkeypatch.delenv("BLASTBOX_NODE_ORG", raising=False)
+    monkeypatch.delenv("BLASTBOX_NODE_ID", raising=False)
+    store = InMemoryJobStore()
+    job = _make_job()
+    job.input_sha256 = "a" * 64
+    job.placement = {"orgs": ["acme"]}
+    store.create(job)
+    real = store.claim_next
+
+    def as_node(**kw):
+        got = real(**kw)
+        if got is not None:
+            store.update(got.job_id, claim_id="node:" + (got.claim_id or ""))
+            got = store.get(got.job_id)
+        return got
+
+    monkeypatch.setattr(store, "claim_next", as_node)
+    blobs, ran = _RecordingBlobs(), []
+    _dispatcher(store, tmp_path, blobs, ran).dispatch_once()
+    assert blobs.fetched == ["a" * 64], "the guard re-judged a claim the ingress had made"
+
+
+def test_vm_dispatcher_requeues_foreign_placement(tmp_path, monkeypatch):
+    from blastbox.host.runtime.vm_dispatch import VmJobDispatcher
+
+    monkeypatch.delenv("BLASTBOX_NODE_ORG", raising=False)
+    monkeypatch.delenv("BLASTBOX_NODE_ID", raising=False)
+    store = InMemoryJobStore()
+    job = Job.new(engine="authenticode", filename="f.dll")
+    job.placement = {"orgs": ["acme"]}
+    store.create(job)
+    ran: list = []
+    d = VmJobDispatcher(store, str(tmp_path), lambda p: (ran.append(p), ({}, True))[1],
+                        engine="authenticode")
+    before = time.time()
+    assert d._claim_is_ours(store.claim_next()) is False
+    got = store.get(job.job_id)
+    assert got.status is JobStatus.QUEUED and got.claim_id is None
+    assert got.claimable_after is not None and got.claimable_after > before
+    assert ran == []
+    # and the default org's work still runs there
+    other = Job.new(engine="authenticode", filename="g.dll")
+    store.create(other)
+    assert d._claim_is_ours(store.claim_next()) is True

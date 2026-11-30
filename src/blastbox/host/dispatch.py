@@ -78,7 +78,13 @@ from blastbox.host.canary import (
 # ungated node took the armed branch.
 from blastbox.host.placement import NO_GATE as _NO_GATE
 from blastbox.host.placement import SelfGrants
-from blastbox.host.jobs.base import Job, JobStatus, JobStore, is_node_claim
+from blastbox.host.jobs.base import (
+    Job,
+    JobStatus,
+    JobStore,
+    is_node_claim,
+    local_placement_refusal,
+)
 from blastbox.host.runtime.docker import (
     RuntimeSelection,
     build_worker_docker_run_argv,
@@ -1462,6 +1468,22 @@ class Dispatcher:
             if warm_reserved:
                 self._release_warm_reservation()
             raise
+
+        # ------------------------------------------------------------------
+        # WHOSE HARDWARE MAY RUN THIS SAMPLE? The submitter's placement decides.
+        # ------------------------------------------------------------------
+        # A DB-backed dispatcher claims from the store directly and never passes the ingress
+        # /claim check, so it applies the same rule to itself (BLASTBOX_NODE_ORG / _NODE_ID;
+        # a node claim is exempt -- see `local_placement_refusal`).
+        # FIRST, before the warm/cold branch and before the input is materialised, so a job
+        # placed elsewhere never has its sample fetched onto this host. Released deferred --
+        # a peer in an allowed org may be the right taker; this host cannot see the fleet.
+        if (why := local_placement_refusal(job)) is not None:
+            if warm_reserved:
+                self._release_warm_reservation()
+            _log.info("job_id=%s not run here: %s", job.job_id, why)
+            self._requeue_claimed(job, reason="placement", defer=True)
+            return
 
         # ------------------------------------------------------------------
         # MAY THIS NODE RUN THIS AT ALL? Grants decide; claims never widen.

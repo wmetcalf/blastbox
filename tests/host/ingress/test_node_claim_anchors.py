@@ -34,6 +34,8 @@ def test_session_and_claim_for_acme_node(tmp_path, store):
     d, _, _ = _rig(tmp_path)
     c = client(store, d)
     queued(store, "job-1")
+    # placed on acme: an unplaced job is {"orgs": ["loadout"]} and acme may not take it (Task 7)
+    store.update("job-1", placement={"orgs": ["acme"]})
     r = _claim(c, d, "a1", engine="clamav")
     assert r.status_code == 200, r.text
     assert r.json()["node_id"] == "a1" and r.json()["node_org"] == "acme"

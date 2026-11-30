@@ -35,7 +35,13 @@ from blastbox.host.pool import release_kwargs
 from blastbox.contract.envelope import atomic_write_confined
 from blastbox.host import attest as _attest
 from blastbox.host.blobs.base import BlobFetchError, BlobStore, upload_output_with_retry
-from blastbox.host.jobs.base import Job, JobStatus, JobStore, is_node_claim
+from blastbox.host.jobs.base import (
+    Job,
+    JobStatus,
+    JobStore,
+    is_node_claim,
+    local_placement_refusal,
+)
 from blastbox.host.jobs.http_store import NodeStoreUnsupported
 from blastbox.host.jobs.retention import (
     RESULT_RETAINED_MARKER,
@@ -425,10 +431,24 @@ class VmJobDispatcher:
         store, so this is a DEFENSIVE fallback: if a store ignored the filter and handed us another
         engine's job, requeue it (CAS back to QUEUED, claim cleared) and return ``False`` so the
         right dispatcher picks it up. ``engine=None`` = any engine (no scoping)."""
-        if self._engine is None or job.engine == self._engine:
+        if self._engine is not None and job.engine != self._engine:
+            self._store.update_if_status(job.job_id, JobStatus.RUNNING,
+                                         expect_claim_id=job.claim_id,
+                                         status=JobStatus.QUEUED, claim_id=None,
+                                         started_at=None)
+            return False
+        # PLACEMENT: the same rule as `Dispatcher._dispatch_claimed_job` -- this pool claims
+        # from the store directly too, so it is a hand-over the ingress never sees. Before
+        # `_process`, so before the input is materialised. Deferred, so the store offers it to
+        # a peer instead of straight back to us.
+        why = local_placement_refusal(job)
+        if why is None:
             return True
+        logger.info("vm_dispatch: job_id=%s not run here: %s", job.job_id, why)
         self._store.update_if_status(job.job_id, JobStatus.RUNNING, expect_claim_id=job.claim_id,
-                                     status=JobStatus.QUEUED, claim_id=None, started_at=None)
+                                     status=JobStatus.QUEUED, claim_id=None, started_at=None,
+                                     claimable_after=time.time() + max(
+                                         2.0, self._blob_retry_backoff_s))
         return False
 
     def _effective_personality(self, job: Job, *, assume_sealed: bool = False):
