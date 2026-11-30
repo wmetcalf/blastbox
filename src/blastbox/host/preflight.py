@@ -25,6 +25,7 @@ import subprocess
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 
 DOC = "docs/HOST-PREP.md"
 
@@ -49,6 +50,13 @@ _READ_ONLY_ARGV: frozenset[tuple[str, ...]] = frozenset({
     ("help",),                                              # runsc C/R probe
 })
 _READ_ONLY_BINARIES = frozenset({"docker", "runsc", "firecracker", "timedatectl", "chronyc"})
+#: Per-tool exact shapes (argv[0] basename -> argv[1:]): the fc-net host-ruleset guard LISTS the
+#: host firewall to prove blastbox never wrote it. Listing only; nothing that changes a rule.
+_READ_ONLY_TOOL_ARGV: dict[str, frozenset[tuple[str, ...]]] = {
+    "iptables-save": frozenset({()}),
+    "ip6tables-save": frozenset({()}),
+    "nft": frozenset({("list", "ruleset")}),
+}
 
 _RUN_TIMEOUT_S = 15.0
 _READ_CHUNK = 64 * 1024
@@ -79,6 +87,9 @@ def is_read_only(argv: Sequence[str]) -> bool:
     """True iff ``argv`` is one of the pure queries preflight is allowed to spawn."""
     if not argv:
         return False
+    tool = _READ_ONLY_TOOL_ARGV.get(os.path.basename(argv[0]))
+    if tool is not None:
+        return tuple(argv[1:]) in tool
     if tuple(argv[1:]) not in _READ_ONLY_ARGV:
         return False
     base = os.path.basename(argv[0])
@@ -153,6 +164,10 @@ class HostView:
         """The Firecracker jail helper's ``hello`` (read-only): ``(info, error_code, detail)``,
         info None when it could not be asked."""
         return None, "unreachable", "not implemented"
+
+    def ns_inode(self, path: str) -> "int | None":
+        """The inode of a namespace file (a /run/netns bind mount); None if unstat-able."""
+        return None
 
 
 class RealHost(HostView):
@@ -237,6 +252,12 @@ class RealHost(HostView):
     def readlink(self, path: str) -> str | None:
         try:
             return os.readlink(path)
+        except OSError:
+            return None
+
+    def ns_inode(self, path: str) -> "int | None":
+        try:
+            return os.stat(path).st_ino
         except OSError:
             return None
 
@@ -841,6 +862,17 @@ _JAIL_UNDECIDED = frozenset({"unreachable", "timeout", "refused", "internal", "b
                              "exhausted", "protocol-transient"})
 
 
+def _runtime_reads_fc_net_uplink() -> bool:
+    """AG6 (marla full2): whether THIS release's FC runtime reads BLASTBOX_FC_NET_UPLINK. The
+    networked checks judge a pool only against a runtime that can run one; without it a
+    networked pool boots offline exactly as before, so they skip."""
+    import dataclasses  # noqa: PLC0415
+
+    from blastbox.host.runtime.firecracker import FCConfig  # noqa: PLC0415
+
+    return "fc_net_uplink" in {f.name for f in dataclasses.fields(FCConfig)}
+
+
 def _check_fc_jailer(host: HostView) -> Check:
     """The Firecracker jail helper: ON by default, and the FC tier fails closed without it."""
     from blastbox.host.runtime.fc_jail import ENV_JAILER, JailSettings, opt_out_hint  # noqa: PLC0415
@@ -865,6 +897,10 @@ def _check_fc_jailer(host: HostView) -> Check:
         # The helper never allows uid 0: it says "forbidden" (an older helper just closed the
         # connection: "refused"). For a root preflight that is the expected answer, not a fault.
         if code in ("forbidden", "refused") and host.euid == 0:
+            missing = (_root_missing_uplinks(host, settings.socket_path)
+                       if _runtime_reads_fc_net_uplink() else "")
+            if missing:
+                return Check("fc-jailer", Status.FAIL, missing, doc)
             if mem_knobs and _warm_snapshot(host.env):
                 return Check("fc-jailer", Status.FAIL,
                              f"{' / '.join(mem_knobs)} cannot apply under the jailer: jailed "
@@ -907,13 +943,386 @@ def _check_fc_jailer(host: HostView) -> Check:
         return Check("fc-jailer", Status.FAIL,
                      f"the jail helper runs firecracker {raw or 'of unknown version'}; need >= "
                      f"{minimum}", doc)
+    net_problem, net_text, down = _jail_net_offer_branch(info, host.env)
+    if not _runtime_reads_fc_net_uplink():
+        net_problem = ""                    # AG6: this runtime boots every pool offline
+    if net_problem:
+        # AB2 (marla round 11): a DOWN uplink is still listed in hello, so the runtime ADMITS
+        # the tier -- not a startup gate (fc-net then keeps its FAIL through _SKIP_ONLY).
+        return Check("fc-jailer", Status.FAIL,
+                     f"jail helper at {settings.socket_path} cannot serve this networked "
+                     f"Firecracker pool: {net_problem}", f"{doc}",
+                     {"admitted": True} if down else None)
+    transient = _transient_uplink_notes(info, host.env) if _runtime_reads_fc_net_uplink() else []
+    if transient:
+        return Check("fc-jailer", Status.WARN,
+                     f"jail helper at {settings.socket_path}: {'; '.join(transient)}{net_text}",
+                     doc)
     if not info.get("apparmor"):
         return Check("fc-jailer", Status.WARN,
                      f"jail helper at {settings.socket_path} (firecracker v{raw}) runs WITHOUT "
                      "per-jail AppArmor profiles (AppArmor off on this kernel, or --apparmor "
-                     "off)", doc)
+                     f"off){net_text}", doc)
     return Check("fc-jailer", Status.PASS,
-                 f"jail helper at {settings.socket_path}: firecracker v{raw}, per-jail AppArmor")
+                 f"jail helper at {settings.socket_path}: firecracker v{raw}, per-jail "
+                 f"AppArmor{net_text}")
+
+
+def _transient(entry: Mapping[str, object]) -> bool:
+    """AK1: the helper marks a host read that merely failed (a timed-out dump) ``transient:``."""
+    return str(entry.get("error") or "").startswith("transient:")
+
+
+def _transient_uplink_notes(info: Mapping[str, object], env: Mapping[str, str]) -> list[str]:
+    """A WARN note per uplink of this pool whose last host read failed transiently."""
+    raw = info.get("uplinks")
+    if not isinstance(raw, Mapping):
+        return []
+    return [f"uplink {n}: {raw[n].get('error')} (last host read failed transiently; next spawn "
+            "re-reads)" for n in _pool_uplinks(env)
+            if isinstance(raw.get(n), Mapping) and raw[n].get("netns_ino") is not None
+            and _transient(raw[n])]
+
+
+def _jail_net_offer(info: Mapping[str, object], env: Mapping[str, str]) -> tuple[str, str]:
+    """``(problem, summary)`` for the helper's net/1 offer against the uplinks this dispatcher's
+    personalities use. ``summary`` is appended to fc-jailer's detail; ``problem`` fails it."""
+    problem, text, _down = _jail_net_offer_branch(info, env)
+    return problem, text
+
+
+def _jail_net_offer_branch(info: Mapping[str, object], env: Mapping[str, str]
+                           ) -> tuple[str, str, bool]:
+    """_jail_net_offer, plus WHICH branch fired: True only for a LISTED but DOWN uplink (F3d)
+    -- the one refusal select_snapshot_runtime does not make (it admits any listed uplink)."""
+    from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
+    from blastbox.host.runtime.fc_jail_helper import NET_FEATURE  # noqa: PLC0415
+
+    features = info.get("features")
+    feats = [str(f) for f in features] if isinstance(features, list) else []
+    raw = info.get("uplinks")
+    offered: dict[str, Mapping[str, object]] = (
+        {str(k): v for k, v in raw.items() if isinstance(v, Mapping)}
+        if NET_FEATURE in feats and isinstance(raw, Mapping) else {})
+    text = ""
+    if feats:
+        text = f"; features {', '.join(feats)}"
+        if offered:
+            text += "; uplinks " + ", ".join(f"{n} ({offered[n].get('kind')})"
+                                             for n in sorted(offered))
+    try:
+        fc_net_uplinks(env)                        # validates BLASTBOX_FC_NET_UPLINK
+    except ValueError as exc:
+        return str(exc), text, False
+    wanted = _pool_uplinks(env)
+    if not wanted:
+        return "", text, False
+    if NET_FEATURE not in feats:
+        return (f"it does not offer {NET_FEATURE} (networked jails); the pool's uplinks "
+                f"{', '.join(wanted)} need a helper that does"), text, False
+    missing = [n for n in wanted if n not in offered]
+    if missing:
+        return (f"uplink(s) {', '.join(missing)} not declared on the helper (--uplink "
+                f"NAME=/run/netns/<gateway netns>,exit=tor|openvpn|wireguard); "
+                f"it offers {', '.join(sorted(offered)) or 'none'}"), text, False
+    if info.get("identity") in _WEAK_IDENTITIES:
+        # Ruling B (marla round 5): no uplink is offered, by design -- the warm tier serves
+        # offline and egress runs cold. fc-net WARNs; this is not a refusal.
+        return "", text + f"; {_weak_note(info.get('identity'))}", False
+    if any("exit" in offered[n] and not offered[n].get("exit") for n in wanted):
+        # AD3-S: the helper disabled the uplink (no exit= declared) -- the tier runs offline,
+        # like a weak identity; fc-net WARNs naming the helper's error.
+        return "", text + "; " + "; ".join(
+            f"uplink {n}: {offered[n].get('error') or 'declares no exit'}" for n in wanted
+            if "exit" in offered[n] and not offered[n].get("exit")), False
+    # AJ1: a LISTED uplink can still refuse every networked spawn -- the helper names why in
+    # ``error`` (a host read that fails closed, e.g. every destination local): down too. AK1:
+    # only a DEFINITE error; a transient one is re-read at the next spawn (fc-jailer WARNs).
+    down = [n for n in wanted if offered[n].get("netns_ino") is None
+            or (offered[n].get("error") and not _transient(offered[n]))]
+    if down:
+        # Z8 (marla full sweep): the helper's own reason (a pool overlap, a failed sweep, a
+        # gateway route conflict) when it gave one; the gateway hint only when it did not.
+        why = [f"{n}: {offered[n]['error']}" for n in down if offered[n].get("error")]
+        bare = [n for n in down if not offered[n].get("error")]
+        parts = [f"uplink {w}" for w in why]
+        if bare:
+            parts.append(f"uplink(s) {', '.join(bare)}: gateway netns absent or failed "
+                         "verification (is the gateway container up and bound under "
+                         "/run/netns?)")
+        return "; ".join(parts), text, True
+    return "", text, False
+
+
+#: Host-firewall objects only a blastbox FC data plane would name: the gateway-side veth peers
+#: (bbu<11 hex>), and the retired fc-netd objects (taps bfc<11 hex>, chains BFCN_/BFCI_/BFCF_*,
+#: BBVM_/BBVMIN_*) -- whole names only, never a prefix of an IPv6 group. Will's standing rule is
+#: that blastbox never writes the host firewall; this guard reads it to prove that.
+_HOST_RULESET_FC = re.compile(
+    r"\b(bbu[0-9a-f]{11}|bfc[0-9a-f]{11}|BFC[NIF]_\w+|BBVM(IN)?_\w+)\b")
+
+
+def _host_ruleset_guard(host: HostView) -> tuple[str, str]:
+    """``(problem, note)``: a blastbox FC object in the host's iptables/nft ruleset (a FAIL), or
+    why the ruleset could not be read. Read-only listings; never a rule change."""
+    read: list[str] = []
+    hits: list[str] = []
+    for tool, tail in (("iptables-save", ()), ("ip6tables-save", ()), ("nft", ("list", "ruleset"))):
+        path = host.which(tool)
+        if path is None:
+            continue
+        res = host.run([path, *tail])
+        if res is None or res.returncode != 0:
+            continue
+        read.append(tool)
+        for line in res.stdout.splitlines():
+            if _HOST_RULESET_FC.search(line):
+                hits.append(f"{tool}: {line.strip()[:120]}")
+    if hits:
+        return ("the host firewall holds blastbox Firecracker objects (" + "; ".join(hits[:3])
+                + "): blastbox must never write the host firewall -- remove them, and the "
+                "fc-netd deployment that made them"), ""
+    if not read:
+        return "", "the host ruleset could not be read (run preflight as root on the host)"
+    return "", ""
+
+
+def _ip_forwarding(text: str | None) -> int | None:
+    """``/proc/<pid>/net/snmp`` Ip Forwarding: 1 = forwarding, 2 = not."""
+    rows = [ln.split() for ln in (text or "").splitlines() if ln.startswith("Ip:")]
+    if len(rows) < 2 or "Forwarding" not in rows[0]:
+        return None
+    try:
+        return int(rows[1][rows[0].index("Forwarding")])
+    except (IndexError, ValueError):
+        return None
+
+
+def _netdev_names(text: str | None) -> list[str]:
+    return [ln.split(":", 1)[0].strip() for ln in (text or "").splitlines()[2:] if ":" in ln]
+
+
+def _pool_uplinks(env: Mapping[str, str]) -> list[str]:
+    """The uplink THIS pool's bases boot with (BLASTBOX_FC_NET_UPLINK), as a 0/1-item list."""
+    from blastbox.host.netpolicy import ENV_FC_NET_UPLINK  # noqa: PLC0415
+
+    name = env.get(ENV_FC_NET_UPLINK, "").strip()
+    return [name] if name else []
+
+
+#: Helper identities under which no uplink is offered (rulings B and M).
+_WEAK_IDENTITIES = ("inode", "pending")
+
+
+def _weak_note(identity: object) -> str:
+    if identity == "pending":
+        return ("netns identity pending (no definite NS_GET_ID/SO_NETNS_COOKIE answer yet; "
+                "treated as a weak netns identity until it latches): " + _WEAK_TAIL)
+    return _WEAK_IDENTITY_NOTE
+
+
+_WEAK_TAIL = ("the jail helper offers no uplink, the FC warm tier serves offline jobs only "
+              "and egress runs cold")
+_WEAK_IDENTITY_NOTE = ("weak netns identity (the kernel lacks NS_GET_ID and SO_NETNS_COOKIE, "
+                       "needs >=5.14): the jail helper offers no uplink, the FC warm tier "
+                       "serves offline jobs only and egress runs cold")
+
+
+def _uplink_map_doc(host: HostView, socket_path: str) -> "dict[str, object] | None":
+    from blastbox.host.runtime.fc_jail_helper import uplink_map_path  # noqa: PLC0415
+
+    raw = host.read(str(uplink_map_path(Path(socket_path))))
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_uplink_map(host: HostView, socket_path: str) -> "dict[str, Mapping[str, object]] | None":
+    """The jail helper's root-readable uplink map (``<socket>.uplinks.json``): what
+    a ROOT preflight uses instead of a hello, which the helper never answers for uid 0."""
+    data = _uplink_map_doc(host, socket_path)
+    ups = data.get("uplinks") if data is not None else None
+    if not isinstance(ups, dict):
+        return None
+    return {str(k): v for k, v in ups.items() if isinstance(v, Mapping)}
+
+
+def _root_missing_uplinks(host: HostView, socket_path: str) -> str:
+    """For fc-jailer as root: why the helper cannot serve this networked pool ('' = it can, or
+    this cannot be told here)."""
+    from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
+
+    try:
+        fc_net_uplinks(host.env)
+    except ValueError as exc:
+        return str(exc)
+    wanted = _pool_uplinks(host.env)
+    declared = _read_uplink_map(host, socket_path) if wanted else None
+    if not wanted or declared is None:
+        return ""
+    missing = [n for n in wanted if n not in declared]
+    return (f"jail helper at {socket_path} does not declare uplink(s) {', '.join(missing)} "
+            f"(its uplinks.json lists {', '.join(sorted(declared)) or 'none'}); add --uplink "
+            "NAME=/run/netns/<gateway netns>,exit=tor|openvpn|wireguard to it") if missing else ""
+
+
+def _check_fc_net(host: HostView) -> Check | None:
+    """Networked Firecracker (net/1): each uplink this dispatcher's personalities use.
+
+    Split by who runs it, because no single uid can see everything on a real host:
+    - as ROOT on the host (the helper refuses root a hello): the helper's ``uplinks.json``
+      names each uplink's netns; the gateway is inspected by name -- bound, a live process
+      in it, forwarding as its kind demands, no orphaned peers -- and the host ruleset is READ
+      to prove no blastbox FC object is in it;
+    - as the DISPATCHER uid: the helper's hello is checked for the uplinks; gateway processes
+      and the host firewall are not readable from there, so those are left to the root run.
+    None when no personality uses an uplink (offline FC is judged exactly as before)."""
+    from blastbox.host.netpolicy import fc_net_uplinks  # noqa: PLC0415
+    from blastbox.host.runtime.fc_jail import JailSettings  # noqa: PLC0415
+    from blastbox.host.runtime.fc_jail_helper import PEER_RE  # noqa: PLC0415
+
+    doc = f"{DOC}#networked-jails-net1-uplinks"
+    if not _runtime_reads_fc_net_uplink():
+        # AG6: judged against a runtime that cannot run a networked pool, every verdict below
+        # would be false -- the pool boots offline and egress runs cold, exactly as before.
+        if not host.env.get("BLASTBOX_FC_NET_UPLINK", "").strip():
+            return None
+        return Check("fc-net", Status.WARN,
+                     "skipped: this release's FC runtime does not read BLASTBOX_FC_NET_UPLINK "
+                     "(networked warm restores need the networked dispatcher); the FC tier "
+                     "boots offline and egress runs cold", doc)
+    try:
+        named = fc_net_uplinks(host.env)
+    except ValueError as exc:
+        return Check("fc-net", Status.FAIL, f"{exc}: the FC tier refuses to start", doc)
+    if not named:
+        return None
+    wanted = _pool_uplinks(host.env)
+    # The runtime only ever uses THIS pool's uplink: personalities naming another (or any,
+    # on an offline pool) run cold -- reported, never a FAIL.
+    cold = [u for u in named if u not in wanted]
+    cold_note = (f"personalities naming fc_uplink {', '.join(cold)} run cold here: this pool's "
+                 f"BLASTBOX_FC_NET_UPLINK is {wanted[0] if wanted else 'unset'}") if cold else ""
+    if not wanted:
+        return Check("fc-net", Status.WARN, cold_note, doc)
+    if not _fc_jailed(host.env):
+        return Check("fc-net", Status.WARN,
+                     "skipped: networked Firecracker needs the jail helper with net/1 "
+                     "(BLASTBOX_FC_JAILER=off runs offline Firecracker only); jobs whose "
+                     f"personality names an fc_uplink ({', '.join(wanted)}) are refused by the "
+                     "FC tier, never run with direct egress", doc)
+    try:
+        settings = JailSettings.from_env(dict(host.env))
+    except ValueError as exc:
+        return Check("fc-net", Status.FAIL, str(exc), doc)
+    if host.euid != 0:
+        info, code, _ = host.jail_hello(settings.socket_path)
+        if info is None:
+            return Check("fc-net", Status.WARN,
+                         f"the jail helper could not be asked ({code}; see fc-jailer); the "
+                         "gateways are inspected by a preflight run as root on the host", doc)
+        ups = info.get("uplinks")
+        entry = ups.get(wanted[0]) if isinstance(ups, Mapping) else None
+        if isinstance(entry, Mapping) and "exit" in entry and not entry.get("exit"):
+            # AD3-S: the helper disabled this uplink (no exit= declared): the FC tier builds
+            # offline and egress runs cold -- reported, not a refusal.
+            return Check("fc-net", Status.WARN,
+                         f"uplink {wanted[0]}: {entry.get('error') or 'declares no exit'}: the "
+                         "FC warm tier serves offline jobs only and egress runs cold", doc)
+        problem, _ = _jail_net_offer(info, host.env)
+        if problem:
+            return Check("fc-net", Status.FAIL, problem, doc)
+        if info.get("identity") in _WEAK_IDENTITIES:
+            return Check("fc-net", Status.WARN, _weak_note(info.get("identity")), doc)
+        return Check("fc-net", Status.WARN,
+                     f"the jail helper offers {', '.join(wanted)}; the gateway netns, its "
+                     "process, forwarding and the host firewall are checked by preflight run "
+                     "as root on the host (not readable from this uid)", doc)
+
+    problems: list[str] = []
+    notes: list[str] = []
+    passed: list[str] = []
+    # The host-firewall guard is a host-hygiene fact, independent of netns identity: it runs
+    # on every host (ruling I', marla round 7).
+    guard, note = _host_ruleset_guard(host)
+    if guard:
+        problems.append(guard)
+    if note:
+        notes.append(note)
+    identity = (_uplink_map_doc(host, settings.socket_path) or {}).get("identity")
+    if identity in _WEAK_IDENTITIES:
+        # Rulings I/I': networked warm is off on this host by design -- the gateways cannot
+        # fail it, so they are not inspected. Mirrors the dispatcher branch.
+        if problems:
+            return Check("fc-net", Status.FAIL, "; ".join(problems + notes), doc)
+        return Check("fc-net", Status.WARN, "; ".join(
+            [_weak_note(identity) + "; gateways not inspected: networked warm is off on "
+             "this host", *notes]), doc)
+    declared = _read_uplink_map(host, settings.socket_path)
+    entries = host.listdir("/run/netns")
+    if declared is None:
+        notes.append(f"no readable uplinks.json beside {settings.socket_path} (a helper without "
+                     "uplinks, or one older than this check): gateways not inspected")
+    elif entries is None:
+        notes.append("cannot see /run/netns here: run preflight on the host to inspect the "
+                     "gateway netns")
+    else:
+        total_peers = 0
+        pids = sorted((n for n in host.listdir("/proc") or [] if n.isdigit()), key=int)
+        for name in wanted:
+            ent = declared.get(name)
+            if ent is None:
+                problems.append(f"{name}: not declared on the jail helper (--uplink)")
+                continue
+            netns = str(ent.get("netns", ""))
+            path = f"/run/netns/{netns}"
+            ino = host.ns_inode(path) if netns in entries else None
+            if ino is None:
+                problems.append(f"{name}: gateway netns {path} is not bound")
+                continue
+            pid = next((p for p in pids if host.readlink(f"/proc/{p}/ns/net") == f"net:[{ino}]"),
+                       None)
+            if pid is None:
+                problems.append(f"{name} ({path}): no live process in the gateway netns")
+                continue
+            fwd = _ip_forwarding(host.read(f"/proc/{pid}/net/snmp"))
+            kind = ent.get("kind")
+            if kind == "proxy-only" and fwd != 2:
+                problems.append(f"{name} ({path}): proxy-only gateway must not forward "
+                                f"(Ip Forwarding={fwd})")
+                continue
+            if kind == "routed" and fwd == 2:
+                notes.append(f"{name} ({path}): routed gateway has forwarding off -- guests "
+                             "reach only its own listeners")
+            total_peers += sum(1 for n in _netdev_names(host.read(f"/proc/{pid}/net/dev"))
+                               if PEER_RE.fullmatch(n))
+            if not ent.get("exit"):
+                # AC-S / AD3-S: the ROOT declares what the gateway is; the pool's uplink without
+                # it is disabled by the helper -- networked jails refused, the tier offline.
+                problems.append(f"{name} ({path}) declares no exit (--uplink ...,exit=tor|"
+                                "openvpn|wireguard): the helper disables it -- no egress job "
+                                "runs warm on it")
+            passed.append(f"{name} ({kind}, exit {ent.get('exit') or 'undeclared'}) at {path}, "
+                          f"gateway pid {pid}")
+        networked = sum(1 for p in _sandbox_processes(host)
+                        if p.role == "firecracker" and _helper_vmm(p)
+                        and "up0" in _netdev_names(host.read(f"/proc/{p.pid}/net/dev")))
+        if total_peers > networked:
+            notes.append(f"{total_peers - networked} gateway peer(s) with no networked jail "
+                         "visible (orphans, or jails mid-spawn): the helper sweeps them when "
+                         "it restarts")
+    if cold_note:
+        notes.append(cold_note)
+    if problems:
+        return Check("fc-net", Status.FAIL, "; ".join(problems + notes), doc)
+    if notes:
+        return Check("fc-net", Status.WARN, "; ".join(passed + notes), doc)
+    return Check("fc-net", Status.PASS,
+                 "; ".join(passed) + "; host firewall holds no blastbox FC objects")
 
 
 def _primary_pool(env: Mapping[str, str]) -> str:
@@ -1437,11 +1846,37 @@ def _is_unconfined(label: str) -> bool:
 _JAIL_PROFILE_PREFIX = "blastbox-fc-jail-"
 
 
+def _jail_profile_variant_problems() -> list[str]:
+    """The per-jail profile, judged in BOTH variants as this blastbox renders them: the networked
+    one differs from the offline one only by allowing /dev/net/tun, and both keep every
+    network/capability/mount denial (confinement.jail_profile_problems)."""
+    from blastbox.host.confinement import jail_profile_problems  # noqa: PLC0415
+    from blastbox.host.runtime import fc_jail_helper  # noqa: PLC0415
+
+    jid = "0" * 8 + "-preflight"
+    out: list[str] = []
+    for boot in (True, False):
+        for net in (False, True):
+            text = fc_jail_helper.render_profile(None, jid, boot=boot,  # type: ignore[arg-type]
+                                                 listener_host_path=None, net=net)
+            out += [f"{'networked' if net else 'offline'} {'boot' if boot else 'restore'} "
+                    f"profile: {p}" for p in jail_profile_problems(text, net=net)]
+    return out
+
+
 def _check_sandbox_confinement(host: HostView, procs: Sequence[_Proc],
                                fc_jail: "str | None" = None) -> Check:
     """``fc_jail``: confinement.HostLsm.fc_jail when firecracker is checked (None otherwise)."""
     doc = f"{DOC}#confining-firecracker-and-runsc-processes"
     jailing = fc_jail not in (None, "off")
+    if jailing:
+        bad = _jail_profile_variant_problems()
+        if bad:
+            return Check("sandbox-confinement", Status.FAIL,
+                         "the per-jail AppArmor profile TEMPLATE in this blastbox package is wrong "
+                         "(a self-test of the dispatcher's render, not the installed helper's "
+                         "loaded profiles): "
+                         + "; ".join(bad), doc)
     if not procs:
         return Check("sandbox-confinement", Status.PASS,
                      "no running firecracker/runsc processes to inspect" + (
@@ -1643,7 +2078,11 @@ _TIER_CHECKS = {
 }
 #: Per-tier checks that are not startup gates (see _is_startup_gate) but are moot once the tier
 #: is skipped for another reason.
-_SOFT_CHECKS = {"firecracker": (), "gvisor": ("gvisor-rootfs",)}
+_SOFT_CHECKS = {"firecracker": ("fc-net",), "gvisor": ("gvisor-rootfs",)}
+#: Soft checks that are moot ONLY when their tier is skipped (dropped at startup) or unselected
+#: -- never on an admitted or DEFERRED (admitted later) overflow tier, whose root-only gateway
+#: facts nothing re-judges (AA1, AB1).
+_SKIP_ONLY = frozenset({"fc-net"})
 
 
 def _overflow_only_tiers(env: Mapping[str, str]) -> set[str]:
@@ -1663,11 +2102,15 @@ def _is_startup_gate(c: Check) -> bool:
     admitted and every spawn fails; a missing gVisor rootfs is booted anyway."""
     if c.name == "kvm":
         return c.detail.startswith(_KVM_MISSING)
+    if c.name == "fc-jailer" and (c.facts or {}).get("admitted"):
+        return False                 # AB2: a listed-but-down uplink; the tier is admitted
     if c.name == "runsc":
         # GvisorSnapshotBackend.available() asks only for the binary and `runsc help` listing
         # checkpoint/restore; a failing `runsc --version` alone does not keep the tier out.
         return not (c.facts or {}).get("admitted")
-    return c.name != "gvisor-rootfs"
+    # fc-net: fc-jailer already gates the same _jail_net_offer refusal, and a root-only
+    # gateway fact does not stop the tier (Z9).
+    return c.name not in ("gvisor-rootfs", "fc-net")
 
 
 def _fc_config_refusal(env: Mapping[str, str]) -> str:
@@ -1730,7 +2173,7 @@ def _downgrade_overflow(checks: list[Check], env: Mapping[str, str]) -> list[Che
     out = []
     for c in checks:
         tier = names.get(c.name)
-        if tier in deferred and c.status is Status.FAIL:
+        if tier in deferred and c.status is Status.FAIL and c.name not in _SKIP_ONLY:
             if (c.facts or {}).get("undecided"):
                 c = Check(c.name, Status.WARN,
                           f"{c.detail} -- {tier} is an overflow tier of this cascade: the "
@@ -1747,12 +2190,13 @@ def _downgrade_overflow(checks: list[Check], env: Mapping[str, str]) -> list[Che
             c = Check(c.name, Status.WARN,
                       f"{c.detail} -- {tier} is an overflow tier of this cascade, so the "
                       "dispatcher skips it at startup and runs without it", c.doc)
-        elif tier in overflow and c.status is Status.FAIL and (c.facts or {}).get("admitted"):
+        elif (tier in overflow and c.status is Status.FAIL and (c.facts or {}).get("admitted")
+              and c.name not in _SKIP_ONLY):
             c = Check(c.name, Status.WARN,
                       f"{c.detail} -- {tier} is an overflow tier of this cascade, and its "
                       "selector does not run this probe, so the dispatcher still admits it",
                       c.doc, c.facts)
-        elif tier in warm and c.status is Status.FAIL:
+        elif tier in warm and c.status is Status.FAIL and c.name not in _SKIP_ONLY:
             # Admitted, but its warm base never builds: the cascade never spawns there and
             # serves on the other tiers.
             c = Check(c.name, Status.WARN,
@@ -1789,8 +2233,8 @@ def _downgrade_unselected(checks: list[Check], env: Mapping[str, str]) -> list[C
     is advice, not a refusal."""
     if env.get("BLASTBOX_POOL_RUNTIME", "").strip().lower() not in ("", "none"):
         return checks
-    names = {n for tier_checks in _TIER_CHECKS.values() for n in tier_checks} | {
-        "gvisor-rootfs"}
+    names = {n for checks_ in (*_TIER_CHECKS.values(), *_SOFT_CHECKS.values())
+             for n in checks_}
     return [Check(c.name, Status.WARN,
                   f"{c.detail} -- not selected: BLASTBOX_POOL_RUNTIME is unset, so the dispatcher "
                   "runs cold docker only (check with --tier to gate on it)", c.doc)
@@ -1829,6 +2273,9 @@ def run_preflight(host: HostView, tiers: Sequence[str], *, explicit: bool = True
             out.append(_check_firecracker(host))
             out.append(_check_fc_jailer(host))
         out.append(_check_fc_guest(host))
+        fc_net = _check_fc_net(host)
+        if fc_net is not None:
+            out.append(fc_net)
     # Snapshot age matters only where warm bases are restored: gVisor always, FC with snapshots.
     if "gvisor" in t or ("firecracker" in t and _warm_snapshot(host.env)):
         out.append(_check_snapshot_age(host))

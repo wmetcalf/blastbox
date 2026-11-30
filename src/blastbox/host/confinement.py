@@ -168,6 +168,11 @@ class HostLsm:
     #: The jail configuration fc_jail was judged for (_jail_key): "off", "socket:<path>" or
     #: "invalid" -- so a Detection judged under another configuration is not reused.
     fc_jail_for: str | None = None
+    #: net/1 (design: docs/design/fc-network-through-jail.md): whether the jail helper builds
+    #: networked jails, and the uplinks it offers. None = not probed; False with fc_jail "off"
+    #: = unjailed, which has no networked mode at all.
+    fc_jail_net: bool | None = None
+    fc_jail_uplinks: tuple[str, ...] | None = None
 
     def would_use(self, kind: str, mode: str = "auto") -> str:
         """The LSM ``kind``'s host processes would be confined with: selinux | apparmor |
@@ -242,6 +247,8 @@ class HostLsm:
             "fc_jail": self.fc_jail,
             "fc_jail_detail": self.fc_jail_detail,
             "fc_jail_for": self.fc_jail_for,
+            "fc_jail_net": self.fc_jail_net,
+            "fc_jail_uplinks": None if self.fc_jail_uplinks is None else list(self.fc_jail_uplinks),
             "flags": self.flags,
         }
 
@@ -447,30 +454,71 @@ def _jail_key(env: Mapping[str, str]) -> str:
 def _fc_jail(host: HostReader, env: Mapping[str, str]) -> tuple[str, str | None]:
     """``(state, detail)`` for HostLsm.fc_jail. Asks the helper (one ``hello`` over its socket;
     nothing is spawned) only when jailing is on."""
+    return _fc_jail_full(host, env)[:2]  # type: ignore[return-value]
+
+
+def _hello_net(info: Mapping[str, object]) -> tuple[bool, tuple[str, ...]]:
+    """``(net/1 offered, uplink names)`` from a helper's hello. An old helper has neither key."""
+    from blastbox.host.runtime.fc_jail_helper import NET_FEATURE  # noqa: PLC0415
+
+    features = info.get("features")
+    net = isinstance(features, list) and NET_FEATURE in features
+    uplinks = info.get("uplinks")
+    names = tuple(sorted(str(k) for k in uplinks)) if net and isinstance(uplinks, dict) else ()
+    return net, names
+
+
+def _fc_jail_full(host: HostReader, env: Mapping[str, str]
+                  ) -> tuple[str, str | None, bool | None, tuple[str, ...] | None]:
+    """``_fc_jail`` plus the helper's net/1 answer: ``(state, detail, net, uplinks)``."""
     from blastbox.host.runtime.fc_jail import JailSettings  # noqa: PLC0415
 
     try:
         settings = JailSettings.from_env(dict(env))
     except ValueError as exc:
-        return "unusable", str(exc)
+        return "unusable", str(exc), False, ()
     if not settings.enabled:
-        return "off", None
+        return "off", None, False, ()
     ask = getattr(host, "jail_hello", None)
     if not callable(ask):
-        return "unknown", f"{settings.socket_path}: not asked from here"
+        return "unknown", f"{settings.socket_path}: not asked from here", None, None
     try:
         info, code, detail = ask(settings.socket_path)
     except Exception as exc:  # noqa: BLE001 -- never raise on host state
         info, code, detail = None, "error", f"{type(exc).__name__}: {exc}"
     if info is not None:
-        return ("apparmor" if info.get("apparmor") else "no-apparmor"), settings.socket_path
+        net, names = _hello_net(info)
+        return (("apparmor" if info.get("apparmor") else "no-apparmor"), settings.socket_path,
+                net, names)
     why = f"{settings.socket_path}: {code}" + (f": {detail}" if detail else "")
     if code in ("forbidden", "refused") and getattr(host, "euid", None) == 0:
         # A ROOT preflight: the helper never answers uid 0, so this is not the dispatcher's view.
-        return "unverified", why
+        return "unverified", why, None, None
     # As the runtime judges it: forbidden / a hello protocol skew drop the tier; anything else
     # -- down, timing out, busy, reset -- defers it.
-    return ("unusable" if code in _JAIL_DECIDED else "unknown"), why
+    return ("unusable" if code in _JAIL_DECIDED else "unknown"), why, None, None
+
+
+#: Lines every per-jail profile keeps, networked or not (the tun line is the ONLY difference).
+JAIL_PROFILE_DENIES = ("deny network inet,", "deny network inet6,", "deny network netlink,",
+                       "deny network packet,", "deny capability,", "deny mount,",
+                       "deny umount,", "deny pivot_root,", "deny ptrace,")
+
+
+def jail_profile_problems(text: str, *, net: bool) -> list[str]:
+    """What is wrong with a rendered per-jail AppArmor profile for a jail that is (``net``) or
+    is not networked: an offline jail must DENY /dev/net/tun, a networked one may open it, and
+    both keep every network/capability/mount denial."""
+    lines = {ln.strip() for ln in text.splitlines()}
+    problems = [f"missing '{d}'" for d in JAIL_PROFILE_DENIES if d not in lines]
+    allow, deny = "/dev/net/tun rw," in lines, "deny /dev/net/tun rw," in lines
+    if net and not allow:
+        problems.append("networked jail profile does not allow /dev/net/tun")
+    if not net and (allow or not deny):
+        problems.append("offline jail profile does not deny /dev/net/tun")
+    if net and deny:
+        problems.append("networked jail profile both allows and denies /dev/net/tun")
+    return problems
 
 
 def probe(host: HostReader, *, env: Mapping[str, str] | None = None,
@@ -487,7 +535,8 @@ def probe(host: HostReader, *, env: Mapping[str, str] | None = None,
     if "gvisor" in kinds:     # the warm tier's binary; cold runsc is dockerd's registered runtime
         extra["runsc"], extra["runsc_split_sentry"] = _runsc(host, env)
     if "firecracker" in kinds:
-        extra["fc_jail"], extra["fc_jail_detail"] = _fc_jail(host, env)
+        (extra["fc_jail"], extra["fc_jail_detail"], extra["fc_jail_net"],
+         extra["fc_jail_uplinks"]) = _fc_jail_full(host, env)
         extra["fc_jail_for"] = _jail_key(env)
         if extra["fc_jail"] == "off":
             extra["firecracker"], extra["jailer"] = _firecracker(host, env)
@@ -541,6 +590,8 @@ class Detection:
             else:
                 why = [] if self.mode == "off" and not jailed else st.blockers_for(kind)
             parts.append(f"{kind}={use}" + (f" ({'; '.join(why)})" if why else ""))
+        if "firecracker" in kinds and st.fc_jail_net and st.fc_jail_uplinks:
+            parts.append(f"fc-net={','.join(st.fc_jail_uplinks)}")
         return ", ".join(parts)
 
 
@@ -562,9 +613,10 @@ def complete_for(det: "Detection", kinds: Collection[str], *, env: Mapping[str, 
     if "firecracker" not in kinds or (det.state.fc_jail is not None
                                       and det.state.fc_jail_for == _jail_key(env)):
         return det
-    state, detail = _fc_jail(_SysReader() if host is None else host, env)
+    state, detail, net, uplinks = _fc_jail_full(_SysReader() if host is None else host, env)
     return replace(det, state=replace(det.state, fc_jail=state, fc_jail_detail=detail,
-                                      fc_jail_for=_jail_key(env)))
+                                      fc_jail_for=_jail_key(env), fc_jail_net=net,
+                                      fc_jail_uplinks=uplinks))
 
 
 class _SysReader:
@@ -626,6 +678,7 @@ def detect(env: Mapping[str, str] | None = None, *, host: HostReader | None = No
     state = _probe_lsm(reader, landlock_abi() if landlock is None else landlock)
     extra: dict[str, object] = {"cold_blocker": _cold_blocker(env, reader)}
     if "firecracker" in kinds:
-        extra["fc_jail"], extra["fc_jail_detail"] = _fc_jail(reader, env)
+        (extra["fc_jail"], extra["fc_jail_detail"], extra["fc_jail_net"],
+         extra["fc_jail_uplinks"]) = _fc_jail_full(reader, env)
         extra["fc_jail_for"] = _jail_key(env)
     return Detection(mode=mode, state=replace(state, **extra))  # type: ignore[arg-type]
