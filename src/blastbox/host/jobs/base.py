@@ -287,7 +287,9 @@ def local_placement_refusal(job: "Job") -> str | None:
     if is_node_claim(job.claim_id):
         return None
     org = os.environ.get("BLASTBOX_NODE_ORG", "").strip() or DEFAULT_ORG
-    return placement_refusal(job, org=org, node_id=placement_node_id())
+    # The identity only matters when the job lists nodes: don't resolve it (a cert read) otherwise.
+    node_id = placement_node_id() if placement_nodes(job) else ""
+    return placement_refusal(job, org=org, node_id=node_id)
 
 
 #: This host's placement identity when it has no node certificate. Deliberately NOT
@@ -312,9 +314,30 @@ def placement_node_id() -> str:
     return node_id if _PLACEMENT_ID_RE.fullmatch(node_id) else ""
 
 
+#: (path, mtime_ns, size) -> CN. A renewed certificate changes the key, so it is re-read.
+_CN_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def _cert_cn(path: str) -> str:
+    import os
+
     if not path:
         return ""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    key = (path, st.st_mtime_ns, st.st_size)
+    cn = _CN_CACHE.get(key)
+    if cn is None:
+        cn = _read_cert_cn(path)
+        if len(_CN_CACHE) >= 16:        # one host, one cert: bounded against path churn
+            _CN_CACHE.clear()
+        _CN_CACHE[key] = cn
+    return cn
+
+
+def _read_cert_cn(path: str) -> str:
     try:
         from cryptography import x509
         from cryptography.x509.oid import NameOID

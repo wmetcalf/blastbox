@@ -470,3 +470,28 @@ def test_refused_set_is_bounded_and_pruned_once_not_queued():
         store.create(Job(job_id=jid, engine="e", filename="f", status=st, created_at=0.0))
     s.prune(store, force=True)                     # j4 no longer exists, j3 is terminal
     assert s.ids() == ("j2",)
+
+
+def test_cert_pem_not_read_for_a_job_without_nodes(tmp_path, monkeypatch):
+    """Identity only matters for `nodes`; an org-only job must not cost a PEM read + parse."""
+    from blastbox.host import pki
+    from blastbox.host.jobs import base
+
+    _clean_env(monkeypatch)
+    d = tmp_path / "pki"
+    pki.ensure_ca(d).issue_node("toolz2-fc", grants=pki.NodeGrants(engines=("clamav",))).write(
+        d, "node-toolz2-fc")
+    monkeypatch.setenv("BLASTBOX_NODE_CERT", str(d / "node-toolz2-fc.crt"))
+    reads: list[str] = []
+    real = base._read_cert_cn
+    monkeypatch.setattr(base, "_read_cert_cn", lambda p: (reads.append(p), real(p))[1])
+    base._CN_CACHE.clear()
+    job = Job.new(engine="clamav", filename="f")
+    job.placement = {"orgs": ["loadout"]}
+    assert base.local_placement_refusal(job) is None
+    assert reads == []
+    # with nodes: read once, then served from the (path, mtime_ns, size) cache
+    job.placement = {"orgs": ["loadout"], "nodes": ["toolz2-fc"]}
+    assert base.local_placement_refusal(job) is None
+    assert base.local_placement_refusal(job) is None
+    assert len(reads) == 1
