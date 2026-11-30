@@ -186,6 +186,9 @@ class PersistedClaim:
     #: The claim's ``run.input``: what the control plane said the input is. None if unknown.
     input_sha256: str | None = None
     input_bytes: int | None = None
+    #: The sample reached a sandbox under this claim (`mark_sandboxed`): a restart must FAIL
+    #: it, never release it. Absent in an older file = False.
+    sandboxed: bool = False
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1093,39 +1096,113 @@ class HttpJobStore:
             return
         doc = {"job_id": job_id, "claim_id": claim_id, "receipt": receipt,
                "claimed_at": time.time(),
-               "input": {"sha256": run_input[0], "bytes": run_input[1]}}
+               "input": {"sha256": run_input[0], "bytes": run_input[1]},
+               "sandboxed": False}
         with self._claims_io_lock:
             if self._claims.get(job_id) != (claim_id, receipt):
                 return                  # superseded by a newer claim before we got here
-            tmp: str | None = None
             try:
-                d = self._claims_dir
-                d.mkdir(parents=True, exist_ok=True, mode=0o700)
-                st = d.lstat()
-                if not stat.S_ISDIR(st.st_mode):
-                    raise NotADirectoryError(str(d))
-                if stat.S_IMODE(st.st_mode) != 0o700:
-                    os.chmod(d, 0o700)
-                fd, tmp = tempfile.mkstemp(dir=d, prefix=_CLAIM_TMP_PREFIX, suffix=".tmp")
-                with os.fdopen(fd, "w") as f:
-                    _json.dump(doc, f)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, path)
-                tmp = None
-                _fsync_dir_quietly(d)
+                self._write_claim_doc(path, doc)
             except OSError as exc:
                 _log.warning("http_store: could not persist the claim on job=%s in %s "
                              "(errno=%s); a restart will lose it", job_id, self._claims_dir,
                              exc.errno)
-            finally:
-                if tmp is not None:
-                    with contextlib.suppress(OSError):
-                        os.unlink(tmp)
 
-    def forget_claim(self, job_id: str) -> None:
-        """Remove this job's claim file. Quiet when there is none."""
-        self._forget_generation(job_id, None)
+    def _write_claim_doc(self, path: Path, doc: dict[str, Any]) -> None:
+        """Atomically (temp + fsync + rename + dir fsync) write one claim file, 0600.
+        Caller holds `_claims_io_lock`. Raises OSError."""
+        assert self._claims_dir is not None
+        tmp: str | None = None
+        try:
+            d = self._claims_dir
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            st = d.lstat()
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(str(d))
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                os.chmod(d, 0o700)
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=_CLAIM_TMP_PREFIX, suffix=".tmp")
+            with os.fdopen(fd, "w") as f:
+                _json.dump(doc, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            tmp = None
+            _fsync_dir_quietly(d)
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+
+    def claim_generation(self, job_id: str) -> "tuple[str, str] | None":
+        """The (claim_id, receipt) this process holds for *job_id*, or None. Pass it back to
+        `mark_sandboxed` / `abandon` / `forget_claim` so they act on THIS claim only."""
+        with self._lock:
+            return self._claims.get(job_id)
+
+    def mark_sandboxed(self, job_id: str, generation: "tuple[str, str] | None") -> bool:
+        """Record IN THE CLAIM FILE that this claim's sample is about to reach a sandbox.
+
+        The source of truth for a restart: a claim persisted with ``sandboxed: true`` is
+        failed, never released. True only when the rewrite is durable (or nothing is
+        persisted at all: no claims_dir, so no restart path exists to get it wrong). A missing
+        file (the claim-time persist failed) is written whole. False -- and the caller must NOT
+        launch -- for a superseded generation, a foreign file, or any write error.
+        """
+        if self._claims_dir is None:
+            return True
+        path = self._claim_file(job_id)
+        if path is None or generation is None:
+            return False
+        with self._claims_io_lock:
+            if self._claims.get(job_id) != generation:
+                return False
+            try:
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    # The claim-time persist failed (it only logs). Write the whole claim now:
+                    # a sandboxed claim must exist on disk before the sample runs.
+                    run_input = self._claim_inputs.get(job_id, (None, None))
+                    self._write_claim_doc(path, {
+                        "job_id": job_id, "claim_id": generation[0],
+                        "receipt": generation[1], "claimed_at": time.time(),
+                        "input": {"sha256": run_input[0], "bytes": run_input[1]},
+                        "sandboxed": True})
+                    return True
+                with os.fdopen(fd, "rb") as f:
+                    raw = f.read(_MAX_CLAIM_FILE + 1)
+                doc = _json.loads(raw)
+                if (not isinstance(doc, dict) or len(raw) > _MAX_CLAIM_FILE
+                        or doc.get("claim_id") != generation[0]
+                        or doc.get("receipt") != generation[1]):
+                    _log.error("http_store: the claim file for job=%s is not this claim's; "
+                               "not marking it sandboxed", job_id)
+                    return False
+                doc["sandboxed"] = True
+                self._write_claim_doc(path, doc)
+            except (OSError, ValueError) as exc:
+                _log.error("http_store: could not mark the claim on job=%s sandboxed (%s)",
+                           job_id, type(exc).__name__)
+                return False
+        return True
+
+    def abandon(self, job_id: str, generation: "tuple[str, str] | None") -> None:
+        """Stop leasing this claim: it is settled as far as this node's heartbeats go, so the
+        ingress's own reclaim bounds it from here. The claim FILE is left alone (a restart may
+        still need to fail it); `forget_claim` removes that."""
+        self._mark_settled(job_id, generation)
+
+    def leased_job_ids(self) -> "list[str]":
+        """Job ids whose claims this node still holds and has not settled or abandoned."""
+        with self._lock:
+            return [k for k in self._claims if k not in self._settled]
+
+    def forget_claim(self, job_id: str,
+                     generation: "tuple[str, str] | None" = None) -> None:
+        """Remove this job's claim file. Quiet when there is none. With *generation*, only if
+        that claim is still the current one (a re-claim's file is never removed)."""
+        self._forget_generation(job_id, generation)
 
     def _forget_generation(self, job_id: str, generation: "tuple[str, str] | None") -> None:
         """Remove the claim file -- unless *generation* is given and is no longer current.
@@ -1340,8 +1417,13 @@ def _read_claim_file(path: Path) -> PersistedClaim:
             or not math.isfinite(claimed_at):
         raise TypeError("claimed_at must be a number")
     sha, size = _run_input({"input": doc.get("input")})
+    sandboxed = doc.get("sandboxed", False)
+    if not isinstance(sandboxed, bool):
+        # Fail toward "it ran": a mangled flag must never let a restart release a sample.
+        sandboxed = True
     return PersistedClaim(job_id=job_id, claim_id=claim_id, receipt=receipt,
-                          claimed_at=float(claimed_at), input_sha256=sha, input_bytes=size)
+                          claimed_at=float(claimed_at), input_sha256=sha, input_bytes=size,
+                          sandboxed=sandboxed)
 
 
 def _run_input(run: Any) -> "tuple[str | None, int | None]":

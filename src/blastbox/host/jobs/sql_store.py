@@ -63,6 +63,7 @@ _COLUMNS = (
     "materialise_attempts",
     "net_setup_attempts",
     "net_refused",
+    "node_releases",
     "error",
     "security_warnings",
     "params",
@@ -283,6 +284,7 @@ class SqlJobStore:
             materialise_attempts INTEGER NOT NULL DEFAULT 0,
             net_setup_attempts INTEGER NOT NULL DEFAULT 0,
             net_refused       BOOLEAN NOT NULL DEFAULT FALSE,
+            node_releases     INTEGER NOT NULL DEFAULT 0,
             error             TEXT,
             security_warnings TEXT,
             params            TEXT,
@@ -506,7 +508,8 @@ class SqlJobStore:
         # (predating this column) reads as "no failed attempt yet", not NULL.
         # net_setup_attempts / net_refused (net/1 pre-GO requeue cap): same idempotent shape.
         for col, ddl_type in (("net_setup_attempts", "INTEGER NOT NULL DEFAULT 0"),
-                              ("net_refused", "BOOLEAN NOT NULL DEFAULT FALSE")):
+                              ("net_refused", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                              ("node_releases", "INTEGER NOT NULL DEFAULT 0")):
             if col in existing:
                 continue
             ddl = (f"ALTER TABLE jobs ADD COLUMN IF NOT EXISTS {col} {ddl_type}"

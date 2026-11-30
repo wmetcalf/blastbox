@@ -427,7 +427,28 @@ TERMINAL_WRITES_DIRECT = "direct"
 #: Under finalizer-only, the union of the two write shapes a node may send (spec 6.5):
 #: release {status: queued, claim_id: null}; fail {status: failed, error?, finished_at}.
 #: The fail write's expires_at is the control plane's (BLASTBOX_JOB_RETENTION_SECONDS).
-_RELEASE_FIELDS = frozenset({"status", "claim_id"})
+#: claimable_after: optional on a node release (Task 15 ruling), clamped to
+#: [now, now + NODE_RELEASE_MAX_DEFER_S] so a node can back itself off but never bury a job.
+_RELEASE_FIELDS = frozenset({"status", "claim_id", "claimable_after"})
+NODE_RELEASE_MAX_DEFER_S = 900.0
+#: How many node releases a job survives; the next one FAILs it. Counted server-side in
+#: ``Job.node_releases``, which no node can write.
+NODE_MAX_RELEASES_ENV = "BLASTBOX_NODE_MAX_RELEASES"
+NODE_MAX_RELEASES_DEFAULT = 5
+NODE_RELEASES_EXHAUSTED = "released too many times by nodes"
+
+
+def node_max_releases(env: "dict[str, str] | None" = None) -> int:
+    raw = ((env if env is not None else os.environ).get(NODE_MAX_RELEASES_ENV) or "").strip()
+    if not raw:
+        return NODE_MAX_RELEASES_DEFAULT
+    try:
+        v = int(raw)
+    except ValueError:
+        _log.error("%s=%r is not an integer; using %d", NODE_MAX_RELEASES_ENV, raw,
+                   NODE_MAX_RELEASES_DEFAULT)
+        return NODE_MAX_RELEASES_DEFAULT
+    return max(0, v)
 _FAIL_FIELDS = frozenset({"status", "error", "finished_at"})   # expires_at: server-set
 _FINALIZER_ONLY_FIELDS = _RELEASE_FIELDS | _FAIL_FIELDS
 
@@ -1986,6 +2007,27 @@ def register_node_claim_routes(
                 _log.warning("node_claim: refused node=%s job=%s write (%s) under %s=%s",
                              node_id, job_id, why, TERMINAL_WRITES_ENV, terminal_mode)
                 raise HTTPException(status_code=403, detail=_REFUSED)
+        if terminal_mode == TERMINAL_WRITES_FINALIZER_ONLY \
+                and fields.get("status") == JobStatus.QUEUED and "claimable_after" in req.fields:
+            # A node's own back-off, bounded both ways: never in the past (a value the
+            # generic validator accepts), never more than NODE_RELEASE_MAX_DEFER_S ahead.
+            now_s = time.time()
+            fields["claimable_after"] = min(max(float(fields["claimable_after"] or now_s), now_s),
+                                            now_s + NODE_RELEASE_MAX_DEFER_S)
+        if fields.get("status") == JobStatus.QUEUED and "claim_id" in fields:
+            # Every NODE release is counted here, server-side, in a field no node can write.
+            # The one past the cap is turned into a fail: a job no node can run (an input no
+            # node can fetch, a capacity bounce) must not circle the fleet forever.
+            released = int(current.node_releases or 0) + 1
+            if released > node_max_releases():
+                _log.warning("node_claim: job=%s released %d times by nodes; failing it",
+                             job_id, released)
+                fields = {"status": JobStatus.FAILED, "error": NODE_RELEASES_EXHAUSTED,
+                          "finished_at": time.time(),
+                          "expires_at": (time.time() + node_fail_retention_s
+                                         if node_fail_retention_s > 0 else None)}
+            else:
+                fields["node_releases"] = released
         if terminal_mode == TERMINAL_WRITES_FINALIZER_ONLY:
             if fields.get("status") == JobStatus.FAILED:
                 from blastbox.errors import sanitize_public_error

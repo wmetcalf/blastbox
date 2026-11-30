@@ -98,7 +98,8 @@ class Rig(SimpleNamespace):
 
 def _rig(tmp_path, fleet, monkeypatch, *, policy: str = "none", decl: str | None = None,
          worker=None, limits: Limits | None = None, put_status: int | None = None,
-         internal: dict | None = None) -> Rig:
+         internal: dict | None = None, hook=None, runtime_selector=None,
+         after_run=None) -> Rig:
     if decl is not None:
         monkeypatch.setenv("BLASTBOX_NETPOLICY_P", decl)
     backing = InMemoryJobStore()
@@ -115,6 +116,10 @@ def _rig(tmp_path, fleet, monkeypatch, *, policy: str = "none", decl: str | None
     streams: list = []
 
     def transport(method, path, *, json=None, params=None, headers=None):
+        if hook is not None:
+            forced = hook(method, path, json)
+            if forced is not None:
+                return forced
         r = client.request(method, path, json=json, params=params, headers=headers or {})
         try:
             return r.status_code, (r.json() if r.content else None)
@@ -168,15 +173,18 @@ def _rig(tmp_path, fleet, monkeypatch, *, policy: str = "none", decl: str | None
                 write_filter_report(str(node_root), labels)
             out = jd / "output"
             (worker or _raw_worker)(out)
+            if after_run is not None:
+                after_run(backing, job)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     eng = EngineSpec(name=ENGINE, image=IMAGE, worker_argv=["worker", "run"],
                      net_policy=policy)
     blobs = _BlobsMustNotBeTouched()
     d = Dispatcher(job_store=store, engines={ENGINE: eng}, limits=limits or Limits(),
-                   job_root=node_root, runtime_selector=_fake_runtime,
+                   job_root=node_root, runtime_selector=runtime_selector or _fake_runtime,
                    subprocess_runner=run, worker_timeout_s=30, blob_store=blobs,
                    attest_key=None)
+    d._pull_fail_backoff_s = 0.0
     return Rig(backing=backing, store=store, dispatcher=d, job=job, node_root=node_root,
                blobs=blobs, runs=runs, puts=puts, streams=streams, at_launch=at_launch)
 
@@ -415,7 +423,67 @@ def test_db_mode_unchanged(tmp_path, monkeypatch):
     assert len(finalised) == 1
     assert pull_finish == []
     assert seen["sandboxed"] is False
+    row = store.get(job.job_id)
+    assert row.status == JobStatus.DONE
+    assert row.worker_runtime == "runc"          # the pre-launch narration write, unchanged
+    assert finalised[0][2] is None               # keyless: no observation, as before
+
+
+def test_db_mode_keyed_observation_reaches_finalise_output(tmp_path, monkeypatch):
+    from blastbox.host import attest
+    from tests.host.test_attest_dispatch import _blobs
+    from tests.host.test_dispatch import _limits, _make_job, _setup_job_dirs
+
+    key = attest.load_or_create_key(tmp_path / "keys" / "attest.key")
+    store = InMemoryJobStore()
+    job = _make_job(engine=ENGINE)
+    job.input_sha256 = "a" * 64
+    store.create(job)
+    _setup_job_dirs(tmp_path / "jobs", job)
+
+    def run(argv, **kw):
+        if argv[:2] == ["docker", "run"]:
+            _make_valid_output_dir(tmp_path / "jobs" / job.job_id / "output", engine=ENGINE)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    eng = EngineSpec(name=ENGINE, image=IMAGE, worker_argv=["worker", "run"])
+    d = Dispatcher(job_store=store, engines={ENGINE: eng}, limits=_limits(),
+                   job_root=tmp_path / "jobs", runtime_selector=_fake_runtime,
+                   subprocess_runner=run, worker_timeout_s=30, blob_store=_blobs(tmp_path),
+                   put_output_max_attempts=1, put_output_retry_backoff_s=0.0, attest_key=key)
+    seen: list = []
+    real = d.finalise_output
+    monkeypatch.setattr(d, "finalise_output",
+                        lambda j, o, obs, **k: seen.append(obs) or real(j, o, obs, **k))
+    assert d.dispatch_once() is True
+    assert len(seen) == 1 and seen[0] is not None
+    assert seen[0].worker_runtime == "runc"
+    assert seen[0].input_sha256 == hashlib.sha256(b"malware").hexdigest()
     assert store.get(job.job_id).status == JobStatus.DONE
+
+
+def test_db_mode_fail_still_carries_expires_at(tmp_path):
+    from tests.host.test_attest_dispatch import _blobs
+    from tests.host.test_dispatch import _limits, _make_job, _setup_job_dirs
+
+    store = InMemoryJobStore()
+    job = _make_job(engine=ENGINE)
+    store.create(job)
+    _setup_job_dirs(tmp_path / "jobs", job)
+
+    def run(argv, **kw):
+        if argv[:2] == ["docker", "run"]:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    eng = EngineSpec(name=ENGINE, image=IMAGE, worker_argv=["worker", "run"])
+    d = Dispatcher(job_store=store, engines={ENGINE: eng}, limits=_limits(),
+                   job_root=tmp_path / "jobs", runtime_selector=_fake_runtime,
+                   subprocess_runner=run, worker_timeout_s=30, blob_store=_blobs(tmp_path),
+                   job_retention_seconds=3600, attest_key=None)
+    assert d.dispatch_once() is True
+    row = store.get(job.job_id)
+    assert row.status == JobStatus.FAILED and row.expires_at is not None
 
 
 def test_pull_store_detected(tmp_path, fleet, monkeypatch):
@@ -432,3 +500,200 @@ def test_observation_header_never_logged(tmp_path, fleet, monkeypatch, caplog):
     obs = rig.puts[0]["observation"]
     assert obs and obs not in caplog.text
     assert obs.split(".")[1] not in caplog.text
+
+
+# ------------------------------------------------- review round 1: sandboxed claim is the truth
+
+def _claim_files(tmp_path) -> list[dict]:
+    import json as _json
+    return [_json.loads(f.read_text()) for f in sorted((tmp_path / "claims").glob("*.json"))]
+
+
+def _assert_persisted_claims_sandboxed(tmp_path) -> None:
+    """THE invariant: once a sample ran, any claim file that survives says so."""
+    for doc in _claim_files(tmp_path):
+        assert doc["sandboxed"] is True, doc
+
+
+def _fail_writes(status: int, *, times: int = 10**9):
+    """A transport hook answering a node FAIL write with *status*, *times* times."""
+    left = [times]
+
+    def hook(method, path, body):
+        if (method == "POST" and path.startswith("/v1/nodes/jobs/") and body
+                and body.get("fields", {}).get("status") == "failed" and left[0] > 0):
+            left[0] -= 1
+            return status, None
+        return None
+    return hook
+
+
+def _timeout(out: Path) -> None:
+    raise subprocess.TimeoutExpired(["docker", "run"], 30)
+
+
+def test_timeout_whose_fail_write_503s_leaves_a_sandboxed_claim(tmp_path, fleet, monkeypatch):
+    """Reviewer repro 1: the purge removed .sandboxed while the claim file survived, so a
+    restart would have RELEASED a sample that already ran."""
+    rig = _rig(tmp_path, fleet, monkeypatch, worker=_timeout, hook=_fail_writes(503))
+    assert rig.dispatcher.dispatch_once() is True          # contained, not raised
+    assert not (rig.node_root / rig.job.job_id / ".sandboxed").exists()
+    docs = _claim_files(tmp_path)
+    assert len(docs) == 1
+    _assert_persisted_claims_sandboxed(tmp_path)
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.RUNNING
+    assert rig.job.job_id not in rig.store.leased_job_ids()     # abandoned to the reclaim
+
+
+def test_net_claim_raising_is_contained_and_failed(tmp_path, fleet, monkeypatch):
+    """Reviewer repro 2: an exception between launch and upload."""
+    rig = _rig(tmp_path, fleet, monkeypatch)
+
+    def boom(*a, **k):
+        raise RuntimeError("inspect exploded")
+
+    monkeypatch.setattr(rig.dispatcher, "_net_claim_for", boom)
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.FAILED
+    assert rig.puts == []
+    _assert_persisted_claims_sandboxed(tmp_path)
+
+
+def test_net_claim_raising_with_failing_fail_write_keeps_sandboxed_claim(tmp_path, fleet,
+                                                                         monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch, hook=_fail_writes(503))
+    monkeypatch.setattr(rig.dispatcher, "_net_claim_for",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert rig.dispatcher.dispatch_once() is True
+    assert len(_claim_files(tmp_path)) == 1
+    _assert_persisted_claims_sandboxed(tmp_path)
+
+
+def test_the_claim_is_marked_sandboxed_before_launch(tmp_path, fleet, monkeypatch):
+    seen: dict = {}
+    rig = _rig(tmp_path, fleet, monkeypatch,
+               after_run=lambda b, j: seen.update(docs=_claim_files(tmp_path)))
+    assert rig.dispatcher.dispatch_once() is True
+    assert [d["sandboxed"] for d in seen["docs"]] == [True]
+
+
+def test_a_failed_fail_write_is_retried(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch, put_status=503, hook=_fail_writes(503, times=1))
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.FAILED and "result upload failed" in (row.error or "")
+    assert _claim_files(tmp_path) == []
+
+
+def test_upload_given_up_and_fail_write_lost_is_abandoned(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch, put_status=503, hook=_fail_writes(503))
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.job.job_id not in rig.store.leased_job_ids()
+    _assert_persisted_claims_sandboxed(tmp_path)
+    assert len(_claim_files(tmp_path)) == 1
+
+
+def test_accepted_upload_leaves_the_lease_set(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.job.job_id not in rig.store.leased_job_ids()
+    assert _claim_files(tmp_path) == []
+
+
+def test_store_mark_failure_blocks_launch(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    monkeypatch.setattr(rig.store, "mark_sandboxed", lambda *a, **k: False)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.runs == []
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.FAILED
+
+
+def test_marker_file_failure_blocks_launch(tmp_path, fleet, monkeypatch):
+    holder: dict = {}
+
+    def selector():
+        # after the input fetch, before launch: make the marker path unwritable
+        (holder["rig"].node_root / holder["rig"].job.job_id / ".sandboxed").mkdir()
+        return _fake_runtime()
+
+    rig = _rig(tmp_path, fleet, monkeypatch, runtime_selector=selector)
+    holder["rig"] = rig
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.runs == []
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.FAILED
+
+
+def test_pre_launch_claim_not_held_forgets_and_launches_nothing(tmp_path, fleet, monkeypatch):
+    def hook(method, path, body):
+        if method == "GET" and path == "/v1/nodes/jobs/job-pull-1":
+            return 403, {"detail": "refused"}
+        return None
+
+    rig = _rig(tmp_path, fleet, monkeypatch, hook=hook)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.runs == []
+    assert _claim_files(tmp_path) == []
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.RUNNING   # nothing written
+
+
+def test_pre_launch_transient_error_releases_the_unsandboxed_claim(tmp_path, fleet,
+                                                                   monkeypatch):
+    calls = [0]
+
+    def hook(method, path, body):
+        if method == "GET" and path == "/v1/nodes/jobs/job-pull-1" and calls[0] == 0:
+            calls[0] += 1
+            return 500, None
+        return None
+
+    rig = _rig(tmp_path, fleet, monkeypatch, hook=hook)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.runs == []
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED and row.claim_id is None
+    assert row.node_releases == 1
+    assert not (rig.node_root / rig.job.job_id / ".sandboxed").exists()
+
+
+def test_fetch_failure_release_carries_claimable_after_and_no_marker(tmp_path, fleet,
+                                                                     monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    (tmp_path / "ingress" / rig.job.job_id / "input" / "sample.bin").write_bytes(b"swapped")
+    stale = rig.node_root / rig.job.job_id / ".sandboxed"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("old")
+    before = time.time()
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED
+    assert row.claimable_after is not None and row.claimable_after >= before + 25
+    assert not stale.exists()
+    assert _claim_files(tmp_path) == []
+
+
+def test_lost_claim_purge_is_ownership_gated_through_the_ingress(tmp_path, fleet, monkeypatch):
+    def reclaimed(backing, job):
+        backing.update(job.job_id, claim_id="node:someone-else")
+
+    rig = _rig(tmp_path, fleet, monkeypatch, after_run=reclaimed)
+    assert rig.dispatcher.dispatch_once() is True
+    assert len(rig.puts) == 1
+    assert (rig.node_root / rig.job.job_id).exists()        # not provably ours: left alone
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.RUNNING and not row.error
+    assert _claim_files(tmp_path) == []
+
+
+def test_capture_evidence_dropped_in_pull_mode_is_logged(tmp_path, fleet, monkeypatch, caplog):
+    import logging
+
+    from blastbox.host.egress import Health
+
+    caplog.set_level(logging.WARNING, logger="blastbox.host.dispatch")
+    rig = _rig(tmp_path, fleet, monkeypatch, policy="p", decl=FILTERED,
+               internal={"bb-vpn": "true"})
+    monkeypatch.setattr(rig.dispatcher, "_node_egress_health", lambda: Health(True, "ok"))
+    rig.dispatcher._net_capture = True
+    assert rig.dispatcher.dispatch_once() is True
+    assert "capture" in caplog.text and "pull mode" in caplog.text

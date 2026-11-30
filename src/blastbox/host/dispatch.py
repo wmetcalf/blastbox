@@ -1748,7 +1748,21 @@ class Dispatcher:
         t0 = time.monotonic()
         orphaned: list[str] = []           # container name(s) whose timeout kill FAILED
         try:
-            self._dispatch_inner(job, input_path, output_dir, orphan_out=orphaned)
+            try:
+                self._dispatch_inner(job, input_path, output_dir, orphan_out=orphaned)
+            except Exception as exc:
+                if self._pull_store is None:
+                    raise
+                # PULL MODE: whatever escaped (a fail write the ingress answered 503, a net
+                # claim that raised, ...) may have happened after the sample reached a
+                # sandbox, so the claim is FAILED, never left to a release. Best effort, with a
+                # short retry; if even that does not land, the claim is abandoned to the
+                # ingress's reclaim and its persisted file (sandboxed: true) makes a restart
+                # fail it. The type only: exception text is not worth a secret in a log.
+                _log.error("job %s: cold pull dispatch raised %s; failing the claim",
+                           job.job_id, type(exc).__name__)
+                self._pull_fail(job, "node error during the run",
+                                self._pull_store.claim_generation(job.job_id))
         finally:
             # RELEASE the cold permit only when the worker is CONFIRMED gone. If a timed-out
             # container's `docker kill` failed, it may still be running and holding node RAM;
@@ -3187,7 +3201,7 @@ class Dispatcher:
         # PULL MODE: a node may not narrate its run onto the row (finalizer-only takes release
         # and fail writes only; the runtime rides the result PUT and the signed observation).
         # The fence it provides is kept: a claim this node no longer holds launches nothing.
-        if not (self._claim_is_still_ours(job) if self._pull_store is not None
+        if not (self._pull_claim_check(job) if self._pull_store is not None
                 else self._job_store.update_if_status(
                     job.job_id,
                     JobStatus.RUNNING,
@@ -3231,12 +3245,14 @@ class Dispatcher:
             if receipt_input_sha256 is None:
                 # The observation binds the input it was handed; without its hash the node
                 # cannot say what ran. Nothing has launched, so failing here detonates nothing.
-                self._fail_job(job, "could not hash the input before launch")
+                self._pull_fail(job, "could not hash the input before launch",
+                                self._pull_store.claim_generation(job.job_id))
                 return
             # LAST thing before launch: from here a restart must FAIL this claim, never
             # release it (a sample that reached a sandbox is never re-detonated).
             if not self._mark_sandboxed(job):
-                self._fail_job(job, "could not record the sandbox marker before launch")
+                self._pull_fail(job, "could not record the sandbox marker before launch",
+                                self._pull_store.claim_generation(job.job_id))
                 return
         started_at_ms = _attest.now_ms()
         try:
@@ -3300,6 +3316,9 @@ class Dispatcher:
             # PULL MODE: the RAW tree goes to the ingress; its node-finalizer trust-gates,
             # seals, signs the receipt and writes DONE. None of that happens on this node.
             assert receipt_input_sha256 is not None     # checked before launch
+            if capture_on:
+                _log.warning("job %s: per-job network capture is not uploaded in pull mode; "
+                             "the finalizer receives no capture evidence for it", job.job_id)
             self._pull_finish(job, output_dir, sandbox="cold", worker_runtime=runtime.runtime,
                               input_sha256=receipt_input_sha256, started_at_ms=started_at_ms,
                               finished_at_ms=finished_at_ms, net=net_claim)
@@ -3311,7 +3330,20 @@ class Dispatcher:
     SANDBOXED_MARKER = ".sandboxed"
 
     def _mark_sandboxed(self, job: Job) -> bool:
-        """Durably write ``<job>/.sandboxed``. False (nothing launched) when it cannot be."""
+        """Record that this claim's sample is about to reach a sandbox. False: do not launch.
+
+        The PERSISTED CLAIM FILE is the source of truth (`HttpJobStore.mark_sandboxed`): the
+        job dir, and the ``<job>/.sandboxed`` file in it, is purged on terminal paths that can
+        leave the claim file behind (a fail write the ingress did not take), and a restart
+        reading a claim without the flag would RELEASE a sample that already ran. The file
+        stays as belt and braces for anything that looks at the job dir.
+        """
+        store = self._pull_store
+        assert store is not None
+        if not store.mark_sandboxed(job.job_id, store.claim_generation(job.job_id)):
+            _log.error("job %s: could not mark the persisted claim sandboxed; not launching",
+                       job.job_id)
+            return False
         jd = self._job_root / job.job_id
         try:
             jd.mkdir(parents=True, exist_ok=True)
@@ -3334,6 +3366,66 @@ class Dispatcher:
             return False
         return True
 
+    #: Attempts and back-off for a pull node's own FAIL write (an ingress blip must not leave a
+    #: sandboxed claim unsettled when one more try would have landed).
+    PULL_FAIL_ATTEMPTS = 3
+    _pull_fail_backoff_s = 0.5
+
+    def _pull_fail(self, job: Job, reason: str,
+                   generation: "tuple[str, str] | None") -> bool:
+        """PULL MODE fail write, retried briefly. True when it settled the claim (applied, or
+        the CAS was lost: the job is no longer ours). When every attempt raises, the claim is
+        ABANDONED (out of the lease set, so the ingress's reclaim bounds it) and its file --
+        ``sandboxed: true`` once launched -- is kept for a restart to fail. Never raises."""
+        store = self._pull_store
+        assert store is not None
+        for attempt in range(1, self.PULL_FAIL_ATTEMPTS + 1):
+            try:
+                self._fail_job(job, reason)
+                return True
+            except Exception as exc:  # noqa: BLE001 - the ingress's answer, retried
+                _log.warning("job %s: fail write attempt %d/%d raised %s", job.job_id,
+                             attempt, self.PULL_FAIL_ATTEMPTS, type(exc).__name__)
+                if attempt < self.PULL_FAIL_ATTEMPTS and self._pull_fail_backoff_s:
+                    time.sleep(self._pull_fail_backoff_s)
+        _log.error("job %s: could not fail the claim; abandoning it to the ingress's reclaim "
+                   "(its persisted claim stays for a restart to fail)", job.job_id)
+        store.abandon(job.job_id, generation)
+        return False
+
+    def _pull_claim_check(self, job: Job) -> bool:
+        """PULL MODE pre-launch fence: launch only on a claim the ingress confirms is ours.
+
+        Not held (`ClaimNotHeld`), gone, or someone else's: forget our claim file (there is
+        nothing for a restart to settle) and launch nothing. A TRANSIENT error: the sample has
+        not reached a sandbox, so the claim is released (backed off) for a retry.
+        """
+        from blastbox.host.jobs.http_store import ClaimNotHeld
+
+        store = self._pull_store
+        assert store is not None
+        generation = store.claim_generation(job.job_id)
+        try:
+            cur = store.get(job.job_id)
+        except ClaimNotHeld:
+            store.forget_claim(job.job_id, generation)
+            return False
+        except Exception as exc:  # noqa: BLE001 - transient: release the unsandboxed claim
+            _log.warning("job %s: could not confirm the claim before launch (%s); releasing "
+                         "it", job.job_id, type(exc).__name__)
+            try:
+                self._requeue_claimed(job, reason="claim check failed before launch",
+                                      defer=True, defer_s=self._blob_retry_backoff_s,
+                                      backoff=False)
+            except Exception as rexc:  # noqa: BLE001 - the ingress reclaim bounds it
+                _log.warning("job %s: release after a failed claim check raised %s",
+                             job.job_id, type(rexc).__name__)
+            return False
+        if cur is None or cur.status != JobStatus.RUNNING or cur.claim_id != job.claim_id:
+            store.forget_claim(job.job_id, generation)
+            return False
+        return True
+
     def _pull_finish(self, job: Job, output_dir: Path, *, sandbox: str, worker_runtime: str,
                      input_sha256: str, started_at_ms: int, finished_at_ms: int,
                      net: dict[str, Any]) -> str:
@@ -3345,22 +3437,24 @@ class Dispatcher:
 
         Returns the `PutResult.status`, or "failed" when the node itself failed the job (output
         too large, a tree no tar can carry, the upload's retries ran out). ``accepted``/``done``
-        and ``lost`` write nothing; a ``failed`` answer or exhausted retries are a fail write
-        (fenced on our claim, so a job the finalizer already settled is left alone). It always
-        forgets the claim file and purges the job dir afterwards (``lost``: only if the job
-        dir is provably still ours -- a peer on this job_root may hold the job now).
+        and ``lost`` write nothing, leave the lease set and forget the claim file (of THIS
+        generation, captured at entry). A ``failed`` answer or exhausted retries are a fail
+        write (`_pull_fail`: fenced, retried, abandoned if it never lands -- the claim file then
+        stays, ``sandboxed: true``). The job dir is always purged (``lost``: only if provably
+        still ours -- a peer on this job_root may hold the job now).
         """
         from blastbox.host.node_observation import observation_doc, sign_observation
         from blastbox.host.node_tar import NodeTarRefused, write_result_tar
 
         store = self._pull_store
         assert store is not None
+        generation = store.claim_generation(job.job_id)
         status = "failed"
         try:
             try:
                 self._enforce_output_size_cap(output_dir)
             except OutputTrustError as exc:
-                self._fail_job(job, f"output too large: {exc}")
+                self._pull_fail(job, f"output too large: {exc}", generation)
                 return status
             tar_path = self._job_root / job.job_id / "result.tar"
             try:
@@ -3370,12 +3464,12 @@ class Dispatcher:
                 with os.fdopen(fd, "wb") as f:
                     tar_sha256 = write_result_tar(output_dir, f)
             except NodeTarRefused as exc:
-                self._fail_job(job, f"output cannot be uploaded: {exc}")
+                self._pull_fail(job, f"output cannot be uploaded: {exc}", generation)
                 return status
             except OSError as exc:
                 _log.error("job %s: could not write the result tar (errno=%s)", job.job_id,
                            exc.errno)
-                self._fail_job(job, "could not write the result tar")
+                self._pull_fail(job, "could not write the result tar", generation)
                 return status
             observation: str | None = None
             try:
@@ -3394,17 +3488,21 @@ class Dispatcher:
                                    finished_at_ms=finished_at_ms)
             status = res.status
             if status == "retry":
-                self._fail_job(job, "result upload failed")
+                self._pull_fail(job, "result upload failed", generation)
             elif status == "failed":
                 # A 422 replay (the finalizer already failed it: this write is fenced off) or a
                 # refusal of the request itself (the job is still ours and RUNNING).
-                self._fail_job(job, f"result upload refused: {res.reason or 'refused'}")
+                self._pull_fail(job, f"result upload refused: {res.reason or 'refused'}",
+                                generation)
             elif status == "lost":
                 _log.warning("job %s: the claim was lost before its result was taken",
                              job.job_id)
             return status
         finally:
-            store.forget_claim(job.job_id)
+            if status in ("accepted", "done", "lost"):
+                # Settled from this node's side: the finalizer (or the new owner) has it.
+                store.abandon(job.job_id, generation)
+                store.forget_claim(job.job_id, generation)
             if status == "lost":
                 self._purge_job_dir_if_owned(job)
             else:
@@ -3709,6 +3807,8 @@ class Dispatcher:
         """
         assert self._pull_store is not None
         try:
+            # A marker left by an earlier attempt on this node says nothing about THIS claim.
+            (self._job_root / job.job_id / self.SANDBOXED_MARKER).unlink(missing_ok=True)
             if os.path.lexists(input_path):
                 input_path.unlink()
             input_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4184,6 +4284,9 @@ class Dispatcher:
         shaped: dict[str, Any]
         if status == JobStatus.QUEUED:
             shaped = {"status": JobStatus.QUEUED, "claim_id": None}
+            if fields.get("claimable_after") is not None:
+                # the node's own back-off; the ingress clamps it to [now, now + 900 s]
+                shaped["claimable_after"] = fields["claimable_after"]
         elif status == JobStatus.FAILED:
             shaped = {"status": JobStatus.FAILED, "finished_at": fields.get("finished_at")
                       if fields.get("finished_at") is not None else time.time()}

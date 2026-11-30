@@ -81,6 +81,10 @@ class Job:
     # next attempt. Never reset (a node write cannot lower either; the server clamps them).
     net_setup_attempts: int = 0
     net_refused: bool = False
+    # How many times NODES released this job back to QUEUED (counted by the ingress, never
+    # written by a node). The ingress FAILs the job on the release past
+    # BLASTBOX_NODE_MAX_RELEASES, so a sample no node can run cannot bounce forever.
+    node_releases: int = 0
     error: str | None = None
     # Per-claim ownership token: claim_next() stamps a fresh value on each QUEUED->RUNNING
     # transition; requeue clears it. Terminal/recovery writes CAS on (status, claim_id) so a
@@ -118,6 +122,8 @@ class Job:
         # The ingress already judged placement against the node's verified org before the
         # hand-over; the node has no use for the submitter's list of whose hardware is allowed.
         d.pop("placement", None)
+        # Server-side bookkeeping only, and kept off the node wire (conformance vectors).
+        d.pop("node_releases", None)
         return d
 
     def to_public_dict(self) -> dict:
@@ -144,6 +150,7 @@ class Job:
         d.pop("materialise_attempts", None)   # internal bounded-retry scheduling counter
         d.pop("net_setup_attempts", None)     # internal bounded-retry scheduling counter
         d.pop("net_refused", None)
+        d.pop("node_releases", None)
         if isinstance(d.get("error"), str):
             d["error"] = sanitize_public_error(d["error"])
         return d
@@ -169,6 +176,7 @@ class Job:
             materialise_attempts=int(d.get("materialise_attempts") or 0),
             net_setup_attempts=int(d.get("net_setup_attempts") or 0),
             net_refused=bool(d.get("net_refused") or False),
+            node_releases=int(d.get("node_releases") or 0),
             error=d.get("error"),
             claim_id=d.get("claim_id"),
             security_warnings=(
