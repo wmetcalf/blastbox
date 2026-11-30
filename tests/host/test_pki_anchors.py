@@ -85,26 +85,91 @@ def test_symlinked_anchor_refused(tmp_path):
     (d / "anchors" / "acme.crt").mkdir()
     with pytest.raises(ValueError):
         pki.load_anchors(d)
-    # an unparsable anchor is an outage, not "no such org"
+    # an unparsable anchor fails closed for that org only (see the per-org tests)
     (d / "anchors" / "acme.crt").rmdir()
     (d / "anchors" / "acme.crt").write_bytes(b"not a cert")
-    with pytest.raises(ValueError):
-        pki.load_anchors(d)
+    assert "acme" in pki.load_anchors(d).unusable()
 
 
 def test_node_verifying_under_two_anchors_refused(tmp_path):
     d, loadout, acme = _rig(tmp_path)
     issued = loadout.issue_node("n1", grants=G)
     issued.write(d, "node-n1")
-    # add_anchor will not register the same CA key twice ...
+    # add_anchor will not register the same CA key twice
     with pytest.raises(ValueError):
         pki.add_anchor(d, "dup", loadout.cert_pem)
-    # ... but a file written by hand can; then the cert is refused, never resolved by order
-    (d / "anchors" / "dup.crt").write_bytes(loadout.cert_pem)
+    # identify itself never resolves a two-anchor cert by order
+    cert = x509.load_pem_x509_certificate(loadout.cert_pem)
     with pytest.raises(ValueError, match="more than one"):
-        pki.load_anchors(d).identify(issued.cert_pem)
-    assert "n1" not in fleet_identities(d)
-    assert node_cert_info(d, "n1") is None
+        pki.AnchorSet({"loadout": cert, "dup": cert}).identify(issued.cert_pem)
+
+
+def test_anchor_sharing_a_key_is_unusable_not_global(tmp_path):
+    """A hand-written anchor duplicating ca.crt's key is skipped (that org only)."""
+    d, loadout, acme = _rig(tmp_path)
+    issued = loadout.issue_node("n1", grants=G)
+    issued.write(d, "node-n1")
+    (d / "anchors" / "dup.crt").write_bytes(loadout.cert_pem)
+    s = pki.load_anchors(d)
+    assert "dup" not in s.orgs() and "dup" in s.unusable()
+    assert s.identify(issued.cert_pem).org == "loadout"
+    assert fleet_identities(d)["n1"].org == "loadout"
+    # two extra anchors sharing one key: both unusable
+    beta = pki.ensure_ca(tmp_path / "beta")
+    (d / "anchors" / "b1.crt").write_bytes(beta.cert_pem)
+    (d / "anchors" / "b2.crt").write_bytes(beta.cert_pem)
+    s = pki.load_anchors(d)
+    assert {"b1", "b2"} <= set(s.unusable()) and "acme" in s.orgs()
+
+
+@pytest.mark.parametrize("bad", ["garbage", "not_ca", "oversize"])
+def test_bad_anchor_fails_closed_for_that_org_only(tmp_path, bad, capsys):
+    from blastbox.host.cli import main
+    d, loadout, acme = _rig(tmp_path)
+    zeta = pki.ensure_ca(tmp_path / "zeta")
+    loadout.issue_node("n1", grants=G).write(d, "node-n1")
+    acme.issue_node("a1", grants=G).write(d, "node-a1")
+    zeta.issue_node("z1", grants=G).write(d, "node-z1")
+    body = {"garbage": b"garbage",
+            "not_ca": loadout.issue_node("leaf", grants=G).cert_pem,
+            "oversize": zeta.cert_pem + b"\n" * (70 * 1024)}[bad]
+    (d / "anchors" / "zeta.crt").write_bytes(body)
+    s = pki.load_anchors(d)
+    assert set(s.orgs()) == {"loadout", "acme"}
+    assert "zeta" in s.unusable()
+    fleet = fleet_identities(d)
+    assert set(fleet) == {"n1", "a1"}           # zeta's node refused, the rest work
+    with pytest.raises(ValueError):
+        s.identify((d / "node-z1.crt").read_bytes())
+    assert main(["pki", "--dir", str(d), "list-anchors"]) == 0
+    out = capsys.readouterr().out
+    assert "zeta" in out and "unusable" in out
+
+
+def test_structural_anchor_problems_stay_global(tmp_path):
+    d, loadout, acme = _rig(tmp_path)
+    real = d / "anchors"
+    real.rename(tmp_path / "elsewhere")
+    real.symlink_to(tmp_path / "elsewhere")              # symlinked anchors dir
+    with pytest.raises(ValueError):
+        pki.load_anchors(d)
+    real.unlink()
+    real.write_bytes(b"")                                # not a dir
+    with pytest.raises(ValueError):
+        pki.load_anchors(d)
+    real.unlink()
+    (d / "ca.crt").write_bytes(b"garbage")               # ca.crt broken
+    with pytest.raises(ValueError):
+        pki.load_anchors(d)
+
+
+@pytest.mark.parametrize("org", ["x.csr", "x.signing", "x.tmp"])
+def test_reserved_suffix_org_names_refused(tmp_path, org):
+    d, loadout, acme = _rig(tmp_path)
+    with pytest.raises(ValueError):
+        pki.add_anchor(d, org, pki.ensure_ca(tmp_path / "o").cert_pem)
+    with pytest.raises(ValueError):
+        node_renew.sign_pending(loadout, d, org=org)
 
 
 def test_same_node_id_two_orgs_dropped_from_fleet(tmp_path):
@@ -278,3 +343,46 @@ def test_conflicts_logged_once_per_distinct_conflict(tmp_path):
     loadout.issue_node("n2", grants=G).write(d, "node-n2")
     fleet_identities(d, log=lambda *a: logged.append(a))
     assert sum("n2" in a for a in logged) == 1, logged
+
+
+def test_renew_pending_org_acme_on_loadout_ca_leaves_queue(tmp_path, capsys):
+    from blastbox.host.cli import main
+    d, loadout, acme = _rig(tmp_path)
+    cert, key = _acme_node(d, acme)
+    _queue(d, "a1", cert, key)
+    q = d / "renew" / "acme" / "a1.csr"
+    before = q.read_bytes()
+    out = node_renew.sign_pending(loadout, d, org="acme")
+    assert any(o.startswith("error") for _, o in out), out
+    assert q.read_bytes() == before
+    assert main(["pki", "--dir", str(d), "renew-pending", "--org", "acme"]) != 0
+    assert q.read_bytes() == before and (d / "node-a1.crt").read_bytes() == cert
+
+
+def test_revoke_org_acme_on_loadout_ca_leaves_queue(tmp_path, capsys):
+    from blastbox.host.cli import main
+    d, loadout, acme = _rig(tmp_path)
+    cert, key = _acme_node(d, acme)
+    _queue(d, "a1", cert, key)
+    q = d / "renew" / "acme" / "a1.csr"
+    with pytest.raises(node_renew.PartialRevoke):
+        node_renew.revoke(d, "a1", org="acme")
+    assert q.exists()
+    assert main(["pki", "--dir", str(d), "revoke-node", "--node-id", "a1",
+                 "--org", "acme"]) != 0
+    assert q.exists() and (d / "node-a1.crt").exists()
+    # the acme CA host, via the CLI, does revoke it
+    assert main(["pki", "--dir", str(tmp_path / "acme"), "revoke-node", "--node-id", "a1",
+                 "--org", "acme", "--node-dir", str(d)]) == 0
+    assert not q.exists() and not (d / "node-a1.crt").exists()
+
+
+def test_liveness_org_conflict_ignores_expired_certs(tmp_path):
+    from blastbox.host.node_liveness import enrolled_nodes
+    d, loadout, acme = _rig(tmp_path)
+    loadout.issue_node("n1", grants=G, days=1).write(d, "node-n1-old")
+    acme.issue_node("n1", grants=G, days=7).write(d, "node-n1")
+    # 1 day + 1 h on: the loadout cert is expired (inside the grace window), acme valid
+    later = time.time() + 86400 + 3600
+    got = enrolled_nodes(d, now=later)
+    assert "n1" in got

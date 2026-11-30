@@ -466,13 +466,13 @@ class TestSessionTokens:
     def test_a_token_round_trips_to_its_node_id(self):
         from blastbox.host.node_auth import issue_session, verify_session
 
-        t = issue_session("alpha", secret=self.SECRET)
+        t = issue_session("alpha", org="loadout", secret=self.SECRET)
         assert verify_session(t, secret=self.SECRET) == "alpha"
 
     def test_a_token_from_another_server_is_refused(self):
         from blastbox.host.node_auth import ClaimRefused, issue_session, verify_session
 
-        t = issue_session("alpha", secret=b"a different deployment's secret!!")
+        t = issue_session("alpha", org="loadout", secret=b"a different deployment's secret!!")
         with pytest.raises(ClaimRefused, match="not issued by this server"):
             verify_session(t, secret=self.SECRET)
 
@@ -484,7 +484,7 @@ class TestSessionTokens:
             verify_session,
         )
 
-        t = issue_session("alpha", secret=self.SECRET, now=1000.0)
+        t = issue_session("alpha", org="loadout", secret=self.SECRET, now=1000.0)
         with pytest.raises(ClaimRefused, match="expired"):
             verify_session(t, secret=self.SECRET, now=1000.0 + SESSION_TTL_S + 1)
 
@@ -492,7 +492,7 @@ class TestSessionTokens:
         """The whole point: a node must not be able to rename itself into a peer's grants."""
         from blastbox.host.node_auth import ClaimRefused, issue_session, verify_session
 
-        t = issue_session("alpha", secret=self.SECRET)
+        t = issue_session("alpha", org="loadout", secret=self.SECRET)
         _alpha, _, rest = t.partition(":")
         with pytest.raises(ClaimRefused):
             verify_session("beta:" + rest, secret=self.SECRET)
@@ -500,7 +500,7 @@ class TestSessionTokens:
     def test_the_expiry_cannot_be_extended(self):
         from blastbox.host.node_auth import ClaimRefused, issue_session, verify_session
 
-        t = issue_session("alpha", secret=self.SECRET, now=1000.0)
+        t = issue_session("alpha", org="loadout", secret=self.SECRET, now=1000.0)
         node_id, _, rest = t.partition(":")
         _exp, _, mac = rest.partition(":")
         with pytest.raises(ClaimRefused):
@@ -511,7 +511,7 @@ class TestSessionTokens:
         in `issue_session` should be re-read before changing it."""
         from blastbox.host.node_auth import issue_session
 
-        t = issue_session("alpha", secret=self.SECRET)
+        t = issue_session("alpha", org="loadout", secret=self.SECRET)
         for leak in ("clamav", "boxjs", "engine", "tier", "credential"):
             assert leak not in t
 
@@ -543,7 +543,7 @@ class TestMultiHostIngress:
         a, b = tmp_path / "hostA", tmp_path / "hostB"
         a.mkdir()
         b.mkdir()
-        tok = issue_session("alpha", secret=challenge_secret(a))
+        tok = issue_session("alpha", org="loadout", secret=challenge_secret(a))
         with pytest.raises(ClaimRefused):
             verify_session(tok, secret=challenge_secret(b))
         assert challenge_for(SCOPE_CLAIM_NEXT, secret=challenge_secret(a)) != \
@@ -561,7 +561,7 @@ class TestMultiHostIngress:
         a.mkdir()
         b.mkdir()
         monkeypatch.setenv(SECRET_FILE_ENV, str(tmp_path / "shared.key"))
-        tok = issue_session("alpha", secret=challenge_secret(a))
+        tok = issue_session("alpha", org="loadout", secret=challenge_secret(a))
         assert verify_session(tok, secret=challenge_secret(b)) == "alpha"
 
     def test_the_override_is_a_path_not_a_secret(self):

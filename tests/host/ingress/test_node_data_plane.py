@@ -130,7 +130,7 @@ def test_auth_matrix(tmp_path, pki_dir, method):  # noqa: F811
     # stale claim id
     assert call({**hdr, "x-blastbox-claim-id": "stale"}).status_code == 403
     # expired session
-    tok = node_auth.issue_session("alpha", secret=node_auth.resolve_claim_secret(
+    tok = node_auth.issue_session("alpha", org="loadout", secret=node_auth.resolve_claim_secret(
         store, pki_dir, pepper=None), now=time.time() - node_auth.SESSION_TTL_S - 5)
     assert call({**hdr, **auth(tok)}).status_code == 401
     # no session

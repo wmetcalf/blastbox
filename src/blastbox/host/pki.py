@@ -769,18 +769,31 @@ def _signed_by(anchor: x509.Certificate, cert: x509.Certificate) -> bool:
 
 
 class AnchorSet:
-    """The trust anchors of one PKI dir, by org. Built only by :func:`load_anchors`."""
+    """The trust anchors of one PKI dir, by org. Built by :func:`load_anchors`.
 
-    def __init__(self, anchors: "dict[str, x509.Certificate]") -> None:
+    ``unusable`` maps an org whose anchor file could not be used to the reason: that org
+    is failed closed (its nodes verify under nothing), the others are unaffected.
+    """
+
+    def __init__(self, anchors: "dict[str, x509.Certificate]",
+                 unusable: "dict[str, str] | None" = None) -> None:
         self._anchors = dict(anchors)
+        self._unusable = dict(unusable or {})
 
     def orgs(self) -> tuple[str, ...]:
-        """:data:`DEFAULT_ORG` first, then the others sorted."""
+        """The USABLE orgs: :data:`DEFAULT_ORG` first, then the others sorted."""
         rest = sorted(o for o in self._anchors if o != DEFAULT_ORG)
         return ((DEFAULT_ORG,) if DEFAULT_ORG in self._anchors else ()) + tuple(rest)
 
+    def unusable(self) -> dict[str, str]:
+        """Org -> why its anchor file was skipped."""
+        return dict(self._unusable)
+
     def anchor_sha256(self, org: str) -> str:
         return _cert_sha256(self._anchors[org])
+
+    def anchor_cert(self, org: str) -> x509.Certificate | None:
+        return self._anchors.get(org)
 
     def identify(self, cert_pem: bytes, *, allow_expired: bool = False) -> AnchoredIdentity:
         """Verify a node cert against exactly one anchor; raise ValueError otherwise."""
@@ -803,29 +816,36 @@ class AnchorSet:
         return AnchoredIdentity(ident, org, _cert_sha256(anchor))
 
 
-def _read_anchor(path: Path) -> bytes:
-    """A REGULAR anchor file, never through a link, never blocking on a FIFO."""
+class _Tampered(ValueError):
+    """A structural problem with an anchor entry (a link, a non-regular file): global."""
+
+
+def _read_anchor(name: str, dir_fd: int) -> bytes:
+    """A REGULAR anchor file in the pinned anchors dir, never through a link, never
+    blocking on a FIFO. A link or non-regular entry raises :class:`_Tampered`; an oversize
+    file raises a plain ValueError (a per-org content problem)."""
     import errno
     import stat
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
-                     | os.O_CLOEXEC)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                     | os.O_CLOEXEC, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ValueError(f"{path} is a symlink; anchors must be regular files") from None
+            raise _Tampered(f"anchors/{name} is a symlink; anchors must be regular "
+                            "files") from None
         raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"{path} is not a regular file")
+            raise _Tampered(f"anchors/{name} is not a regular file")
         if st.st_size > _MAX_ANCHOR_BYTES:
-            raise ValueError(f"{path} is over {_MAX_ANCHOR_BYTES} bytes")
+            raise ValueError(f"over {_MAX_ANCHOR_BYTES} bytes")
         chunks, total = [], 0
         while chunk := os.read(fd, _MAX_ANCHOR_BYTES + 1 - total):
             chunks.append(chunk)
             total += len(chunk)
             if total > _MAX_ANCHOR_BYTES:
-                raise ValueError(f"{path} is over {_MAX_ANCHOR_BYTES} bytes")
+                raise ValueError(f"over {_MAX_ANCHOR_BYTES} bytes")
         return b"".join(chunks)
     finally:
         os.close(fd)
@@ -847,37 +867,89 @@ def _parse_anchor(raw: bytes, where: object) -> x509.Certificate:
     return cert
 
 
-def load_anchors(pki_dir: Path) -> AnchorSet:
-    """``ca.crt`` as org :data:`DEFAULT_ORG`, plus every ``anchors/<org>.crt``.
+#: (pki dir, org, reason) already logged as unusable by this process.
+_LOGGED_UNUSABLE: set[tuple[str, str, str]] = set()
 
-    Raises (never skips) on: ``anchors/loadout.crt`` (the default org is ``ca.crt`` alone),
-    an ``anchors`` that is not a real directory, a ``*.crt`` entry that is a symlink or not a
-    regular file, an org name outside the node-id shape, or an unparsable anchor -- the same
-    stance as ``resolve_pki_dir``: a broken anchor is an outage, not a smaller trust set.
-    Hidden entries (an atomic write in progress) and non-``.crt`` names are ignored.
+
+def _spki_der(cert: x509.Certificate) -> bytes:
+    return cert.public_key().public_bytes(serialization.Encoding.DER,
+                                          serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def load_anchors(pki_dir: Path) -> AnchorSet:
+    """``ca.crt`` as org :data:`DEFAULT_ORG`, plus every usable ``anchors/<org>.crt``.
+
+    GLOBAL fail-closed (raises) for ``ca.crt`` problems and structural tampering: an
+    ``anchors`` that is not a real directory (a symlink included), ``anchors/loadout.crt``,
+    a ``*.crt`` entry that is a symlink or not a regular file, or an org name outside the
+    node-id shape -- the same stance as ``resolve_pki_dir``.
+
+    PER-ORG fail-closed for one org's anchor CONTENT: unparsable, not a CA, not EC,
+    oversize, or sharing its key with ``ca.crt`` or another anchor. That org is skipped
+    (its nodes verify under nothing), logged once, and listed in ``unusable()``; every
+    other org is unaffected. Hidden entries and non-``.crt`` names are ignored.
     """
+    import errno
+    import logging
     import stat
     d = Path(pki_dir)
-    anchors = {DEFAULT_ORG: x509.load_pem_x509_certificate((d / "ca.crt").read_bytes())}
-    adir = d / ANCHORS_DIR
+    ca = x509.load_pem_x509_certificate((d / "ca.crt").read_bytes())
+    anchors: dict[str, x509.Certificate] = {DEFAULT_ORG: ca}
+    unusable: dict[str, str] = {}
     try:
-        st = os.lstat(adir)
+        dfd = os.open(d / ANCHORS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                      | os.O_CLOEXEC)
     except FileNotFoundError:
         return AnchorSet(anchors)
-    if not stat.S_ISDIR(st.st_mode):
-        raise ValueError(f"{adir} is not a directory (a symlink is refused)")
-    for name in sorted(os.listdir(adir)):
-        if name.startswith(".") or not name.endswith(".crt"):
-            continue
-        org = name[:-len(".crt")]
-        path = adir / name
-        if org == DEFAULT_ORG:
-            raise ValueError(
-                f"{path}: the {DEFAULT_ORG!r} org is ca.crt and cannot be an extra anchor")
-        if not _valid_org(org):
-            raise ValueError(f"{path}: invalid org name {org!r}")
-        anchors[org] = _parse_anchor(_read_anchor(path), path)
-    return AnchorSet(anchors)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"{d / ANCHORS_DIR} is not a directory (a symlink is "
+                             "refused)") from None
+        raise
+    try:
+        if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+            raise ValueError(f"{d / ANCHORS_DIR} is not a directory")
+        extra: dict[str, x509.Certificate] = {}
+        for name in sorted(os.listdir(dfd)):
+            if name.startswith(".") or not name.endswith(".crt"):
+                continue
+            org = name[:-len(".crt")]
+            where = f"{d / ANCHORS_DIR / name}"
+            if org == DEFAULT_ORG:
+                raise ValueError(
+                    f"{where}: the {DEFAULT_ORG!r} org is ca.crt and cannot be an extra "
+                    "anchor")
+            if not _valid_org(org):
+                raise ValueError(f"{where}: invalid org name {org!r}")
+            try:
+                extra[org] = _parse_anchor(_read_anchor(name, dfd), "anchor")
+            except _Tampered:
+                raise
+            except ValueError as exc:
+                unusable[org] = str(exc)
+    finally:
+        os.close(dfd)
+    # Key sharing: an anchor whose key is ca.crt's, or another anchor's, is ambiguous.
+    keys: dict[bytes, list[str]] = {}
+    for org, cert in extra.items():
+        keys.setdefault(_spki_der(cert), []).append(org)
+    ca_key = _spki_der(ca)
+    for key, orgs in keys.items():
+        for org in orgs:
+            if key == ca_key:
+                unusable[org] = "shares its key with ca.crt"
+            elif len(orgs) > 1:
+                unusable[org] = f"shares its key with anchor(s) {sorted(set(orgs) - {org})}"
+            else:
+                anchors[org] = extra[org]
+    log = logging.getLogger(__name__)
+    for org, why in sorted(unusable.items()):
+        k = (str(d), org, why)
+        if k not in _LOGGED_UNUSABLE:
+            _LOGGED_UNUSABLE.add(k)
+            log.warning("pki: anchor for org %s in %s is unusable (%s); its nodes are "
+                        "refused", org, d, why)
+    return AnchorSet(anchors, unusable)
 
 
 def add_anchor(pki_dir: Path, org: str, cert_pem: bytes) -> Path:

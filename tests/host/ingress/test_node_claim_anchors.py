@@ -90,12 +90,58 @@ def test_dual_org_node_id_is_refused(tmp_path, store):
     acme.issue_node("alpha", grants=G).write(d, "acme-alpha")
     c = client(store, d)
     queued(store)
+    # Not in the fleet: a default-org session may open (it grants nothing) ...
     r = open_session(c, d, "alpha")
-    if r.status_code == 200:
-        r = c.post("/v1/nodes/claim", json={"engine": "clamav"},
-                   headers=auth(r.json()["token"]))
+    assert r.status_code == 200, r.text
+    # ... and every authenticated request is then refused.
+    r = c.post("/v1/nodes/claim", json={"engine": "clamav"},
+               headers=auth(r.json()["token"]))
     assert r.status_code == 403, r.text
     assert store.get("job-1").claim_id is None
+
+
+def test_removed_anchor_revokes_immediately(tmp_path, store):
+    """No clock jump: removing the anchor changes the cache signature."""
+    d, _, _ = _rig(tmp_path)
+    c = client(store, d)
+    tok = token_for(c, d, "a1")
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(tok)).status_code == 204
+    (d / "anchors" / "acme.crt").unlink()
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(tok)).status_code == 403
+
+
+def test_garbage_anchor_leaves_other_orgs_working(tmp_path, store):
+    d, _, _ = _rig(tmp_path)
+    zeta = pki.ensure_ca(tmp_path / "zeta")
+    zeta.issue_node("z1", grants=G).write(d, "node-z1")
+    (d / "anchors" / "zeta.crt").write_bytes(b"garbage")
+    c = client(store, d)                      # startup is NOT refused
+    queued(store)
+    assert _claim(c, d, "alpha", engine="clamav").status_code == 200
+    assert open_session(c, d, "z1").status_code == 403
+
+
+def test_globally_unusable_anchors_answer_503(tmp_path, store):
+    d, _, _ = _rig(tmp_path)
+    c = client(store, d)
+    tok = token_for(c, d, "alpha")
+    (d / "anchors").rename(tmp_path / "moved")
+    (d / "anchors").symlink_to(tmp_path / "moved")
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(tok)).status_code == 503
+    assert c.post("/v1/nodes/heartbeat", json={}, headers=auth(tok)).status_code == 503
+
+
+def test_claim_receipt_is_bound_to_org():
+    s = b"k" * 32
+    r = node_auth.claim_receipt("j", "c", "n1", org="acme", secret=s)
+    node_auth.check_claim_receipt(r, "j", "c", "n1", org="acme", secret=s)
+    with pytest.raises(node_auth.ClaimRefused):
+        node_auth.check_claim_receipt(r, "j", "c", "n1", org="loadout", secret=s)
+
+
+def test_issue_session_requires_org():
+    with pytest.raises(TypeError):
+        node_auth.issue_session("n1", secret=b"k" * 32)  # type: ignore[call-arg]
 
 
 def test_session_token_is_bound_to_org_and_refused_after_reenrolment(tmp_path, store):

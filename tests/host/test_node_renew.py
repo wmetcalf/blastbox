@@ -352,11 +352,15 @@ def test_cli_renew_pending_bad_days_exits_1_and_keeps_queue(tmp_path, capsys):
 
 
 def test_a_garbled_node_dir_ca_crt_does_not_decide_anything(tmp_path):
-    """Node dirs are judged by the CA itself; their own ca.crt only marks them as PKI dirs."""
+    """Certs are still judged by the CA itself; a node dir's ca.crt now also BINDS the
+    default org to that CA (Task 6): one that is not this CA gets an error outcome and
+    its queue is left untouched -- it is never signed under, nor discarded."""
     ca, ca_dir, i1, _i2 = _split(tmp_path)
-    (i1 / "ca.crt").write_bytes(b"garbage")
     queue_csr(i1, "n1", make_csr("n1")[0])
-    assert sign_pending(ca, ca_dir, node_dirs=[i1]) == [("n1", "renewed")]
+    (i1 / "ca.crt").write_bytes(b"garbage")
+    [(where, outcome)] = sign_pending(ca, ca_dir, node_dirs=[i1])
+    assert where == f"<{i1}>" and outcome.startswith("error")
+    assert pending(i1) == ["n1"]
 
 
 def test_unreadable_cert_file_defers_instead_of_dropping(tmp_path, monkeypatch):
@@ -519,8 +523,9 @@ def test_a_dir_trusting_a_foreign_ca_cannot_get_its_certs_signed(tmp_path):
     (hostile / "ghost.crt").write_bytes(
         evil.sign_node_csr(make_csr("ghost")[0], node_id="ghost", grants=broad))
     queue_csr(hostile, "ghost", make_csr("ghost")[0])
-    [(nid, outcome)] = sign_pending(ca, ca_dir, node_dirs=[hostile])
-    assert nid == "ghost" and outcome.startswith("refused")
+    # The dir's anchor for the default org is not this CA: nothing there is processed.
+    [(where, outcome)] = sign_pending(ca, ca_dir, node_dirs=[hostile])
+    assert where == f"<{hostile}>" and outcome.startswith("error")
     real_anchor = pki.load_trust_anchor(ca_dir)
     for crt in hostile.glob("*.crt"):
         with pytest.raises(ValueError):

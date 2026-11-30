@@ -1620,6 +1620,8 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             return 1
         for org in anchors.orgs():
             print(f"{org}\tsha256:{anchors.anchor_sha256(org)}")
+        for org, why in sorted(anchors.unusable().items()):
+            print(f"{org}\tunusable: {why} (its nodes are refused)")
         return 0
     if args.pki_action == "revoke-node":
         from blastbox.host.node_renew import revoke
@@ -1677,6 +1679,8 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             return rc
         # A deferral repeats every run until someone fixes its cause; exit 2 so the timer
         # unit shows it, instead of staying green while the node's cert runs out.
+        if any(o.startswith("error") for _, o in outcomes):
+            return 1                # e.g. --org names an org this CA is not, somewhere
         return 2 if any(o.startswith("deferred") for _, o in outcomes) else 0
     if args.pki_action in ("sign-node-csr", "issue-receipt-signer"):
         # LOAD, never generate: a mistyped --dir must not mint a rogue CA and sign with it.

@@ -460,25 +460,28 @@ def enrolled_nodes(pki_dir: "Path | str", *, now: float | None = None) -> "dict[
         anchors = load_anchors(d)    # every org's anchor, so every org's nodes are watched
     except Exception:  # noqa: BLE001 - nothing verifies, nothing is expected
         return out
-    org_of: dict[str, str] = {}
-    dropped: set[str] = set()
+    scanned = []
     for crt in sorted(d.glob("*.crt")):
         try:
             # never read_bytes(): a FIFO named *.crt would block under the monitor lock
-            a = anchors.identify(_read_cert_file(crt), allow_expired=True)
+            scanned.append(anchors.identify(_read_cert_file(crt), allow_expired=True))
         except Exception:  # noqa: BLE001 - one bad file is not a fleet outage
             continue
+    # One node id under two orgs is not a fleet member (placement.fleet_identities drops
+    # it), so it is not expected to serve anything either. Judged on certs UNEXPIRED at
+    # ``now`` only, as the fleet is: a lapsed cert from a previous enrolment must not hide
+    # the node's current one.
+    org_of: dict[str, set[str]] = {}
+    for a in scanned:
+        if a.ident.not_after.timestamp() > now_:
+            org_of.setdefault(a.ident.node_id, set()).add(a.org)
+    dropped = {n for n, orgs in org_of.items() if len(orgs) > 1}
+    for a in scanned:
         ident = a.ident
         if ident.node_id in dropped:
             continue
         if ident.not_after.timestamp() <= cutoff:
             continue                         # long gone: decommissioned, not an incident
-        if org_of.setdefault(ident.node_id, a.org) != a.org:
-            # One node id under two orgs is not a fleet member (placement.fleet_identities
-            # drops it), so it is not expected to serve anything either.
-            dropped.add(ident.node_id)
-            out.pop(ident.node_id, None)
-            continue
         prior = out.get(ident.node_id)
         if prior is not None and (prior.not_after.timestamp() <= now_) != (
                 ident.not_after.timestamp() <= now_):

@@ -532,6 +532,48 @@ def renew_receipt_signer(ca: CertAuthority, cert_path: Path, *, days: int = 7,
 LOCK_TIMEOUT_S = 120.0
 
 
+_BOUND, _ABSENT = "bound", "absent"
+#: Read cap for a dir's anchor (its own constant: MAX_CERT_BYTES caps node certs).
+_MAX_ANCHOR_BYTES = 64 * 1024
+
+
+def _org_binding(ca_cert_pem: bytes, d: Path, org: str) -> str:
+    """Is ``d``'s anchor for ``org`` exactly this CA? ``_BOUND``, ``_ABSENT`` (the dir does
+    not trust ``org`` at all), or an error message (it trusts a DIFFERENT CA for ``org``).
+
+    The anchor is ``ca.crt`` for the default org and ``anchors/<org>.crt`` otherwise, read
+    without following links. A CA host may only touch an org's queue, or revoke under it,
+    where that org IS this CA: the loadout CA run with ``--org acme`` would otherwise
+    refuse -- and so discard -- every acme CSR, because none verifies under it.
+    """
+    want = x509.load_pem_x509_certificate(ca_cert_pem).public_bytes(
+        serialization.Encoding.DER)
+    try:
+        if org == DEFAULT_ORG:
+            raw = _read_capped(Path(d) / "ca.crt", _MAX_ANCHOR_BYTES)
+        else:
+            try:
+                afd = os.open(Path(d) / "anchors", _DIR_FLAGS)
+            except FileNotFoundError:
+                return _ABSENT
+            try:
+                raw = _read_capped(Path(f"{org}.crt"), _MAX_ANCHOR_BYTES, dir_fd=afd)
+            finally:
+                os.close(afd)
+    except FileNotFoundError:
+        return _ABSENT
+    except (OSError, _Unreadable) as exc:
+        return f"error: cannot read {d}'s anchor for org {org}: {exc}"
+    try:
+        got = x509.load_pem_x509_certificate(raw).public_bytes(serialization.Encoding.DER)
+    except ValueError:
+        return f"error: {d}'s anchor for org {org} is not a certificate"
+    if got != want:
+        return (f"error: {d}'s anchor for org {org} is not this CA; refusing to touch "
+                f"its {org} queue")
+    return _BOUND
+
+
 def _dirs(pki_dir: Path, node_dirs: list[Path] | None) -> list[Path]:
     """``pki_dir`` then ``node_dirs``, once each by REAL path: two spellings of one dir
     would otherwise be locked twice, and the second flock waits on the first forever."""
@@ -609,6 +651,10 @@ def sign_pending(ca: CertAuthority, pki_dir: Path, *, days: int = 7,
     never read, signed or deleted: on a shared ingress the loadout CA host would otherwise
     refuse (and so discard) every CSR it cannot verify, which is all of another org's.
 
+    Each dir's queue is drained only where its anchor for ``org`` IS ``ca`` (see
+    :func:`_org_binding`); a dir trusting a different CA for ``org`` yields an ``error:``
+    outcome and nothing in its queue is read or discarded.
+
     Raises ValueError for an out-of-range ``days`` or an invalid ``org``, and OSError when
     a node dir cannot be locked (an unreachable mount), BEFORE touching any queue.
     """
@@ -626,6 +672,12 @@ def sign_pending(ca: CertAuthority, pki_dir: Path, *, days: int = 7,
             names = ", ".join(e.name for e in _non_regular(d))
             results.append((f"<{d}>", f"deferred: {LINKS_REFUSED} ({names})"))
         for qdir in every:
+            binding = _org_binding(ca.cert_pem, qdir, org)
+            if binding == _ABSENT:
+                continue                # this dir does not trust org: no queue of ours
+            if binding != _BOUND:
+                results.append((f"<{qdir}>", binding))   # nothing read, nothing discarded
+                continue
             try:
                 results += _drain(ca, qdir, days, every, bad, ledger=Path(pki_dir), org=org)
             except OSError as exc:
@@ -944,8 +996,8 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None,
     own dir at will) or that cannot be revoked at all is reported by
     :class:`PartialRevoke`; the others are revoked regardless. Certs are matched by verifying them (expired ones too) against ``pki_dir``'s
     CA, never a node dir's own ``ca.crt``. Queued CSRs are deleted from ``org``'s queue
-    only (``pki_dir``'s CA is that org's): another org's node of the same name is not
-    touched. Returns the cert files removed.
+    only: another org's node of the same name is not touched. A dir whose anchor for
+    ``org`` is a DIFFERENT CA is not touched at all and is reported (:class:`PartialRevoke`). Returns the cert files removed.
     Raises ValueError for a malformed node id or org, OSError for an unreadable CA.
     """
     if not _PKI_NODE_ID.match(node_id):
@@ -959,17 +1011,18 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None,
     unlocked: list[Path] = []
     errors_by_dir: dict[Path, list[str]] = {}
     failed: list[tuple[Path, str]] = []
+    with_queue: dict[Path, bool] = {}
 
-    def one(d: Path, wait: float) -> bool:
+    def one(d: Path, wait: float, queue: bool = True) -> bool:
         """Revoke ``d``, under its lock if it comes within ``wait``. One lock at a time,
         released before the next: holding one while waiting for another would break the
         sorted order renew-pending locks in, and the two would wait on each other."""
         try:
             with _locked([d], timeout=wait):
-                gone, errs = _revoke_in(anchor, d, node_id, org)
+                gone, errs = _revoke_in(anchor, d, node_id, org, queue=queue)
                 got = True
         except OSError:                       # the lock did not come: revoke anyway
-            gone, errs = _revoke_in(anchor, d, node_id, org)
+            gone, errs = _revoke_in(anchor, d, node_id, org, queue=queue)
             got = False
         removed.extend(g for g in gone if g not in removed)
         errors_by_dir[d] = errs               # the latest pass is what stands
@@ -985,10 +1038,17 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None,
             # ingress authorises through those), and report the dir: a link may hold it too.
             failed.append((d, f"{LINKS_REFUSED} ({', '.join(e.name for e in bad)}); "
                               "its regular certs were revoked, the links were not followed"))
-        if not one(d, REVOKE_LOCK_WAIT_S):
+        binding = _org_binding(anchor.cert_pem, d, org)
+        if binding not in (_BOUND, _ABSENT):
+            # This dir trusts a DIFFERENT CA for org: revoking under org here is not ours
+            # to do. Nothing in it is touched; the run reports it (exit non-zero).
+            failed.append((d, binding))
+            continue
+        with_queue[d] = binding == _BOUND
+        if not one(d, REVOKE_LOCK_WAIT_S, with_queue[d]):
             unlocked.append(d)
     for d in list(unlocked):                  # second pass, now waiting for the lock
-        if one(d, LOCK_TIMEOUT_S):
+        if one(d, LOCK_TIMEOUT_S, with_queue[d]):
             unlocked.remove(d)
     failed += [(d, why) for d, errs in errors_by_dir.items() for why in errs]
     try:            # an unfinished publication no longer links anything for this node
@@ -1001,7 +1061,7 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None,
 
 
 def _revoke_in(anchor: TrustAnchor, d: Path, node_id: str,
-               org: str = DEFAULT_ORG) -> tuple[list[Path], list[str]]:
+               org: str = DEFAULT_ORG, *, queue: bool = True) -> tuple[list[Path], list[str]]:
     """Revoke in one dir, file by file: one unreadable file must not shield the rest."""
     removed: list[Path] = []
     errors: list[str] = []
@@ -1022,6 +1082,8 @@ def _revoke_in(anchor: TrustAnchor, d: Path, node_id: str,
             continue
         except OSError as exc:                   # cannot tell: it MAY be the node's
             errors.append(f"{crt.name}: {exc.strerror or exc}")
+    if not queue:                       # d does not trust org: no queue of ours there
+        return removed, errors
     try:
         dfd = _open_queue(d, org)       # pinned: never through a renew/ swapped for a link
         if dfd is not None:

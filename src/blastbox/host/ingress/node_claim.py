@@ -847,8 +847,8 @@ def register_node_claim_routes(
     def _secret() -> bytes:
         return _signing_key
 
-    def _node_from_token(token: str | None) -> str:
-        """The node id this caller has already proved, or 401/403.
+    def _node_from_token(token: str | None) -> "tuple[str, str]":
+        """(node id, org) this caller has already proved, or 401/403/503.
 
         The token names the node and its org, nothing more; what it MAY DO is resolved below from
         this server's own certificate store, per request. See `node_auth.issue_session`.
@@ -871,6 +871,11 @@ def register_node_claim_routes(
         # (403: it may not have anything); an org mismatch is a stale session (401: the
         # re-handshake either yields a token for the current org or is itself refused).
         fleet_org = _org_now(node_id)
+        if _grants_cache["broken"]:
+            # The anchor set cannot be loaded at all (ca.crt or structural tampering): that
+            # is an outage of this host's trust, not a verdict on this node -- 503, as
+            # /session answers, so the node backs off rather than treating it as refusal.
+            raise HTTPException(status_code=503, detail="trust anchors unavailable")
         if fleet_org is None:
             _log.warning("node_claim: refused node=%s: not in the fleet", node_id)
             raise HTTPException(status_code=403, detail=_REFUSED)
@@ -878,7 +883,7 @@ def register_node_claim_routes(
             _log.warning("node_claim: session for node=%s is bound to org %s, enrolled "
                          "under %s now", node_id, org, fleet_org)
             raise HTTPException(status_code=401, detail="node session required")
-        return node_id
+        return node_id, org
 
     def _grants_now(node_id: str):
         """What this node may do, read fresh from the certificates on THIS host.
@@ -903,6 +908,13 @@ def register_node_claim_routes(
         sig = _pki_signature()
         now = time.time()
         if sig != _grants_cache["sig"] or now >= _grants_cache["until"]:
+            try:
+                load_anchors(resolved)
+                _grants_cache["broken"] = None
+            except Exception as exc:    # noqa: BLE001 - a global anchor outage, said once
+                if _grants_cache["broken"] is None:
+                    _log.error("node_claim: trust anchors unusable: %s", exc)
+                _grants_cache["broken"] = str(exc) or type(exc).__name__
             ids = fleet_identities(resolved, log=_log.warning)
             _grants_cache["ids"] = ids
             _grants_cache["map"] = {n: e.grants for n, e in ids.items()}
@@ -921,7 +933,7 @@ def register_node_claim_routes(
     def renew(req: RenewRequest,
               x_blastbox_node_session: str | None = Header(None)) -> dict[str, Any]:
         """Queue a fresh CSR for the CA host's timer to sign. No CA key lives here."""
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         _refuse_irregular_pki_dir()
         if _grants_now(node_id) is None:
             raise HTTPException(status_code=403, detail=_REFUSED)
@@ -945,7 +957,7 @@ def register_node_claim_routes(
     @router.get("/cert")
     def current_node_cert(x_blastbox_node_session: str | None = Header(None)) -> dict[str, Any]:
         """The session node's own current certificate, never another node's."""
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         _refuse_irregular_pki_dir()
         if _grants_now(node_id) is None:
             raise HTTPException(status_code=403, detail=_REFUSED)
@@ -1036,7 +1048,7 @@ def register_node_claim_routes(
         from blastbox.host.jobs.base import JobStatus
         from blastbox.host.placement import refusal
 
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         if req.claimant_tier:
             # REFUSED, not ignored, and not honoured.
             #
@@ -1195,11 +1207,13 @@ def register_node_claim_routes(
             "job": job.to_node_dict(),
             "run": _run_block(job),
             "node_id": node_id,
-            "node_org": _org_now(node_id) or DEFAULT_ORG,
+            # The org the session was verified under (== the node's current org; checked
+            # by _node_from_token on this very request). Never a default.
+            "node_org": node_org,
             # The receipt, not just the claim id: see node_auth.claim_receipt for why
             # knowing a claim id must not be sufficient to write to a job.
             "receipt": node_auth.claim_receipt(
-                job.job_id, job.claim_id or "", node_id, secret=_secret()),
+                job.job_id, job.claim_id or "", node_id, org=node_org, secret=_secret()),
         }
 
     @router.post("/heartbeat", response_model=None)
@@ -1211,7 +1225,7 @@ def register_node_claim_routes(
         read back into an authorisation decision: /claim resolves grants from the
         certificate, so a heartbeat listing engines the node is not granted changes nothing.
         """
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         if _grants_now(node_id) is None:
             _log.warning("node_claim: heartbeat refused node=%s: no verifiable certificate",
                          node_id)
@@ -1238,13 +1252,21 @@ def register_node_claim_routes(
     #: kept authorising a lapsed identity indefinitely, which broke the one revocation
     #: mechanism this design has ("stop renewing"). Removal and replacement do change the
     #: signature and are caught immediately; expiry needs the clock. Reviewed and confirmed.
-    _grants_cache: "dict[str, Any]" = {"sig": None, "map": {}, "ids": {}, "until": 0.0}
+    _grants_cache: "dict[str, Any]" = {"sig": None, "map": {}, "ids": {}, "until": 0.0,
+                                     "broken": None}
 
     def _pki_signature() -> tuple:
         # anchors/ too: adding or removing an org's anchor re-verifies the fleet at once
         # (removal is in any case caught by the deadline, within _GRANTS_CACHE_TTL_S).
         try:
-            return tuple(sorted(
+            try:
+                st = (resolved / "anchors").lstat()
+                adir: tuple = ("anchors/", st.st_mode, st.st_ino, st.st_mtime_ns)
+            except FileNotFoundError:
+                adir = ("anchors/", None)
+            # the anchors dir ITSELF too: swapping it for a link (structural tampering)
+            # must re-read at once, not when the deadline next passes
+            return (adir, *sorted(
                 (str(c.relative_to(resolved)), c.stat().st_mtime_ns, c.stat().st_size)
                 for c in [*resolved.glob("*.crt"), *(resolved / "anchors").glob("*.crt")]))
         except OSError:
@@ -1373,7 +1395,7 @@ def register_node_claim_routes(
         a bare `except` downstream turned it into exactly the silent under-serving the raise was
         meant to prevent.
         """
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         grants = _grants_now(node_id)
         if grants is None:
             raise HTTPException(status_code=403, detail=_REFUSED)
@@ -1433,7 +1455,7 @@ def register_node_claim_routes(
             return False
         return why is None
 
-    def _owned_job(job_id: str, node_id: str, claim_id: str, receipt: str):
+    def _owned_job(job_id: str, node_id: str, claim_id: str, receipt: str, *, org: str):
         """The job, if this node may write to it. Otherwise 403 -- and 403 for "no such job"
         too, so a node cannot enumerate the queue by probing ids it does not own.
 
@@ -1448,7 +1470,7 @@ def register_node_claim_routes(
                          "no such job)", node_id, job_id)
             raise HTTPException(status_code=403, detail=_REFUSED)
         try:
-            node_auth.check_claim_receipt(receipt, job_id, job.claim_id, node_id,
+            node_auth.check_claim_receipt(receipt, job_id, job.claim_id, node_id, org=org,
                                           secret=_secret())
         except node_auth.ClaimRefused as exc:
             _log.warning("node_claim: write refused node=%s job=%s: %s",
@@ -1655,11 +1677,11 @@ def register_node_claim_routes(
                 x_blastbox_receipt: str | None = Header(None)) -> dict[str, Any]:
         """Ownership proof in HEADERS. It was in the query string, which lands in every access
         and proxy log on the path -- and the receipt is the proof of ownership."""
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         if not x_blastbox_claim_id or not x_blastbox_receipt:
             raise HTTPException(status_code=403, detail=_REFUSED)
         return {"job": _owned_job(job_id, node_id, x_blastbox_claim_id,
-                                  x_blastbox_receipt).to_node_dict()}
+                                  x_blastbox_receipt, org=node_org).to_node_dict()}
 
     @router.get("/jobs/{job_id}/disposition", response_model=None)
     def disposition(job_id: str,
@@ -1678,7 +1700,7 @@ def register_node_claim_routes(
         expires_at -- what retention decides with -- and nothing about content: no filename, no
         engine, no result_dir, no params.
         """
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         if _grants_now(node_id) is None:
             # AUTHORISE, like every other route here. This was the one session-gated route that
             # never called _grants_now, so a certificate the operator had just deleted kept
@@ -1706,8 +1728,8 @@ def register_node_claim_routes(
         """
         from blastbox.host.jobs.base import JobStatus
 
-        node_id = _node_from_token(x_blastbox_node_session)
-        current = _owned_job(job_id, node_id, req.claim_id, req.receipt)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
+        current = _owned_job(job_id, node_id, req.claim_id, req.receipt, org=node_org)
         fields = _vetted_fields(req.fields)
         # The pre-GO network budget never DECREASES through a node write: a node could
         # otherwise write 0 to dodge the cap, or clear net_refused to escape a base conviction.
@@ -1826,15 +1848,17 @@ def register_node_claim_routes(
     # node-finalizer (a separate process) does both. See blastbox.host.node_results.
     _runtimes_ok = frozenset({"seatbelt", "nsjail"})
 
-    def _owned_any(job_id: str, node_id: str, claim_id: str | None, receipt: str | None):
+    def _owned_any(job_id: str, node_id: str, claim_id: str | None, receipt: str | None,
+                   org: str):
         if not claim_id or not receipt:
             raise HTTPException(status_code=403, detail=_REFUSED)
-        return _owned_job(job_id, node_id, claim_id, receipt)
+        return _owned_job(job_id, node_id, claim_id, receipt, org=org)
 
-    def _running_owned(job_id: str, node_id: str, claim_id: str | None, receipt: str | None):
+    def _running_owned(job_id: str, node_id: str, claim_id: str | None, receipt: str | None,
+                       org: str):
         from blastbox.host.jobs.base import JobStatus
 
-        job = _owned_any(job_id, node_id, claim_id, receipt)
+        job = _owned_any(job_id, node_id, claim_id, receipt, org)
         if job.status != JobStatus.RUNNING:
             raise HTTPException(status_code=403, detail=_REFUSED)
         return job
@@ -1883,8 +1907,9 @@ def register_node_claim_routes(
         from fastapi.responses import StreamingResponse
         from starlette.background import BackgroundTask
 
-        node_id = _node_from_token(x_blastbox_node_session)
-        job = _running_owned(job_id, node_id, x_blastbox_claim_id, x_blastbox_receipt)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
+        job = _running_owned(job_id, node_id, x_blastbox_claim_id, x_blastbox_receipt,
+                             node_org)
         local = _local_input(job)
         cleanup: "Path | None" = None
         if local is None:
@@ -1968,14 +1993,14 @@ def register_node_claim_routes(
         from blastbox.host.runtime import remote_http as _remote_http
         from blastbox.limits import Limits
 
-        node_id = _node_from_token(x_blastbox_node_session)
+        node_id, node_org = _node_from_token(x_blastbox_node_session)
         from blastbox.host.jobs.base import JobStatus
 
         # Ownership (session + claim id + receipt + grant) is proved for EVERY call; RUNNING is
         # required only to start a NEW extraction. A replay returns the stored outcome in any
         # job state (spec 6.4), including after the finalizer has made the job DONE.
         job = await run_in_threadpool(_owned_any, job_id, node_id,
-                                      x_blastbox_claim_id, x_blastbox_receipt)
+                                      x_blastbox_claim_id, x_blastbox_receipt, node_org)
         claim_id = x_blastbox_claim_id or ""
         runtime = x_blastbox_worker_runtime
         if runtime is not None and runtime not in _runtimes_ok:
@@ -2058,7 +2083,8 @@ def register_node_claim_routes(
                     # Ownership re-check: the reclaim sweep may have taken the job while we read.
                     try:
                         await run_in_threadpool(_running_owned, job_id, node_id,
-                                                x_blastbox_claim_id, x_blastbox_receipt)
+                                                x_blastbox_claim_id, x_blastbox_receipt,
+                                                node_org)
                     except HTTPException:
                         raise
                     assert partial is not None

@@ -274,7 +274,7 @@ SESSION_TTL_S = 600.0
 _SESSION_DOMAIN = b"blastbox/node-session/v2"
 
 
-def issue_session(node_id: str, *, secret: bytes, org: str = "loadout",
+def issue_session(node_id: str, *, secret: bytes, org: str,
                   now: float | None = None, ttl_s: float = SESSION_TTL_S) -> str:
     """A bearer token naming an ALREADY-AUTHENTICATED node and the org that admitted it.
     ``<org>:<node_id>:<expiry>:<mac>``.
@@ -345,10 +345,12 @@ def verify_session_org(token: str, *, secret: bytes,
     return node_id, org
 
 
-_RECEIPT_DOMAIN = b"blastbox/claim-receipt/v1"
+#: v2 binds the org of the session the job was handed to (v1 receipts no longer verify).
+_RECEIPT_DOMAIN = b"blastbox/claim-receipt/v2"
 
 
-def claim_receipt(job_id: str, claim_id: str, node_id: str, *, secret: bytes) -> str:
+def claim_receipt(job_id: str, claim_id: str, node_id: str, *, org: str,
+                  secret: bytes) -> str:
     """Proof that THIS server handed THIS job to THIS node.
 
     WHY A CLAIM ID IS NOT ENOUGH, and this was a real hole found by a test written only
@@ -367,14 +369,15 @@ def claim_receipt(job_id: str, claim_id: str, node_id: str, *, secret: bytes) ->
     authorised. It also needs no `Job` schema change across four store backends.
     """
     payload = b"\x00".join((_RECEIPT_DOMAIN, job_id.encode(), claim_id.encode(),
-                             node_id.encode()))
+                             node_id.encode(), org.encode()))
     return hmac.new(secret, payload, hashlib.sha256).hexdigest()
 
 
 def check_claim_receipt(receipt: str, job_id: str, claim_id: str, node_id: str, *,
-                        secret: bytes) -> None:
-    """Raise :class:`ClaimRefused` unless *receipt* was issued to *node_id* for this claim."""
-    if not _same(receipt, claim_receipt(job_id, claim_id, node_id, secret=secret)):
+                        org: str, secret: bytes) -> None:
+    """Raise :class:`ClaimRefused` unless *receipt* was issued to *node_id* of *org* for
+    this claim: a receipt minted under one org is not valid under another."""
+    if not _same(receipt, claim_receipt(job_id, claim_id, node_id, org=org, secret=secret)):
         raise ClaimRefused("this job was not handed to this node")
 
 
