@@ -697,3 +697,105 @@ def test_capture_evidence_dropped_in_pull_mode_is_logged(tmp_path, fleet, monkey
     rig.dispatcher._net_capture = True
     assert rig.dispatcher.dispatch_once() is True
     assert "capture" in caplog.text and "pull mode" in caplog.text
+
+
+# ------------------------------------------------- review round 2
+
+def test_exception_before_the_mark_releases_not_fails(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+
+    def boom(*a, **k):
+        raise RuntimeError("before the mark")
+
+    monkeypatch.setattr(rig.dispatcher, "_receipt_input_sha256", boom)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.runs == []
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED and row.claim_id is None
+    assert row.node_releases == 1                       # an error release counts
+    assert not [d for d in _claim_files(tmp_path) if d.get("sandboxed")]
+
+
+def test_exception_before_the_mark_with_failing_release_is_abandoned(tmp_path, fleet,
+                                                                      monkeypatch):
+    def hook(method, path, body):
+        if (method == "POST" and path.startswith("/v1/nodes/jobs/") and body
+                and body.get("fields", {}).get("status") == "queued"):
+            return 503, None
+        return None
+
+    rig = _rig(tmp_path, fleet, monkeypatch, hook=hook)
+    monkeypatch.setattr(rig.dispatcher, "_receipt_input_sha256",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.RUNNING
+    assert rig.job.job_id not in rig.store.leased_job_ids()
+    assert not [d for d in _claim_files(tmp_path) if d.get("sandboxed")]
+
+
+def test_no_headroom_bounce_is_a_capacity_release(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+
+    class _NoRoom:
+        def acquire(self, timeout=0.0):
+            return False
+
+        def release(self):
+            pass
+
+    rig.dispatcher._concurrency_gate = _NoRoom()
+    sent: list = []
+    real = rig.store._write
+
+    def spy(job_id, fields, **kw):
+        sent.append(dict(fields))
+        return real(job_id, fields, **kw)
+
+    monkeypatch.setattr(rig.store, "_write", spy)
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED and row.node_releases == 0
+    assert sent and sent[-1].get("release_reason") == "capacity"
+
+
+def test_fetch_failure_is_an_error_release(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    (tmp_path / "ingress" / rig.job.job_id / "input" / "sample.bin").write_bytes(b"swapped")
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED and row.node_releases == 1
+
+
+def test_db_mode_release_carries_no_reason(tmp_path):
+    """The release reason is a pull-wire detail: a DB store never sees it."""
+    from tests.host.test_attest_dispatch import _blobs
+    from tests.host.test_dispatch import _limits, _make_job, _setup_job_dirs
+
+    class _NoRoom:
+        def acquire(self, timeout=0.0):
+            return False
+
+        def release(self):
+            pass
+
+    store = InMemoryJobStore()
+    job = _make_job(engine=ENGINE)
+    store.create(job)
+    _setup_job_dirs(tmp_path / "jobs", job)
+    seen: list = []
+    real = store.update_if_status
+
+    def spy(job_id, expect, **kw):
+        seen.append(kw)
+        return real(job_id, expect, **kw)
+
+    store.update_if_status = spy  # type: ignore[method-assign]
+    eng = EngineSpec(name=ENGINE, image=IMAGE, worker_argv=["worker", "run"])
+    d = Dispatcher(job_store=store, engines={ENGINE: eng}, limits=_limits(),
+                   job_root=tmp_path / "jobs", runtime_selector=_fake_runtime,
+                   subprocess_runner=lambda *a, **k: None, worker_timeout_s=30,
+                   blob_store=_blobs(tmp_path), concurrency_gate=_NoRoom(), attest_key=None,
+                   warm_requeue_backoff_s=0.0)
+    assert d.dispatch_once() is True
+    assert store.get(job.job_id).status == JobStatus.QUEUED
+    assert seen and all("release_reason" not in kw for kw in seen)

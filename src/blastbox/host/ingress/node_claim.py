@@ -675,6 +675,15 @@ class UpdateRequest(BaseModel):
                          description="the claim receipt this server returned at hand-over")
     fields: dict[str, Any] = Field(default_factory=dict)
     expect_status: str | None = Field(None, max_length=32)
+    #: Only on a release: why the node let go. ``capacity`` (a routine bounce: no headroom,
+    #: placement, an egress/bridge cooldown) is not counted toward the release cap; ``error``
+    #: (the default when absent, so an older or careless node fails safe) is. Validated as a
+    #: closed set by the route (400), not here (a 422 would read as a body-shape error).
+    reason: Any = None
+
+
+#: The closed set of node release reasons (`UpdateRequest.reason`).
+NODE_RELEASE_REASONS = frozenset({"capacity", "error"})
 
 
 def resolve_pki_dir(pki_dir: "Path | str | None" = None) -> Path | None:
@@ -1952,6 +1961,12 @@ def register_node_claim_routes(
         node_id, node_org = _node_from_token(x_blastbox_node_session)
         current = _owned_job(job_id, node_id, req.claim_id, req.receipt, org=node_org)
         fields = _vetted_fields(req.fields)
+        if req.reason is not None:
+            if not isinstance(req.reason, str) or req.reason not in NODE_RELEASE_REASONS:
+                raise HTTPException(status_code=400,
+                                    detail="reason must be \"capacity\" or \"error\"")
+            if not (fields.get("status") == JobStatus.QUEUED and "claim_id" in fields):
+                raise HTTPException(status_code=400, detail="reason is only for a release")
         # The pre-GO network budget never DECREASES through a node write: a node could
         # otherwise write 0 to dodge the cap, or clear net_refused to escape a base conviction.
         # Store-agnostic (every JobStore takes these values as given), so clamped here.
@@ -2014,8 +2029,10 @@ def register_node_claim_routes(
             now_s = time.time()
             fields["claimable_after"] = min(max(float(fields["claimable_after"] or now_s), now_s),
                                             now_s + NODE_RELEASE_MAX_DEFER_S)
-        if fields.get("status") == JobStatus.QUEUED and "claim_id" in fields:
-            # Every NODE release is counted here, server-side, in a field no node can write.
+        if fields.get("status") == JobStatus.QUEUED and "claim_id" in fields \
+                and (req.reason or "error") == "error":
+            # Every NODE error release is counted here, server-side, in a field no node can
+            # write (a ``capacity`` bounce is routine and is not).
             # The one past the cap is turned into a fail: a job no node can run (an input no
             # node can fetch, a capacity bounce) must not circle the fleet forever.
             released = int(current.node_releases or 0) + 1

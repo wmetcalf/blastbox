@@ -620,6 +620,9 @@ class Dispatcher:
 
         self._pull_store: "HttpJobStore | None" = (
             job_store if isinstance(job_store, _HttpJobStore) else None)
+        #: (job_id, claim_id) of pull claims marked sandboxed by THIS process and still in
+        #: flight: decides fail (it ran) vs release (it did not) when a dispatch raises.
+        self._pull_sandboxed: set[tuple[str, str | None]] = set()
         self._require_shared_blob_store = bool(require_shared_blob_store)
         # engines is kept as an immutable mapping snapshot so callers cannot
         # mutate it after construction.
@@ -1512,7 +1515,8 @@ class Dispatcher:
             # Remembered and excluded from this host's claims from now on, so there is nothing
             # to back off from: no sleep, the next claim goes straight past it.
             self._placement_refused.add(job.job_id)
-            self._requeue_claimed(job, reason="placement", defer=True, backoff=False)
+            self._requeue_claimed(job, reason="placement", defer=True, backoff=False,
+                                  release_reason="capacity")
             return
 
         # ------------------------------------------------------------------
@@ -1719,7 +1723,8 @@ class Dispatcher:
                 # Warm-only sidecar: do NOT cold-fall-back (no docker socket here — the cold
                 # path would fail closed and FAIL the job). Release the claim back to QUEUED so
                 # the cold dispatcher (or another warm tier) claims it.
-                self._requeue_claimed(job, reason="warm_only requeue (no cold fallback)")
+                self._requeue_claimed(job, reason="warm_only requeue (no cold fallback)",
+                                      release_reason="capacity")
                 return
             else:
                 _log.info("warm_pool_miss job_id=%s; falling back to cold path", job.job_id)
@@ -1736,14 +1741,16 @@ class Dispatcher:
             # Shutdown began while we were between claim and cold admission (e.g. a slow
             # claim_next). Do NOT spawn a container after the reservation is being torn down —
             # requeue the job for a fresh dispatcher/restart to pick up.
-            self._requeue_claimed(job, reason="shutdown before cold admission")
+            self._requeue_claimed(job, reason="shutdown before cold admission",
+                                  release_reason="capacity")
             return
         if gate is not None and not gate.acquire(timeout=0.0):
             # DEFER (set claimable_after) so this capacity-blocked cold job is temporarily
             # INELIGIBLE: claim_next() skips it for a short window, so warm-eligible work reaches
             # idle warm slots instead of dispatch threads reclaiming+requeuing this same job in a
             # loop. created_at (submission time / max_queued_age) is preserved.
-            self._requeue_claimed(job, reason="no cold budget headroom", defer=True)
+            self._requeue_claimed(job, reason="no cold budget headroom", defer=True,
+                                  release_reason="capacity")
             return
         t0 = time.monotonic()
         orphaned: list[str] = []           # container name(s) whose timeout kill FAILED
@@ -1759,11 +1766,24 @@ class Dispatcher:
                 # short retry; if even that does not land, the claim is abandoned to the
                 # ingress's reclaim and its persisted file (sandboxed: true) makes a restart
                 # fail it. The type only: exception text is not worth a secret in a log.
-                _log.error("job %s: cold pull dispatch raised %s; failing the claim",
-                           job.job_id, type(exc).__name__)
-                self._pull_fail(job, "node error during the run",
-                                self._pull_store.claim_generation(job.job_id))
+                generation = self._pull_store.claim_generation(job.job_id)
+                if (job.job_id, job.claim_id) in self._pull_sandboxed:
+                    _log.error("job %s: cold pull dispatch raised %s after the sample reached "
+                               "a sandbox; failing the claim", job.job_id, type(exc).__name__)
+                    self._pull_fail(job, "node error during the run", generation)
+                else:
+                    # Nothing reached a sandbox: an ordinary (counted) error release.
+                    _log.error("job %s: cold pull dispatch raised %s before launch; releasing "
+                               "the claim", job.job_id, type(exc).__name__)
+                    try:
+                        self._requeue_claimed(job, reason="node error before launch",
+                                              defer=True, backoff=False)
+                    except Exception as rexc:  # noqa: BLE001 - the ingress reclaim bounds it
+                        _log.error("job %s: release after a pre-launch error raised %s; "
+                                   "abandoning the claim", job.job_id, type(rexc).__name__)
+                        self._pull_store.abandon(job.job_id, generation)
         finally:
+            self._pull_sandboxed.discard((job.job_id, job.claim_id))
             # RELEASE the cold permit only when the worker is CONFIRMED gone. If a timed-out
             # container's `docker kill` failed, it may still be running and holding node RAM;
             # releasing the permit would let another cold worker be admitted on top of the orphan,
@@ -1993,7 +2013,7 @@ class Dispatcher:
 
     def _requeue_claimed(self, job: Job, *, reason: str, defer: bool = False,
                          defer_s: float | None = None, backoff: bool = True,
-                         **extra: object) -> None:
+                         release_reason: str = "error", **extra: object) -> None:
         """Release OUR claim back to QUEUED so another worker/dispatcher takes the job. CAS-fenced
         on our claim_id and clears it, so a job reclaimed since we claimed is left untouched;
         started_at/worker_runtime/worker_tier are reset so it looks fresh. The staged input is
@@ -2025,7 +2045,8 @@ class Dispatcher:
             job.job_id,
             JobStatus.RUNNING,
             expect_claim_id=job.claim_id,
-            **self._node_write({"status": JobStatus.QUEUED, **fields}),
+            **self._node_write({"status": JobStatus.QUEUED, **fields},
+                               release_reason=release_reason),
         )
         _log.info("job_id=%s requeued=%s defer=%s (%s)", job.job_id, requeued, defer, reason)
         if backoff and self._warm_requeue_backoff_s:
@@ -2864,6 +2885,7 @@ class Dispatcher:
             if (until := self._egress_cooldown.get(job.job_id)) and time.time() < until:
                 self._requeue_claimed(
                     job, defer=True, defer_s=self._egress_shared_defer_s,
+                    release_reason="capacity",
                     reason=f"this node is in a local egress cooldown for another "
                            f"{until - time.time():.0f}s; releasing to the fleet",
                 )
@@ -2897,7 +2919,7 @@ class Dispatcher:
                     for k in [k for k, v in self._egress_cooldown.items() if v <= now_t]:
                         self._egress_cooldown.pop(k, None)
                 self._requeue_claimed(
-                    job, defer=True, defer_s=shared_defer,
+                    job, defer=True, defer_s=shared_defer, release_reason="capacity",
                     reason=f"node egress is degraded ({health.reason}); releasing "
                            f"netpolicy {personality.name!r} to the fleet "
                            f"(this node will not reconsider it for {delay:.0f}s)",
@@ -2936,6 +2958,7 @@ class Dispatcher:
             if (until := self._bridge_cooldown.get(job.job_id)) and time.time() < until:
                 self._requeue_claimed(
                     job, defer=True, defer_s=self._egress_shared_defer_s,
+                    release_reason="capacity",
                     reason=f"this node is in a bridge-inspect cooldown for another "
                            f"{until - time.time():.0f}s; releasing to the fleet",
                 )
@@ -2977,7 +3000,7 @@ class Dispatcher:
                         "`docker network inspect %s` on this node.", named_bridge,
                         personality.name, detail, job.job_id, n, delay, named_bridge)
                 self._requeue_claimed(
-                    job, defer=True, defer_s=shared_defer,
+                    job, defer=True, defer_s=shared_defer, release_reason="capacity",
                     reason=f"could not inspect bridge {named_bridge!r} ({detail}); releasing "
                            f"netpolicy {personality.name!r} to the fleet",
                 )
@@ -3344,6 +3367,9 @@ class Dispatcher:
             _log.error("job %s: could not mark the persisted claim sandboxed; not launching",
                        job.job_id)
             return False
+        # From here an exception is treated as post-launch (fail, never release): the claim
+        # file already says so, and a restart would fail it.
+        self._pull_sandboxed.add((job.job_id, job.claim_id))
         jd = self._job_root / job.job_id
         try:
             jd.mkdir(parents=True, exist_ok=True)
@@ -4268,7 +4294,8 @@ class Dispatcher:
             )),
         ))
 
-    def _node_write(self, fields: dict[str, Any]) -> dict[str, Any]:
+    def _node_write(self, fields: dict[str, Any], *,
+                    release_reason: str = "error") -> dict[str, Any]:
         """A release or fail write in the only shape a pull node may send; DB mode: unchanged.
 
         Under ``BLASTBOX_NODE_TERMINAL_WRITES=finalizer-only`` (mandatory on a pull ingress) a
@@ -4287,6 +4314,9 @@ class Dispatcher:
             if fields.get("claimable_after") is not None:
                 # the node's own back-off; the ingress clamps it to [now, now + 900 s]
                 shaped["claimable_after"] = fields["claimable_after"]
+            # capacity (a routine bounce, not counted toward the ingress's release cap) or
+            # error (counted). Sent as the release's top-level `reason` by HttpJobStore.
+            shaped["release_reason"] = release_reason
         elif status == JobStatus.FAILED:
             shaped = {"status": JobStatus.FAILED, "finished_at": fields.get("finished_at")
                       if fields.get("finished_at") is not None else time.time()}

@@ -767,6 +767,10 @@ class HttpJobStore:
                 "restarted since). The job will be reclaimed by the control plane's normal "
                 "timeout path; see http_store's module docstring.")
         held_claim_id, receipt = held
+        # `release_reason` is the dispatcher's word for the wire's top-level release `reason`
+        # (capacity | error), never a Job field.
+        fields = dict(fields)
+        release_reason = fields.pop("release_reason", None)
         if claim_id is not None and claim_id != held_claim_id:
             # The caller is fencing against a claim id that is not the one we hold. That is
             # a lost race by definition -- report it as such rather than sending a write the
@@ -776,6 +780,8 @@ class HttpJobStore:
                                    "fields": self._wire_fields(fields)}
         if expect_status is not None:
             payload["expect_status"] = expect_status
+        if release_reason is not None:
+            payload["reason"] = release_reason
         return self._call("POST", f"/v1/nodes/jobs/{job_id}", json=payload)
 
     # -- the data plane ------------------------------------------------------------

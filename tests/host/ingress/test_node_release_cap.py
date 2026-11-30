@@ -16,11 +16,13 @@ from .test_node_data_plane import _results_dir, _setup  # noqa: F401  (fixtures)
 ENV = node_claim.TERMINAL_WRITES_ENV
 
 
-def _post(c, hdr, fields, *, expect="running"):
+def _post(c, hdr, fields, *, expect="running", reason=None):
     body = {"claim_id": hdr["x-blastbox-claim-id"], "receipt": hdr["x-blastbox-receipt"],
             "fields": fields}
     if expect is not None:
         body["expect_status"] = expect
+    if reason is not None:
+        body["reason"] = reason
     return c.post("/v1/nodes/jobs/job-1", headers=hdr, json=body)
 
 
@@ -104,3 +106,39 @@ def test_the_counter_is_not_on_the_node_or_public_wire():
     assert "node_releases" not in job.to_node_dict()
     assert "node_releases" not in job.to_public_dict()
     assert Job.from_dict(job.to_dict()).node_releases == 3
+
+
+def test_capacity_releases_never_count(tmp_path, pki_dir, mode):  # noqa: F811
+    store, c, hdr = _setup(tmp_path, pki_dir)
+    for _ in range(10):
+        r = _post(c, hdr, {"status": "queued", "claim_id": None}, reason="capacity")
+        assert r.status_code == 200, r.text
+        row = store.get("job-1")
+        assert row.status == JobStatus.QUEUED and row.node_releases == 0
+        hdr = _reclaim(store, c, pki_dir)
+
+
+def test_the_sixth_explicit_error_release_fails_the_job(tmp_path, pki_dir, mode):  # noqa: F811
+    store, c, hdr = _setup(tmp_path, pki_dir)
+    for _ in range(5):
+        assert _post(c, hdr, {"status": "queued", "claim_id": None},
+                     reason="error").status_code == 200
+        hdr = _reclaim(store, c, pki_dir)
+    assert _post(c, hdr, {"status": "queued", "claim_id": None},
+                 reason="error").status_code == 200
+    assert store.get("job-1").status == JobStatus.FAILED
+
+
+@pytest.mark.parametrize("reason", ["", "Capacity", "other", 5, True])
+def test_an_unknown_release_reason_is_a_400(tmp_path, pki_dir, mode, reason):  # noqa: F811
+    store, c, hdr = _setup(tmp_path, pki_dir)
+    r = _post(c, hdr, {"status": "queued", "claim_id": None}, reason=reason)
+    assert r.status_code == 400, r.text
+    assert store.get("job-1").status == JobStatus.RUNNING
+
+
+def test_a_reason_on_a_non_release_write_is_a_400(tmp_path, pki_dir, mode):  # noqa: F811
+    store, c, hdr = _setup(tmp_path, pki_dir)
+    r = _post(c, hdr, {"status": "failed", "error": "x", "finished_at": time.time()},
+              reason="capacity")
+    assert r.status_code == 400, r.text
