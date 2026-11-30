@@ -1,0 +1,19 @@
+{
+  "body": {
+    "detail": "node session required"
+  },
+  "case": {
+    "request": {
+      "leases": [
+        {
+          "claim_id": "<CLAIM_ID>",
+          "job_id": "job-1",
+          "receipt": "<RECEIPT>"
+        }
+      ]
+    },
+    "session": false
+  },
+  "description": "no session header: refused before any lease is read",
+  "status": 401
+}

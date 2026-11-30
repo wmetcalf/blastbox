@@ -73,6 +73,7 @@ from pydantic import BaseModel, BeforeValidator, Field, StrictInt, StringConstra
 
 from blastbox.host import node_auth, node_renew
 from blastbox.host.jobs.base import NODE_CLAIM_PREFIX as _NODE_CLAIM_PREFIX
+from blastbox.host.jobs.base import WARM_TIERS
 
 if TYPE_CHECKING:                       # pragma: no cover - typing only
     from fastapi import FastAPI
@@ -94,6 +95,17 @@ DEFAULT_PKI_DIR = "/var/lib/blastbox/pki"
 #: credentials. A separate header lets the two coexist: the API key proves "this caller may
 #: talk to this service at all", the session proves "and it is this node".
 SESSION_HEADER = "x-blastbox-node-session"
+
+#: Which granted tiers (a cert's ``runtimes`` are target_tier names) may report each
+#: ``x-blastbox-worker-runtime`` label on a result upload. seatbelt/nsjail are a node's own
+#: sandboxes and need no grant. runc is the cold docker path, runsc is cold-under-gVisor or the
+#: gvisor tier, and warm is whatever the dispatcher stamps on EVERY warm tier -- tied to
+#: WARM_TIERS so a tier added there is admitted here too.
+RUNTIME_LABEL_TIERS: dict[str, frozenset[str]] = {
+    "runc": frozenset({"cold"}),
+    "runsc": frozenset({"cold", "gvisor"}),
+    "warm": frozenset(WARM_TIERS),
+}
 
 #: Fields a node may write. An ALLOWLIST, because `JobStore.update` accepts any `Job` field
 #: and an authenticated node could otherwise rewrite ``result_dir`` (pointing this host's
@@ -532,6 +544,16 @@ class HeartbeatInFlight(BaseModel):
     deadline_at: _Ts = ""
 
 
+class HeartbeatLease(BaseModel):
+    """One job the node says it is still running, with the proof of ownership. Used to push
+    back that job's reclaim clock; never stored."""
+
+    model_config = {"extra": "ignore"}
+    job_id: Annotated[str, StringConstraints(max_length=128)] = ""
+    claim_id: Annotated[str, StringConstraints(max_length=128)] = ""
+    receipt: Annotated[str, StringConstraints(max_length=128)] = ""
+
+
 class HeartbeatBody(BaseModel):
     """What a node SAYS about itself. A claim, never consulted for authorisation: unknown
     fields are ignored so a newer agent stays compatible, but everything is bounded."""
@@ -549,6 +571,65 @@ class HeartbeatBody(BaseModel):
                          BeforeValidator(lambda v: v[:64] if isinstance(v, list) else v)] = Field(
         default_factory=list)
     cert_not_after: _Ts = ""
+    #: Truncated, not refused, for the same reason as in_flight. Kept at 65 so the route can
+    #: tell "exactly 64" from "more than 64" and say so (`leases_truncated`).
+    leases: Annotated[list[HeartbeatLease],
+                      BeforeValidator(lambda v: v[:65] if isinstance(v, list) else v)] = Field(
+        default_factory=list)
+
+
+LEASE_MAX_ENV = "BLASTBOX_NODE_LEASE_MAX_S"
+_LEASE_MAX_DEFAULT_S = 21600.0
+#: A job's lease is extended at most this often. The reclaim cutoff is minutes, so a write per
+#: heartbeat per job buys nothing.
+_LEASE_THROTTLE_S = 15.0
+
+#: A node's reported `started_at` may be at most this far ahead of the server. Tighter than
+#: MAX_FUTURE_SKEW_S: started_at is the reclaim clock, so every second ahead is a second of
+#: free lease.
+STARTED_AT_SKEW_S = 60.0
+
+
+class _LeaseThrottle:
+    """At most one lease write per (job, claim) per interval. Entries older than the interval
+    are pruned on use, so the table is bounded by the leases seen in one interval."""
+
+    def __init__(self, interval_s: float) -> None:
+        import threading
+
+        self._min = interval_s
+        self._lock = threading.Lock()
+        self._last: dict[tuple[str, str], float] = {}
+
+    def allow(self, key: "tuple[str, str]", at: float) -> bool:
+        with self._lock:
+            if len(self._last) > 256:
+                self._last = {k: t for k, t in self._last.items() if 0 <= at - t < self._min}
+            prev = self._last.get(key)
+            if prev is not None and 0 <= at - prev < self._min:
+                return False
+            self._last[key] = at
+            return True
+
+    def reset(self, key: "tuple[str, str]") -> None:
+        with self._lock:
+            self._last.pop(key, None)
+
+
+def lease_max_s(env: "dict[str, str] | None" = None) -> float:
+    """Hard cap, measured from ``created_at``, on how long heartbeat leases keep a claim alive.
+    Floored at the reclaim cutoff so a lease can never be shorter than the sweep itself."""
+    from blastbox.host.ingress.node_reclaim import reclaim_after_s
+
+    e = os.environ if env is None else env
+    raw = (e.get(LEASE_MAX_ENV, "") or "").strip()
+    try:
+        value = float(raw) if raw else _LEASE_MAX_DEFAULT_S
+    except ValueError:
+        value = _LEASE_MAX_DEFAULT_S
+    if not math.isfinite(value):
+        value = _LEASE_MAX_DEFAULT_S
+    return max(value, reclaim_after_s(env))
 
 
 def _heartbeat_interval_s() -> int:
@@ -1288,16 +1369,60 @@ def register_node_claim_routes(
                          node_id)
             raise HTTPException(status_code=403, detail=_REFUSED)
         now = time.time()
-        stored = body.model_dump()
+        # leases carry receipts and claim ids: consumed below, never part of the stored row.
+        stored = body.model_dump(exclude={"leases"})
         # A claim_id is an ownership token for a job; the liveness row is for alerting, so keep
         # the job id and times and never persist the token.
         stored["in_flight"] = [{k: v for k, v in e.items() if k != "claim_id"}
                                for e in stored.get("in_flight", [])]
         safe_record_heartbeat(_liveness, node_id, stored, now)
+        leases = [{"job_id": lease.job_id,
+                   "extended": _extend_lease(lease, node_id, node_org, now)}
+                  for lease in body.leases[:64]]
         return {"server_time": now,
                 "min_agent_version": os.environ.get("BLASTBOX_NODE_MIN_AGENT_VERSION")
                 or "0.0.0",
-                "heartbeat_s": _heartbeat_interval_s()}
+                "heartbeat_s": _heartbeat_interval_s(),
+                "leases": leases,
+                # More than 64 leases were sent and the rest were ignored: an agent holding
+                # more jobs than that rotates which 64 it lists, so every job is leased.
+                "leases_truncated": len(body.leases) > 64}
+
+    _lease_throttle = _LeaseThrottle(_LEASE_THROTTLE_S)
+
+    def _extend_lease(lease: HeartbeatLease, node_id: str, org: str, now: float) -> bool:
+        """Push back one job's reclaim clock. True only for a lease that is valid AND within the
+        hard cap. Every refusal is the same quiet False: a node cannot probe for job ids."""
+        from blastbox.host.jobs.base import JobStatus
+
+        job = job_store.get(lease.job_id)
+        if (job is None or job.status is not JobStatus.RUNNING or not job.claim_id
+                or job.claim_id != lease.claim_id):
+            return False
+        try:
+            node_auth.check_claim_receipt(lease.receipt, lease.job_id, job.claim_id, node_id,
+                                          org=org, secret=_secret())
+        except node_auth.ClaimRefused:
+            return False
+        if refusal_for_job(node_id, job) is not None:
+            return False                # no longer granted this engine: same check as a write
+        if now - job.created_at > lease_max_s():
+            return False
+        key = (lease.job_id, job.claim_id)
+        # `extended` means "refreshed now or within the last 15 s", not "written by this call".
+        if not _lease_throttle.allow(key, now):
+            return True
+        try:
+            # The warm path's refresh, verbatim: fenced on (RUNNING, claim_id), so a job that
+            # was reclaimed or finished meanwhile is not resurrected.
+            ok = bool(job_store.update_if_status(
+                lease.job_id, JobStatus.RUNNING, expect_claim_id=job.claim_id, started_at=now))
+        except Exception:               # noqa: BLE001 - a lease failure must not fail the heartbeat
+            _log.warning("node_claim: lease write failed job=%s", lease.job_id, exc_info=True)
+            ok = False
+        if not ok:
+            _lease_throttle.reset(key)  # a failed write must not suppress the retry
+        return ok
 
     #: fleet_grants is O(certificates) with a full X.509 verify per file, and it ran on EVERY
     #: request -- 77 ms of ingress CPU per poll at 200 certificates, from a request a node can
@@ -1613,6 +1738,9 @@ def register_node_claim_routes(
                     bad(name, "must be a finite, non-negative timestamp")
                 if name != "expires_at" and value > horizon:
                     bad(name, "must not be in the future")
+                if name == "started_at" and value > now_s + STARTED_AT_SKEW_S:
+                    # The reclaim clock: a future value is free lease past the hard cap.
+                    bad(name, "must not be in the future")
                 out[name] = value
         for counter in ("materialise_attempts", "net_setup_attempts"):
             if counter in out:
@@ -1918,7 +2046,14 @@ def register_node_claim_routes(
     # ---- data plane: input to the node, result tar back into the quarantine spool ----------
     # The ingress only QUARANTINES. It holds no attest key and runs no trust gate; the
     # node-finalizer (a separate process) does both. See blastbox.host.node_results.
-    _runtimes_ok = frozenset({"seatbelt", "nsjail"})
+    _runtimes_ok = frozenset({"seatbelt", "nsjail", "warm", "runsc", "runc"})
+    _ungranted_runtimes = frozenset({"seatbelt", "nsjail"})
+
+    def _runtime_granted(runtime: str, grants) -> bool:
+        if runtime in _ungranted_runtimes:
+            return True
+        granted = set(getattr(grants, "runtimes", ()) or ())
+        return bool(granted & RUNTIME_LABEL_TIERS.get(runtime, frozenset()))
 
     def _owned_any(job_id: str, node_id: str, claim_id: str | None, receipt: str | None,
                    org: str):
@@ -2053,7 +2188,9 @@ def register_node_claim_routes(
                          x_blastbox_receipt: str | None = Header(None),
                          x_blastbox_worker_runtime: str | None = Header(None),
                          x_blastbox_started_at_ms: str | None = Header(None),
-                         x_blastbox_finished_at_ms: str | None = Header(None)):
+                         x_blastbox_finished_at_ms: str | None = Header(None),
+                         x_blastbox_node_observation: str | None = Header(None)):
+        import hashlib
         import shutil
         import tempfile
 
@@ -2062,6 +2199,7 @@ def register_node_claim_routes(
 
         from blastbox.errors import HOST_RESOURCE_ERRNOS
         from blastbox.host import node_results as nr
+        from blastbox.host.node_observation import MAX_HEADER_BYTES as _OBS_MAX
         from blastbox.host.runtime import remote_http as _remote_http
         from blastbox.limits import Limits
 
@@ -2113,9 +2251,18 @@ def register_node_claim_routes(
         cap = nr.stream_cap(max_artifact_total=lim.max_total_artifact_bytes,
                             max_metadata=lim.max_metadata_bytes,
                             max_artifacts=lim.max_artifacts)
-        cert = await run_in_threadpool(nr.node_cert_sha256, resolved, node_id)
-        if cert is None:
+        cert_info = await run_in_threadpool(nr.node_cert_info, resolved, node_id)
+        if cert_info is None:
             raise HTTPException(status_code=403, detail=_REFUSED)
+        if runtime is not None and not _runtime_granted(runtime, cert_info.grants):
+            raise HTTPException(status_code=400, detail="worker runtime not granted")
+        # The node's signed observation is STORED, never judged here: the finalizer verifies it.
+        # It can never fail the upload. Over the cap it is kept as null (the finalizer's
+        # "malformed") rather than written out at whatever size the node chose.
+        observation = x_blastbox_node_observation
+        if observation is not None and len(observation.encode("utf-8", "replace")) > _OBS_MAX:
+            observation = None
+        has_observation = x_blastbox_node_observation is not None
         jobdir = root / job_id
         jobdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         async def _receive_and_extract():
@@ -2126,10 +2273,12 @@ def register_node_claim_routes(
                 if declared and declared.isdigit() and int(declared) > cap:
                     raise HTTPException(status_code=413, detail="result too large")
                 got = 0
+                tar_hash = hashlib.sha256()
                 async for chunk in request.stream():
                     got += len(chunk)
                     if got > cap:
                         raise HTTPException(status_code=413, detail="result too large")
+                    tar_hash.update(chunk)
                     await run_in_threadpool(spool.write, chunk)
                 spool.flush()
                 spool.seek(0)
@@ -2160,11 +2309,24 @@ def register_node_claim_routes(
                     except HTTPException:
                         raise
                     assert partial is not None
-                    nr.write_marker(partial, nr.UploadMarker(
+                    if has_observation:
+                        try:
+                            await run_in_threadpool(nr.write_observation, partial, observation,
+                                                    cert_info.pem)
+                        except OSError as exc:
+                            # OUR disk failed, not the node's data: publishing without the file
+                            # would record "no observation sent". Nothing published; retry.
+                            # Logged by errno only -- the message could echo the header.
+                            _log.error("node_claim: could not store the node observation "
+                                       "job=%s: errno=%s", job_id, exc.errno)
+                            return JSONResponse({"status": "retry"}, status_code=503,
+                                                headers={"Retry-After": "30"})
+                    await run_in_threadpool(nr.write_marker, partial, nr.UploadMarker(
                         job_id=job_id, claim_id=claim_id, node_id=node_id,
-                        node_cert_sha256=cert, worker_runtime=runtime,
+                        node_cert_sha256=cert_info.sha256, worker_runtime=runtime,
                         received_at=time.time(), started_at_ms=started,
-                        finished_at_ms=finished))
+                        finished_at_ms=finished, tar_sha256=tar_hash.hexdigest(),
+                        node_org=cert_info.org, node_anchor_sha256=cert_info.anchor_sha256))
                     # the marker and out/ are entries OF partial: persist them before the
                     # rename publishes the dir, or a crash can leave a quarantine with no marker
                     try:

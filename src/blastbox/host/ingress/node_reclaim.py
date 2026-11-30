@@ -296,7 +296,12 @@ def reclaim_stale_claims(job_store: "JobStore", *, after_s: float,
         _log.warning("node_reclaim: could not list RUNNING jobs", exc_info=True)
         return 0
 
-    from blastbox.host.ingress.node_claim import NODE_CLAIM_PREFIX
+    from blastbox.host.ingress.node_claim import NODE_CLAIM_PREFIX, lease_max_s
+
+    # Absolute backstop, whatever started_at says: leases stop at lease_max_s from created_at, so
+    # nothing legitimate is still RUNNING a full cutoff after that.
+    lease_cap = lease_max_s()
+    hard_cap = lease_cap + after_s
 
     failed = 0
     for job in running:
@@ -316,7 +321,8 @@ def reclaim_stale_claims(job_store: "JobStore", *, after_s: float,
         # host's disk -- was never reclaimable again. A RUNNING row with no start time is
         # anomalous by construction, since `claim_next` stamps one.
         started = job.started_at if job.started_at is not None else job.created_at
-        if started >= cutoff:
+        over_cap = stamp - job.created_at > hard_cap
+        if started >= cutoff and not over_cap:
             continue
         if results_root is not None and _awaiting_finalizer(Path(results_root), job.job_id,
                                                             job.claim_id or ""):
@@ -326,8 +332,9 @@ def reclaim_stale_claims(job_store: "JobStore", *, after_s: float,
                 job.job_id, JobStatus.RUNNING, expect_claim_id=job.claim_id,
                 status=JobStatus.FAILED, finished_at=stamp,
                 expires_at=(stamp + retention_s) if retention_s > 0 else None,
-                error=("abandoned: no progress for more than "
-                       f"{after_s:.0f}s, so the claiming node is gone"))
+                error=(f"lease cap of {lease_cap:.0f}s exceeded" if over_cap
+                       else "abandoned: no progress for more than "
+                            f"{after_s:.0f}s, so the claiming node is gone"))
         except Exception:               # noqa: BLE001 - one bad row is not a sweep outage
             _log.warning("node_reclaim: could not fail job=%s", job.job_id, exc_info=True)
             continue

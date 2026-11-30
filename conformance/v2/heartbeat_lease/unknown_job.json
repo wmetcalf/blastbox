@@ -1,0 +1,28 @@
+{
+  "body": {
+    "heartbeat_s": 30,
+    "leases": [
+      {
+        "extended": false,
+        "job_id": "ghost"
+      }
+    ],
+    "leases_truncated": false,
+    "min_agent_version": "0.0.0",
+    "server_time": "<SERVER_TIME>"
+  },
+  "case": {
+    "request": {
+      "leases": [
+        {
+          "claim_id": "<CLAIM_ID>",
+          "job_id": "ghost",
+          "receipt": "<RECEIPT>"
+        }
+      ]
+    },
+    "session": true
+  },
+  "description": "a job id the store does not hold: the same quiet false",
+  "status": 200
+}

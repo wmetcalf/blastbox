@@ -51,7 +51,7 @@ host = [
     "psycopg-pool>=3.2",  # checkout validation is available from pool 3.2
     "redis>=5.0",
     "pyzipper>=0.3.6",            # AES-256 result ZIPs (the 'infected' malware-handling convention)
-    "cryptography>=42",           # worker-mTLS PKI: blastbox.host.pki (CA + cert issuance)
+    "cryptography>=43",           # >=43: deterministic ECDSA (conformance vectors); worker-mTLS PKI: blastbox.host.pki (CA + cert issuance)
 ]
 # Client-side receipt verification (blastbox.client.verify, `blastbox attest verify`) for a
 # consumer of an ingress: verifies a job's signed execution receipt against pinned dispatcher
@@ -82,6 +82,7 @@ rea = [
     "Pillow==13.0.0",
 ]
 dev = [
+    "cryptography>=43",            # scripts/gen_conformance.py: RFC 6979 deterministic ECDSA
     "blastbox[host]",              # the http/ingress tests need the host stack (fastapi, etc.)
     "blastbox[clamav]",
     # magika too, and for the same reason. Without it tests/engines/test_magika.py's

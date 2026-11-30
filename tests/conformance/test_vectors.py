@@ -20,6 +20,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 ROOT = Path(__file__).resolve().parents[2]
 VECTORS = ROOT / "conformance" / "v1"
+V2 = ROOT / "conformance" / "v2"
+DIRS = {"v1": VECTORS, "v2": V2}
 
 
 def _load_generator():
@@ -39,28 +41,32 @@ def _load(name: str) -> dict:
     return json.loads((VECTORS / name).read_text())
 
 
-def test_vectors_match_generator():
-    expected = gen.generate()
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_vectors_match_generator(version):
+    expected = gen.generate(version)
     assert expected, "generator produced nothing"
     for rel, data in expected.items():
-        committed = (VECTORS / rel).read_bytes()
+        committed = (DIRS[version] / rel).read_bytes()
         assert committed == data, f"{rel} drifted from the Python reference"
 
 
-def test_committed_once_artifacts_verify():
-    assert gen.verify_committed_once() == []
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_committed_once_artifacts_verify(version):
+    assert gen.verify_committed_once(DIRS[version]) == []
 
 
-def test_sha256sums_cover_every_file():
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_sha256sums_cover_every_file(version):
+    root = DIRS[version]
     sums = {}
-    for line in (VECTORS / "SHA256SUMS").read_text().splitlines():
+    for line in (root / "SHA256SUMS").read_text().splitlines():
         digest, _, rel = line.partition("  ")
         sums[rel] = digest
-    files = {str(p.relative_to(VECTORS)) for p in VECTORS.rglob("*")
+    files = {str(p.relative_to(root)) for p in root.rglob("*")
              if p.is_file() and p.name != "SHA256SUMS"}
     assert set(sums) == files
     for rel, digest in sums.items():
-        assert hashlib.sha256((VECTORS / rel).read_bytes()).hexdigest() == digest, rel
+        assert hashlib.sha256((root / rel).read_bytes()).hexdigest() == digest, rel
 
 
 def _verify(pem: str, payload_hex: str, sig_b64: str) -> None:
@@ -360,6 +366,224 @@ def test_transcripts_shape():
 
 def test_generated_text_files_hold_no_nul_bytes():
     # A bare "\0" in a non-raw generator string once put a literal NUL into README.md.
-    for rel, data in gen.generate().items():
+    for rel, data in {**gen.generate("v1"), **{"v2/" + k: v for k, v in gen.generate("v2").items()}
+                      }.items():
         if rel.endswith(".md"):
             assert b"\x00" not in data, f"{rel} holds a NUL byte"
+
+
+# ---------------------------------------------------------------- v2 (pull everywhere)
+import subprocess  # noqa: E402
+
+from blastbox.host.node_tar import NodeTarRefused, write_result_tar  # noqa: E402
+
+
+def _materialise(tree: dict, root: Path) -> Path:
+    for rel, data in tree.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return root
+
+
+@pytest.mark.parametrize("path", _each("result_tars/writer"), ids=lambda p: p.stem)
+def test_write_result_tar_matches_v1_writer_vectors(path, tmp_path):
+    doc = json.loads(path.read_text())
+    tree = _materialise(gen.tree_from_json(doc["tree"]), tmp_path)
+    out = io.BytesIO()
+    digest = write_result_tar(tree, out)
+    assert digest == hashlib.sha256(out.getvalue()).hexdigest() == doc["tar_sha256"]
+    assert len(out.getvalue()) == doc["tar_bytes"]
+
+
+def test_write_result_tar_refuses_symlink_and_non_ascii(tmp_path):
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "ok" / "metadata.json").write_bytes(b"{}")
+    (tmp_path / "ok" / "link").symlink_to("metadata.json")
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tmp_path / "ok", io.BytesIO())
+    (tmp_path / "dirlink").mkdir()
+    (tmp_path / "dirlink" / "real").mkdir()
+    (tmp_path / "dirlink" / "real" / "f").write_bytes(b"x")
+    (tmp_path / "dirlink" / "alias").symlink_to("real", target_is_directory=True)
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tmp_path / "dirlink", io.BytesIO())
+    (tmp_path / "uni").mkdir()
+    (tmp_path / "uni" / "caf\u00e9.txt").write_bytes(b"x")
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tmp_path / "uni", io.BytesIO())
+    import os
+    (tmp_path / "fifo").mkdir()
+    os.mkfifo(tmp_path / "fifo" / "pipe")
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tmp_path / "fifo", io.BytesIO())
+    assert issubclass(NodeTarRefused, ValueError)
+
+
+def test_v2_check_clean():
+    proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "gen_conformance.py"),
+                           "--check"], capture_output=True, text=True,
+                          env={**__import__("os").environ, "PYTHONPATH": str(ROOT / "src")})
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert gen.check(V2) == [] and gen.check(VECTORS) == []
+
+
+def test_v1_untouched():
+    """The Go agent consumes v1 byte for byte. Pinned manifest captured from origin/main
+    (no git access needed): the exact path set and every sha256, so a stray, missing or edited
+    file is caught."""
+    pinned = json.loads((Path(__file__).parent / "v1_manifest.json").read_text())
+    have = {str(p.relative_to(VECTORS)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in VECTORS.rglob("*") if p.is_file()}
+    assert have == pinned
+
+
+def test_cryptography_floor_is_43_in_dev_and_host():
+    import re
+    import tomllib
+
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"]
+    for name in ("dev", "host"):
+        reqs = [r for r in extras[name] if r.startswith("cryptography")]
+        assert reqs, name
+        assert all(int(re.search(r">=(\d+)", r).group(1)) >= 43 for r in reqs), (name, reqs)
+
+
+def test_generator_refuses_old_cryptography(monkeypatch):
+    monkeypatch.setattr(gen.cryptography, "__version__", "42.0.8")
+    with pytest.raises(SystemExit) as exc:
+        gen.main(["--check"])
+    assert "cryptography>=43" in str(exc.value)
+
+
+def test_write_result_tar_refuses_symlinked_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "f").write_bytes(b"x")
+    (tmp_path / "alias").symlink_to(real, target_is_directory=True)
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tmp_path / "alias", io.BytesIO())
+
+
+def test_write_result_tar_refuses_dir_swapped_for_symlink_after_scan(tmp_path, monkeypatch):
+    import os
+
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "f").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_bytes(b"SECRET-outside")
+    real_listdir = os.listdir
+    calls = []
+
+    def listdir(path="."):
+        names = real_listdir(path)
+        calls.append(path)
+        if len(calls) == 2:                      # root listed, then sub: the scan is done
+            os.rename(tree / "sub", tmp_path / "sub-moved")
+            (tree / "sub").symlink_to(outside, target_is_directory=True)
+        return names
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    out = io.BytesIO()
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tree, out)
+    assert len(calls) >= 2, "the swap hook never fired"
+    assert b"SECRET-outside" not in out.getvalue()
+
+
+def test_write_result_tar_refuses_file_swapped_for_fifo_without_hanging(tmp_path, monkeypatch):
+    import os
+    import threading
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "f").write_bytes(b"data")
+    from blastbox.host import node_tar
+
+    real_open_file = node_tar._open_file
+
+    def open_file(root_fd, rel):
+        os.unlink(tree / "f")                    # scan done: swap the file for a FIFO
+        os.mkfifo(tree / "f")
+        return real_open_file(root_fd, rel)
+
+    monkeypatch.setattr(node_tar, "_open_file", open_file)
+    result: list = []
+
+    def run():
+        try:
+            write_result_tar(tree, io.BytesIO())
+            result.append(None)
+        except BaseException as exc:  # noqa: BLE001
+            result.append(exc)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(5)
+    if t.is_alive():        # unblock the stuck open so the daemon thread can end
+        (tree / "f").open("wb").close()
+        t.join(2)
+        pytest.fail("write_result_tar hung opening a FIFO")
+    assert isinstance(result[0], NodeTarRefused)
+
+
+def test_v2_holds_every_v1_file():
+    v1 = {p.relative_to(VECTORS) for p in VECTORS.rglob("*") if p.is_file()}
+    v2 = {p.relative_to(V2) for p in V2.rglob("*") if p.is_file()}
+    assert v1 <= v2
+    assert v2 - v1, "v2 must add vectors"
+    for rel in v1 - {Path("README.md"), Path("SHA256SUMS")}:
+        if rel.parts[0] == "node_certs" and rel.name == "cases.json":
+            continue                              # v2 appends cases
+        assert (V2 / rel).read_bytes() == (VECTORS / rel).read_bytes(), rel
+
+
+def test_v2_node_observation_replays_through_the_reference():
+    from blastbox.host import node_observation as no
+
+    doc = json.loads((V2 / "node_observation.json").read_text())
+    from blastbox import attest_wire
+    assert attest_wire.canonical(doc["doc"]).hex() == doc["canonical_hex"]
+    assert doc["verdicts"]["ok"] == "ok"
+    assert set(doc["verdicts"]) == set(doc["cases"])
+    cert = (V2 / "node_certs" / doc["cert"]).read_bytes()
+    reasons = set()
+    for name, case in doc["cases"].items():
+        got = no.verify_observation(case["header"], cert, **case["bound"])
+        verdict = "ok" if isinstance(got, no.VerifiedObservation) else got.reason
+        assert verdict == doc["verdicts"][name], name
+        reasons.add(verdict)
+    assert reasons == {"ok", "bad_signature", "unbound", "unknown_version", "malformed"}
+    assert doc["header"] == doc["cases"]["ok"]["header"]
+
+
+def test_v2_node_certs_cover_runtimes_and_receipt_signer():
+    doc = json.loads((V2 / "node_certs" / "cases.json").read_text())
+    cases = {c["name"]: c for c in doc["cases"]}
+    assert cases["v3_runtimes"]["verdict"] == "ok"
+    assert cases["v3_runtimes"]["runtimes"] == ["nsjail", "seatbelt"]
+    assert cases["v3_empty_runtimes"]["verdict"] == "refused"
+    assert cases["v3_unknown_runtime"]["verdict"] == "refused"
+    assert cases["v3_duplicate_runtime"]["verdict"] == "refused"
+    assert cases["receipt_signer_cert"]["verdict"] == "refused"
+    assert cases["receipt_signer_cert"]["admit"]["verdict"] == "refused"
+
+
+def test_v2_heartbeat_lease_vectors_replay_against_the_real_route():
+    names = {p.stem for p in (V2 / "heartbeat_lease").glob("*.json")}
+    assert {"extended", "wrong_receipt", "unknown_job", "no_leases", "truncated",
+            "lease_cap_exceeded", "no_session"} <= names
+    for p in sorted((V2 / "heartbeat_lease").glob("*.json")):
+        v = json.loads(p.read_text())
+        assert gen.run_heartbeat_case(v["case"]) == {k: v[k] for k in ("status", "body")}, p.name
+
+
+def test_v2_transcript_shape():
+    steps = json.loads((V2 / "transcripts" / "lease_and_observation.json").read_text())
+    assert [(s["req"]["method"], s["resp"]["status"]) for s in steps] == [
+        ("GET", 200), ("POST", 200), ("POST", 200), ("POST", 200), ("GET", 200), ("PUT", 202)]
+    assert "x-blastbox-node-observation" in steps[-1]["req"]["headers_present"]
+    assert steps[3]["req"]["path"] == "/v1/nodes/heartbeat"
