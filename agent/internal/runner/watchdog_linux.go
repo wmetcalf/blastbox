@@ -89,6 +89,12 @@ func groupProcs(pgid int, _ func(pid int) bool) (map[int]int64, error) {
 	return out, nil
 }
 
+// procRoot is procfs (a test points it at a fake tree).
+var procRoot = "/proc"
+
+// pfExiting is the kernel's PF_EXITING task flag (field 9 of /proc/<pid>/stat).
+const pfExiting = 0x4
+
 // heldUnlinkedBytes is what the run's processes hold in files under roots that they have
 // unlinked: open descriptors and file mappings still pin those blocks, which no directory
 // walk can see. A member that exits mid-scan is skipped; any other read failure is an error
@@ -102,13 +108,12 @@ func heldUnlinkedBytes(pids []int, roots []string) (int64, error) {
 		}
 	}
 	for _, pid := range pids {
-		base := "/proc/" + strconv.Itoa(pid)
-		fds, err := os.ReadDir(base + "/fd")
+		base, fds, err := liveFDs(pid)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-				continue
-			}
 			return 0, err
+		}
+		if base == "" {
+			continue // gone, or exited: an exited task holds no descriptors or mappings
 		}
 		for _, e := range fds {
 			fp := base + "/fd/" + e.Name()
@@ -124,7 +129,7 @@ func heldUnlinkedBytes(pids []int, roots []string) (int64, error) {
 		}
 		maps, err := os.ReadFile(base + "/maps")
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			if goneErr(err) {
 				continue
 			}
 			return 0, err
@@ -161,6 +166,101 @@ func heldUnlinkedBytes(pids []int, roots []string) (int64, error) {
 		total += n
 	}
 	return total, nil
+}
+
+// liveFDs lists the descriptors of process pid through a view of it that can still hold
+// them: /proc/<pid> itself, or -- when its thread-group leader has exited while other threads
+// run on -- /proc/<pid>/task/<tid> of a live thread (which shares the process's memory map).
+// base is "" when the process is gone or every one of its tasks has exited.
+//
+// An exited task cannot be read: once do_exit has released its mm the kernel makes its
+// /proc/<pid>/fd root-owned 0500 (task_dump_owner), so even its own uid gets EACCES for as
+// long as it stays a zombie -- e.g. a shell's `sleep` child between its exit and the shell's
+// wait. That is the one EACCES skipped here, and only when the task's own stat shows it
+// exited (state Z/X or PF_EXITING, which the kernel sets and a task never leaves). An
+// unreadable task that is still running is an error: the watchdog stays fail-closed on it.
+func liveFDs(pid int) (base string, fds []fs.DirEntry, err error) {
+	proc := procRoot + "/" + strconv.Itoa(pid)
+	fds, gone, err := readTaskFDs(proc)
+	if err != nil || !gone {
+		return proc, fds, err
+	}
+	// The leader has exited (or the whole process is gone): look for a live thread.
+	tasks, err := os.ReadDir(proc + "/task")
+	if err != nil {
+		if goneErr(err) {
+			return "", nil, nil
+		}
+		return "", nil, err
+	}
+	for _, t := range tasks {
+		if t.Name() == strconv.Itoa(pid) {
+			continue
+		}
+		tb := proc + "/task/" + t.Name()
+		fds, gone, err := readTaskFDs(tb)
+		if err != nil {
+			return "", nil, err
+		}
+		if !gone {
+			return tb, fds, nil
+		}
+	}
+	return "", nil, nil
+}
+
+// readTaskFDs lists base/fd. gone reports a task that no longer exists or has exited (see
+// liveFDs); err is any other failure, including EACCES on a task that is still running.
+func readTaskFDs(base string) (fds []fs.DirEntry, gone bool, err error) {
+	fds, err = os.ReadDir(base + "/fd")
+	if err == nil {
+		return fds, false, nil
+	}
+	if goneErr(err) {
+		return nil, true, nil
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		exited, serr := taskExited(base)
+		if serr != nil {
+			if goneErr(serr) {
+				return nil, true, nil // reaped since the listing
+			}
+			return nil, false, errors.Join(err, serr)
+		}
+		if exited {
+			return nil, true, nil
+		}
+	}
+	return nil, false, err
+}
+
+// taskExited reports whether base/stat shows a task that has entered or finished do_exit.
+func taskExited(base string) (bool, error) {
+	b, err := os.ReadFile(base + "/stat")
+	if err != nil {
+		return false, err
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return false, fmt.Errorf("%s/stat: no comm terminator", base)
+	}
+	f := strings.Fields(s[i+1:]) // f[0]=state ... f[6]=flags
+	if len(f) < 7 {
+		return false, fmt.Errorf("%s/stat: short row", base)
+	}
+	if f[0] == "Z" || f[0] == "X" || f[0] == "x" {
+		return true, nil
+	}
+	flags, err := strconv.ParseUint(f[6], 10, 64)
+	if err != nil {
+		return false, fmt.Errorf("%s/stat flags: %w", base, err)
+	}
+	return flags&pfExiting != 0, nil
+}
+
+func goneErr(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 // mkdev is glibc's makedev: the st_dev encoding of a major:minor pair.
