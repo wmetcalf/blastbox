@@ -321,16 +321,15 @@ class HttpJobStore:
             # EVERY claim -- its default is the non-empty string "cold" -- so raising here (as the
             # previous version did) broke every credential-less dispatcher before its first
             # claim. Reviewed and reproduced. What the hint means is "only give me jobs pinned to
-            # my runtime tier"; the control plane cannot authorise a runtime tier (it is not in
-            # the certificate), so it passes NO tier to claim_next and the store skips every
-            # target_tier-pinned job on its own. Unpinned work flows; pinned work stays with
-            # dispatchers that hold the queue. Said once, at INFO, so an operator who expected
-            # pinned routing over this path learns why it does not happen.
+            # my runtime tier"; the control plane takes runtime tiers from the certificate's
+            # `runtimes` grant, never from this hint, so it is not sent. Unpinned work flows;
+            # pinned work flows only to a node granted that runtime. Said once, at INFO, so an
+            # operator who expected pinned routing over this path learns why it does not happen.
             if claimant_tier and not self._tier_hint_noted:
                 self._tier_hint_noted = True
                 _log.info("http_store: claimant_tier=%r is not sent to the control plane -- a "
-                          "node's runtime tier is not in its certificate, so target_tier-pinned "
-                          "jobs are never handed over this path; unpinned work is unaffected",
+                          "node's runtime tiers are granted by `runtimes` in its certificate, so "
+                          "target_tier-pinned jobs reach it only if it is granted that runtime",
                           claimant_tier)
             status, body = self._call("POST", "/v1/nodes/claim", json=body_out)
             if status == 204:

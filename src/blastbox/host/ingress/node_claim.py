@@ -1089,9 +1089,8 @@ def register_node_claim_routes(
             raise HTTPException(
                 status_code=400,
                 detail="claimant_tier is not accepted over the node claim path: a node's "
-                       "runtime tier is not carried in its certificate, so it cannot be "
-                       "authorised. Jobs pinned with target_tier stay with dispatchers that "
-                       "hold the queue.")
+                       "runtime tiers come from the `runtimes` grant in its certificate, "
+                       "never from the request.")
         grants = _grants_now(node_id)
         if grants is None:
             _log.warning("node_claim: refused node=%s: no verifiable certificate", node_id)
@@ -1124,6 +1123,12 @@ def register_node_claim_routes(
         # mechanism.
         skipped: list[Any] = []
         job = None
+        # target_tier-PINNED work goes only to a node whose certificate grants that runtime. The
+        # walk asks the store once per granted runtime, in grant order (each ask also returns
+        # untargeted jobs, so those still flow); a node with no `runtimes` asks once with None,
+        # which is today's behaviour: pinned jobs are never offered.
+        tiers: "list[str | None]" = list(grants.runtimes) or [None]
+        tier_i = 0
         probes = 0
         skips = 0
         # The refusal memo is per (node, ORG, GRANTS): see _REFUSAL_MEMO_TTL_S. The org because a
@@ -1140,6 +1145,7 @@ def register_node_claim_routes(
                 # privilege. With the exclusion the store simply does not offer them: nothing
                 # to release, nothing to re-stamp, and nothing in the way.
                 candidate = job_store.claim_next(
+                    claimant_tier=tiers[tier_i],
                     engine=frozenset(allowed),
                     # FLEET SET FIRST: it never expires and holds the head of any wall no node
                     # can run, so if a store must trim the exclusion it keeps these. Then this
@@ -1152,7 +1158,10 @@ def register_node_claim_routes(
                         # one it was not.
                         + tuple(req.exclude))))
                 if candidate is None:
-                    break
+                    tier_i += 1
+                    if tier_i >= len(tiers):
+                        break
+                    continue
                 # STAMP THE PREFIX FIRST, before judging and before the memo check. The prefix
                 # is what tells `reclaim_stale_claims` "this claim is mine to judge", so every
                 # way this walk could leave a job behind -- a release that raises, a killed
@@ -1189,7 +1198,8 @@ def register_node_claim_routes(
                 probes += 1
                 tier, needs_credentials, could_tell = _job_requirements(candidate)
                 why = refusal(grants, engine=candidate.engine, tier=tier,
-                              require_credentials=needs_credentials)
+                              require_credentials=needs_credentials,
+                              target_tier=candidate.target_tier)
                 if why is None and not could_tell and _strict_tiers():
                     # This host cannot see the job's personality, so it cannot prove the tier
                     # and credentials grants are satisfied. In strict mode that is a refusal,
@@ -1361,7 +1371,8 @@ def register_node_claim_routes(
         # like any other, and goes into `_unrunnable` rather than being walked per node.
         return any(placement_refusal(job, org=e.org, node_id=node) is None
                    and _refusal(e.grants, engine=job.engine, tier=tier,
-                                require_credentials=needs_credentials) is None
+                                require_credentials=needs_credentials,
+                                target_tier=job.target_tier) is None
                    for node, e in fleet.items()), generation
 
     def _note_unrunnable(job, why: str, generation: str) -> None:
