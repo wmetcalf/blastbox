@@ -860,30 +860,42 @@ def register_node_claim_routes(
         # 5 were correct, i.e. the amplification the retry was supposed to prevent.
         if not token or not token.strip():
             raise HTTPException(status_code=401, detail="node session required")
+        token = token.strip()
         try:
-            node_id, org = node_auth.verify_session_org(token.strip(), secret=_secret())
+            claimed = node_auth.session_node_id(token)
         except node_auth.ClaimRefused as exc:
             _log.warning("node_claim: session rejected: %s", exc)
             raise HTTPException(status_code=401, detail="node session required") from None
-        # The token's org must still be the org the node is enrolled under HERE. Grants are
-        # resolved by node id, so a token for acme/n1 must not act for an n1 since
-        # re-enrolled under another org. A node no longer in the fleet at all is refused
-        # (403: it may not have anything); an org mismatch is a stale session (401: the
-        # re-handshake either yields a token for the current org or is itself refused).
-        fleet_org = _org_now(node_id)
+        # The token is verified under the org the node is enrolled under HERE, NOW: the org
+        # is in the MAC, so a token minted for acme/n1 fails once n1 is re-enrolled under
+        # another org (401, a stale session -- the re-handshake yields a token for the
+        # current org or is itself refused). Grants are resolved by node id, so this is
+        # what stops one org's session acting for another org's node.
+        fleet_org = _org_now(claimed)
         if _grants_cache["broken"]:
             # The anchor set cannot be loaded at all (ca.crt or structural tampering): that
             # is an outage of this host's trust, not a verdict on this node -- 503, as
             # /session answers, so the node backs off rather than treating it as refusal.
             raise HTTPException(status_code=503, detail="trust anchors unavailable")
-        if fleet_org is None:
-            _log.warning("node_claim: refused node=%s: not in the fleet", node_id)
-            raise HTTPException(status_code=403, detail=_REFUSED)
-        if fleet_org != org:
-            _log.warning("node_claim: session for node=%s is bound to org %s, enrolled "
-                         "under %s now", node_id, org, fleet_org)
+        candidates = ([fleet_org] if fleet_org is not None
+                      else list(dict.fromkeys([DEFAULT_ORG, *_grants_cache["orgs"]])))
+        org = None
+        why: Exception | None = None
+        for cand in candidates:
+            try:
+                node_auth.verify_session(token, secret=_secret(), org=cand)
+                org = cand
+                break
+            except node_auth.ClaimRefused as exc:
+                why = exc
+        if org is None:
+            _log.warning("node_claim: session rejected: %s", why)
             raise HTTPException(status_code=401, detail="node session required")
-        return node_id, org
+        if fleet_org is None:
+            # A genuine session, for a node no longer in the fleet: it may not have anything.
+            _log.warning("node_claim: refused node=%s: not in the fleet", claimed)
+            raise HTTPException(status_code=403, detail=_REFUSED)
+        return claimed, org
 
     def _grants_now(node_id: str):
         """What this node may do, read fresh from the certificates on THIS host.
@@ -909,7 +921,13 @@ def register_node_claim_routes(
         now = time.time()
         if sig != _grants_cache["sig"] or now >= _grants_cache["until"]:
             try:
-                load_anchors(resolved)
+                anchors_now = load_anchors(resolved)
+                # Every org this process has ever trusted, not just today's: a token from
+                # an org whose anchor was since REMOVED must still verify as genuine, so
+                # it is refused as "no longer in the fleet" (403), not as forged (401).
+                _grants_cache["orgs"] = tuple(dict.fromkeys(
+                    [*_grants_cache["orgs"], *anchors_now.orgs(),
+                     *sorted(anchors_now.unusable())]))
                 _grants_cache["broken"] = None
             except Exception as exc:    # noqa: BLE001 - a global anchor outage, said once
                 if _grants_cache["broken"] is None:
@@ -1203,18 +1221,22 @@ def register_node_claim_routes(
 
         _log.info("node_claim: handed job=%s engine=%s to node=%s",
                   job.job_id, job.engine, node_id)
-        return {
+        body: dict[str, Any] = {
             "job": job.to_node_dict(),
             "run": _run_block(job),
             "node_id": node_id,
-            # The org the session was verified under (== the node's current org; checked
-            # by _node_from_token on this very request). Never a default.
-            "node_org": node_org,
             # The receipt, not just the claim id: see node_auth.claim_receipt for why
             # knowing a claim id must not be sufficient to write to a job.
             "receipt": node_auth.claim_receipt(
                 job.job_id, job.claim_id or "", node_id, org=node_org, secret=_secret()),
         }
+        if node_org != DEFAULT_ORG:
+            # The org the session was verified under (== the node's current org, checked by
+            # _node_from_token on this very request). Only for a NON-default org: the
+            # default org's response is the published v1 shape (conformance/v1), byte for
+            # byte, and an absent node_org means the default org.
+            body["node_org"] = node_org
+        return body
 
     @router.post("/heartbeat", response_model=None)
     def heartbeat(body: HeartbeatBody,
@@ -1253,7 +1275,7 @@ def register_node_claim_routes(
     #: mechanism this design has ("stop renewing"). Removal and replacement do change the
     #: signature and are caught immediately; expiry needs the clock. Reviewed and confirmed.
     _grants_cache: "dict[str, Any]" = {"sig": None, "map": {}, "ids": {}, "until": 0.0,
-                                     "broken": None}
+                                     "broken": None, "orgs": ()}
 
     def _pki_signature() -> tuple:
         # anchors/ too: adding or removing an org's anchor re-verifies the fleet at once

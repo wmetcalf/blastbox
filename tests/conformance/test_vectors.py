@@ -139,7 +139,7 @@ def test_session_token_verdicts_replay_under_the_file_secret():
     secret = bytes.fromhex(doc["secret_hex"])
     for case in doc["verify"]:
         try:
-            got_id = node_auth.verify_session(case["token"], secret=secret,
+            got_id = node_auth.verify_session(case["token"], org="loadout", secret=secret,
                                               now=case["verify_at"])
             got = "ok"
         except node_auth.ClaimRefused as exc:

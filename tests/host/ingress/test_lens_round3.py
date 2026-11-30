@@ -473,9 +473,9 @@ class TestArmsThatHadNoCoverage:
         a = node_auth.resolve_claim_secret(store, d, pepper=b"host-a-key")
         b = node_auth.resolve_claim_secret(store, d, pepper=b"host-b-key")
         tok = node_auth.issue_session("n", org="loadout", secret=a)
-        assert node_auth.verify_session(tok, secret=a) == "n"
+        assert node_auth.verify_session(tok, org="loadout", secret=a) == "n"
         with pytest.raises(node_auth.ClaimRefused):
-            node_auth.verify_session(tok, secret=b)
+            node_auth.verify_session(tok, org="loadout", secret=b)
 
 
 class TestTheIngressCertificateRenewalWindow:

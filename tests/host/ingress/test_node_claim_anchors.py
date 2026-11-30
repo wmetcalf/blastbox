@@ -40,7 +40,7 @@ def test_session_and_claim_for_acme_node(tmp_path, store):
     queued(store, "job-2")
     r = _claim(c, d, "alpha", engine="clamav")
     assert r.status_code == 200, r.text
-    assert r.json()["node_org"] == "loadout"
+    assert "node_org" not in r.json()               # default org: the v1 shape, unchanged
 
 
 def test_single_ca_claim_reports_loadout(tmp_path, store):
@@ -49,7 +49,7 @@ def test_single_ca_claim_reports_loadout(tmp_path, store):
     c = client(store, d)
     queued(store)
     r = _claim(c, d, "alpha", engine="clamav")
-    assert r.status_code == 200 and r.json()["node_org"] == "loadout"
+    assert r.status_code == 200 and "node_org" not in r.json()
 
 
 def test_removed_anchor_revokes_within_ttl(tmp_path, store, monkeypatch):
@@ -170,28 +170,46 @@ def test_token_for_a_node_no_longer_in_the_fleet_is_refused(tmp_path, store):
     assert r.status_code == 403, r.text
 
 
-def test_old_format_session_token_refused(tmp_path, store):
-    """A pre-org token (``<node>:<expiry>:<mac>`` under the v1 domain) no longer verifies."""
+def test_v1_token_bytes_unchanged_for_loadout_and_bound_for_other_orgs(tmp_path, store):
+    """A loadout token is exactly the published v1 format (conformance/v1); the same
+    layout minted as loadout is NOT accepted for a node enrolled under acme."""
     import hashlib
     import hmac
 
     d, _, _ = _rig(tmp_path)
     c = client(store, d)
-    token_for(c, d, "alpha")                         # proves the routes work
     secret = node_auth.resolve_claim_secret(store, d)
     exp = repr(time.time() + 300)
     payload = b"\x00".join((b"blastbox/node-session/v1", b"alpha", exp.encode()))
-    old = f"alpha:{exp}:{hmac.new(secret, payload, hashlib.sha256).hexdigest()}"
-    assert c.post("/v1/nodes/claim", json={}, headers=auth(old)).status_code == 401
-    with pytest.raises(node_auth.ClaimRefused):
-        node_auth.verify_session_org(old, secret=secret)
+    v1 = f"alpha:{exp}:{hmac.new(secret, payload, hashlib.sha256).hexdigest()}"
+    assert v1 == node_auth.issue_session("alpha", org="loadout", secret=secret,
+                                         now=float(exp) - node_auth.SESSION_TTL_S)
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(v1)).status_code == 204
+    as_loadout = node_auth.issue_session("a1", org="loadout", secret=secret)
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(as_loadout)).status_code == 401
+    real = token_for(c, d, "a1")                     # a1's real (acme) session works
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(real)).status_code == 204
 
 
-def test_session_token_round_trips_org():
+def test_session_token_org_is_in_the_mac():
     s = b"k" * 32
     tok = node_auth.issue_session("n1", org="acme", secret=s)
-    assert node_auth.verify_session_org(tok, secret=s) == ("n1", "acme")
-    assert node_auth.verify_session(tok, secret=s) == "n1"
-    head, _, rest = tok.partition(":")
+    assert node_auth.verify_session(tok, secret=s, org="acme") == "n1"
+    assert node_auth.session_node_id(tok) == "n1"
+    assert tok.count(":") == 2                      # the v1 layout: no org field
+    for wrong in ("loadout", "beta"):
+        with pytest.raises(node_auth.ClaimRefused):
+            node_auth.verify_session(tok, secret=s, org=wrong)
+    lt = node_auth.issue_session("n1", org="loadout", secret=s)
     with pytest.raises(node_auth.ClaimRefused):
-        node_auth.verify_session_org("loadout:" + rest, secret=s)
+        node_auth.verify_session(lt, secret=s, org="acme")
+
+
+def test_loadout_claim_receipt_is_v1_bytes():
+    import hashlib
+    import hmac
+    s = b"k" * 32
+    v1 = hmac.new(s, b"\x00".join((b"blastbox/claim-receipt/v1", b"j", b"c", b"n1")),
+                  hashlib.sha256).hexdigest()
+    assert node_auth.claim_receipt("j", "c", "n1", org="loadout", secret=s) == v1
+    assert node_auth.claim_receipt("j", "c", "n1", org="acme", secret=s) != v1

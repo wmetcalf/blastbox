@@ -174,7 +174,7 @@ def gen_session_token() -> dict[str, Any]:
     tokens: dict[str, str] = {}
     for node_id, now, ttl in (("mac-mini-1", T0, 600.0), ("worker.a_b-2", 1_700_000_000.5, 600.0),
                               ("n", T0, 1.0)):
-        tok = node_auth.issue_session(node_id, secret=SECRET, now=now, ttl_s=ttl)
+        tok = node_auth.issue_session(node_id, org="loadout", secret=SECRET, now=now, ttl_s=ttl)
         tokens[node_id] = tok
         issue.append({"node_id": node_id, "now": now, "ttl_s": ttl, "token": tok})
 
@@ -183,7 +183,7 @@ def gen_session_token() -> dict[str, Any]:
     def add(token: str, at: float, verdict: str, node_id: str | None = None,
             secret: bytes = SECRET) -> None:
         try:
-            got_id: str | None = node_auth.verify_session(token, secret=secret, now=at)
+            got_id: str | None = node_auth.verify_session(token, org="loadout", secret=secret, now=at)
             got = "ok"
         except node_auth.ClaimRefused as exc:
             got_id = None
@@ -204,7 +204,7 @@ def gen_session_token() -> dict[str, Any]:
         T0 + 1, "forged")
     add(f"{node}:{exp}:{mac.upper()}", T0 + 1, "forged")
     # minted under ANOTHER secret, verified under the file's: a consumer only has secret_hex
-    add(node_auth.issue_session("mac-mini-1", secret=OTHER_SECRET, now=T0), T0 + 1, "forged")
+    add(node_auth.issue_session("mac-mini-1", org="loadout", secret=OTHER_SECRET, now=T0), T0 + 1, "forged")
     for bad in ("", "x", "a:b", f"::{mac}", f"{node}::{mac}", f"{node}:{exp}:", f"{node}:nan1:{mac}"):
         add(bad, T0 + 1, "malformed")
     return {"secret_hex": SECRET.hex(), "ttl_s": node_auth.SESSION_TTL_S,
@@ -220,13 +220,13 @@ def gen_receipt() -> dict[str, Any]:
                                       ("jöb-\U0001f600", "cé", "worker.a_b-2"),
                                       ("", "", "n")):
         issue.append({"job_id": job_id, "claim_id": claim_id, "node_id": node_id,
-                      "receipt": node_auth.claim_receipt(job_id, claim_id, node_id, secret=SECRET)})
+                      "receipt": node_auth.claim_receipt(job_id, claim_id, node_id, org="loadout", secret=SECRET)})
 
     check = []
 
     def add(receipt: str, job_id: str, claim_id: str, node_id: str, verdict: str) -> None:
         try:
-            node_auth.check_claim_receipt(receipt, job_id, claim_id, node_id, secret=SECRET)
+            node_auth.check_claim_receipt(receipt, job_id, claim_id, node_id, org="loadout", secret=SECRET)
             got = "ok"
         except node_auth.ClaimRefused:
             got = "refused"
@@ -244,7 +244,7 @@ def gen_receipt() -> dict[str, Any]:
     add("", "job-1", "claim-a", "mac-mini-1", "refused")
     add("é", "job-1", "claim-a", "mac-mini-1", "refused")  # non-ASCII is a refusal, not a crash
     # field boundaries are NUL-separated: moving a byte between fields must change the MAC
-    add(node_auth.claim_receipt("job-1c", "laim-a", "mac-mini-1", secret=SECRET),
+    add(node_auth.claim_receipt("job-1c", "laim-a", "mac-mini-1", org="loadout", secret=SECRET),
         "job-1", "claim-a", "mac-mini-1", "refused")
     return {"secret_hex": SECRET.hex(), "issue": issue, "check": check}
 
@@ -1167,7 +1167,8 @@ def gen_claim_responses() -> dict[str, dict[str, Any]]:
     with _dp_rig() as rig:
         rig.submit()
         tok = node_auth.issue_session(
-            "alpha", secret=node_auth.resolve_claim_secret(rig.store, rig.pki, pepper=None),
+            "alpha", org="loadout",
+            secret=node_auth.resolve_claim_secret(rig.store, rig.pki, pepper=None),
             now=time.time() - node_auth.SESSION_TTL_S - 5)
         out["rehandshake_expired_session"] = _claim_vec(
             claim(rig, token=tok), "rehandshake", "expired session: 401, open a new session")
@@ -1389,7 +1390,8 @@ def gen_transcripts() -> dict[str, list[dict[str, Any]]]:
         h = owned(tok, got)
         t.call("GET", inp_path, "/v1/nodes/jobs/job-1/input", headers=h)
         stale = node_auth.issue_session(
-            "alpha", secret=node_auth.resolve_claim_secret(rig.store, rig.pki, pepper=None),
+            "alpha", org="loadout",
+            secret=node_auth.resolve_claim_secret(rig.store, rig.pki, pepper=None),
             now=time.time() - node_auth.SESSION_TTL_S - 5)
         meta = {"x-blastbox-worker-runtime": "nsjail", "x-blastbox-started-at-ms": "1",
                 "x-blastbox-finished-at-ms": "2"}
