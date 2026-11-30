@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
@@ -429,8 +429,11 @@ def renew_receipt_signer(ca: CertAuthority, cert_path: Path, *, days: int = 7,
 
     Returns ``"renewed"`` or ``"fresh"``. The cert must verify against ``ca`` and carry
     exactly the critical receipt-signer EKU (a node or transport cert is refused, never
-    re-issued as a signer); the same key and CN are kept. Expiry is not checked: a lapsed
-    signer is renewed, not stranded. The file is replaced atomically (mode 0644).
+    re-issued as a signer); the same key and CN are kept. An EXPIRED cert is never
+    revived (stop-renewing is revocation): ValueError, re-issue with ``pki
+    issue-receipt-signer``. ``now`` (epoch seconds) only decides expired/fresh/renewed; the
+    new cert's window always starts at the wall clock. The file is replaced atomically
+    (mode 0644).
     """
     cert_path = Path(cert_path)
     try:
@@ -440,18 +443,22 @@ def renew_receipt_signer(ca: CertAuthority, cert_path: Path, *, days: int = 7,
     except ValueError as exc:
         raise ValueError(f"{cert_path}: not a readable PEM certificate") from exc
     ca_pub = x509.load_pem_x509_certificate(ca.cert_pem).public_key()
-    algo = cert.signature_hash_algorithm
+    try:
+        algo = cert.signature_hash_algorithm
+        sig, tbs = cert.signature, cert.tbs_certificate_bytes
+        pub = cert.public_key()
+        eku_ext = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+    except x509.ExtensionNotFound:
+        eku_ext = None
+    except (UnsupportedAlgorithm, ValueError) as exc:   # incl. DuplicateExtension
+        raise ValueError(f"{cert_path}: unsupported or malformed certificate: {exc}") from exc
     if not isinstance(ca_pub, ec.EllipticCurvePublicKey) or algo is None:
         raise ValueError(f"{cert_path}: cannot verify against this CA")
     try:
-        ca_pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(algo))
+        ca_pub.verify(sig, tbs, ec.ECDSA(algo))
     except InvalidSignature as exc:
         raise ValueError(f"{cert_path}: not a receipt-signer certificate from this CA") from exc
-    try:
-        eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
-    except x509.ExtensionNotFound:
-        eku = None
-    if eku is None or not eku.critical or list(eku.value) != [OID_RECEIPT_SIGNER]:
+    if eku_ext is None or not eku_ext.critical or list(eku_ext.value) != [OID_RECEIPT_SIGNER]:
         raise ValueError(f"{cert_path}: not a receipt-signer certificate "
                          "(EKU is not exactly the critical receipt-signer usage)")
     cns = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
@@ -460,11 +467,16 @@ def renew_receipt_signer(ca: CertAuthority, cert_path: Path, *, days: int = 7,
     t = time.time() if now is None else now
     nb = cert.not_valid_before_utc.timestamp()
     na = cert.not_valid_after_utc.timestamp()
+    if t >= na:
+        raise ValueError(
+            f"{cert_path}: receipt-signer certificate expired at "
+            f"{cert.not_valid_after_utc.isoformat()}; it is not revived -- re-issue it with "
+            "`pki issue-receipt-signer`")
     if na - t >= (na - nb) / 2:
         return "fresh"
     pem = ca.issue_receipt_signer(
-        cert.public_key().public_bytes(serialization.Encoding.PEM,
-                                       serialization.PublicFormat.SubjectPublicKeyInfo),
+        pub.public_bytes(serialization.Encoding.PEM,
+                         serialization.PublicFormat.SubjectPublicKeyInfo),
         cn=str(cns[0].value), days=days)
     _replace_file(cert_path, pem)
     return "renewed"

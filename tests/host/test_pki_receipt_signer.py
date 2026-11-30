@@ -151,3 +151,61 @@ def test_cli_renew_pending_receipt_signer(tmp_path, key, capsys, monkeypatch):
     assert capsys.readouterr().out.strip() == f"receipt-signer {p}: renewed"
     assert p.read_bytes() != before
     assert not [f for f in tmp_path.iterdir() if f.name.endswith(".tmp")]
+
+
+def test_renew_receipt_signer_expired_refused(ca, key, tmp_path):
+    p = tmp_path / "signer.crt"
+    p.write_bytes(ca.issue_receipt_signer(_pub_pem(key), days=7))
+    before = p.read_bytes()
+    with pytest.raises(ValueError, match="expired.*issue-receipt-signer"):
+        renew_receipt_signer(ca, p, now=time.time() + 8 * 86400)
+    assert p.read_bytes() == before
+
+
+def test_node_identity_refuses_dual_eku(ca, key):
+    import datetime
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "n1")]))
+            .issuer_name(x509.load_pem_x509_certificate(ca.cert_pem).subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.ExtendedKeyUsage(
+                [pki.OID_NODE_AUTH, OID_RECEIPT_SIGNER]), critical=True)
+            .sign(ca._key, hashes.SHA256()))
+    with pytest.raises(ValueError, match="receipt-signer"):
+        pki.node_identity(ca, cert.public_bytes(serialization.Encoding.PEM))
+
+
+def test_renew_replace_failure_leaves_original_and_no_tmp(ca, key, tmp_path, monkeypatch):
+    import os
+    p = tmp_path / "signer.crt"
+    p.write_bytes(ca.issue_receipt_signer(_pub_pem(key), days=7))
+    before = p.read_bytes()
+
+    def boom(*a, **k):
+        raise OSError("disk gone")
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        renew_receipt_signer(ca, p, now=time.time() + 5 * 86400)
+    assert p.read_bytes() == before
+    assert not [f for f in tmp_path.iterdir() if f.name.endswith(".tmp")]
+
+
+def test_cli_receipt_signer_renewed_even_if_sign_pending_fails(tmp_path, key, capsys, monkeypatch):
+    d = tmp_path / "pki"
+    ca = pki.ensure_ca(d)
+    p = tmp_path / "s.crt"
+    p.write_bytes(ca.issue_receipt_signer(_pub_pem(key), days=7))
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + 5 * 86400)
+    from blastbox.host import node_renew
+    def bad(*a, **k):
+        raise OSError("unreachable mount")
+    monkeypatch.setattr(node_renew, "sign_pending", bad)
+    before = p.read_bytes()
+    assert main(["pki", "--dir", str(d), "renew-pending", "--receipt-signer", str(p)]) == 1
+    assert f"receipt-signer {p}: renewed" in capsys.readouterr().out
+    assert p.read_bytes() != before

@@ -1630,27 +1630,29 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 - no CA key here is an operator error
             print(f"error: cannot load the CA (this needs the CA key): {exc}", file=sys.stderr)
             return 1
+        rc = 0
+        outcomes: list[tuple[str, str]] = []
         try:
             outcomes = sign_pending(ca, pki_dir, days=args.days,
                                     node_dirs=[Path(p) for p in args.node_dir] or None)
         except (ValueError, OSError) as exc:   # bad --days / unreachable node dir: nothing touched
             print(f"error: {exc}", file=sys.stderr)
-            return 1
+            rc = 1
         for node_id, outcome in outcomes:
             print(f"{node_id}: {outcome}")
-        if args.receipt_signer:
-            from blastbox.host.node_renew import renew_receipt_signer
-            failed = False
-            for rs_path in args.receipt_signer:
-                try:
-                    verdict = renew_receipt_signer(ca, Path(rs_path), days=args.days)
-                except (ValueError, OSError) as exc:
-                    print(f"receipt-signer {rs_path}: error: {exc}", file=sys.stderr)
-                    failed = True
-                    continue
-                print(f"receipt-signer {rs_path}: {verdict}")
-            if failed:
-                return 1
+        # Receipt-signer renewals are independent of the node queue: a failure of one must
+        # not stop the other, and the exit codes are combined.
+        from blastbox.host.node_renew import renew_receipt_signer
+        for rs_path in args.receipt_signer:
+            try:
+                verdict = renew_receipt_signer(ca, Path(rs_path), days=args.days)
+            except (ValueError, OSError) as exc:
+                print(f"receipt-signer {rs_path}: error: {exc}", file=sys.stderr)
+                rc = 1
+                continue
+            print(f"receipt-signer {rs_path}: {verdict}")
+        if rc:
+            return rc
         # A deferral repeats every run until someone fixes its cause; exit 2 so the timer
         # unit shows it, instead of staying green while the node's cert runs out.
         return 2 if any(o.startswith("deferred") for _, o in outcomes) else 0
