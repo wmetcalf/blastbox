@@ -448,9 +448,11 @@ class RawServer:
     """A real TCP server answering each request with *handler(conn, head)*. `head` is the
     request line and headers only: the body is NEVER read unless the handler reads it."""
 
-    def __init__(self, handler):
+    def __init__(self, handler, tls=None):
         self.handler = handler
+        self.tls = tls
         self.paths: list[str] = []
+        self.heads: list[bytes] = []
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(8)
@@ -460,7 +462,7 @@ class RawServer:
 
     @property
     def base(self):
-        return f"http://127.0.0.1:{self.port}"
+        return f"{'https' if self.tls else 'http'}://127.0.0.1:{self.port}"
 
     def _loop(self):
         while True:
@@ -471,6 +473,12 @@ class RawServer:
             threading.Thread(target=self._one, args=(conn,), daemon=True).start()
 
     def _one(self, conn):
+        if self.tls is not None:
+            try:
+                conn = self.tls.wrap_socket(conn, server_side=True)
+            except OSError:
+                conn.close()
+                return
         with conn:
             head = b""
             while b"\r\n\r\n" not in head:
@@ -479,6 +487,7 @@ class RawServer:
                     return
                 head += got
             line = head.split(b"\r\n", 1)[0].decode()
+            self.heads.append(head)
             self.paths.append(line.split(" ")[1])
             self.handler(conn, line)
 
@@ -771,3 +780,90 @@ def test_generation_fence_interleaving(tmp_path, fleet):
     assert json.loads((claims / "job-1.json").read_text())["claim_id"] == "c2"
     store._forget_generation("job-1", store._claims["job-1"])
     assert not (claims / "job-1.json").exists()
+
+
+# ---------------------------------------------------------------- TLS (re-review)
+
+@pytest.fixture
+def tls_server_ctx(fleet, tmp_path):
+    import ssl
+
+    ca = pki.ensure_ca(fleet)                       # the same CA the node trusts (ca.crt)
+    crt, key = ca.issue_server(["127.0.0.1"]).write(tmp_path / "srv", "server")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3    # with its default session tickets
+    ctx.load_cert_chain(str(crt), str(key))
+    assert ctx.num_tickets > 0
+    return ctx
+
+
+def test_put_result_over_tls13_with_session_tickets_is_not_stalled(
+        tmp_path, fleet, tls_server_ctx):
+    """TLS 1.3 NewSessionTicket records make the raw socket readable mid-upload. That is not
+    the server answering; an upload that took it for one stalled until its deadline."""
+    big = tmp_path / "big.tar"
+    with open(big, "wb") as f:
+        f.truncate(32 << 20)
+
+    def handler(conn, _line):
+        head = srv.heads[-1]
+        want = int([h.split(b":", 1)[1] for h in head.split(b"\r\n")
+                    if h.lower().startswith(b"content-length:")][0])
+        got = len(head.split(b"\r\n\r\n", 1)[1])
+        while got < want:
+            chunk = conn.recv(1 << 20)
+            if not chunk:
+                return
+            got += len(chunk)
+        _respond(conn, 202, b'{"status":"accepted"}')
+
+    srv = RawServer(handler, tls=tls_server_ctx)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        t0 = time.monotonic()
+        out = store.put_result("job-1", big, observation=None, worker_runtime="runc",
+                               started_at_ms=1, finished_at_ms=2, deadline_s=8.0)
+        assert out.status == "accepted", out
+        assert time.monotonic() - t0 < 5.0
+        assert len(srv.paths) == 1
+    finally:
+        srv.close()
+
+
+def test_put_result_early_403_over_tls_is_lost_in_one_attempt(
+        tmp_path, fleet, big_tar, tls_server_ctx):
+    def handler(conn, _line):
+        _respond(conn, 403, b'{"detail":"refused"}')
+        time.sleep(0.5)                              # then close, body unread
+
+    srv = RawServer(handler, tls=tls_server_ctx)
+    try:
+        store = _real_store(srv.base, fleet, tmp_path)
+        out = store.put_result("job-1", big_tar, observation=None, worker_runtime="runc",
+                               started_at_ms=1, finished_at_ms=2, deadline_s=8.0)
+        assert out.status == "lost", out
+        assert srv.paths == ["/v1/nodes/jobs/job-1/result"]
+    finally:
+        srv.close()
+
+
+def test_update_if_status_lost_forgets_the_claim_file(tmp_path, fleet):
+    p = _plane(tmp_path, fleet)
+    job = p.store.claim_next(engine="clamav")
+    assert job is not None
+    f = tmp_path / "claims" / "job-1.json"
+    assert f.exists()
+    p.backing.update("job-1", claim_id="someone-else")       # reclaimed: our writes are 403
+    assert p.store.update_if_status("job-1", JobStatus.RUNNING, expect_claim_id=job.claim_id,
+                                    status=JobStatus.FAILED) is False
+    assert not f.exists()
+
+
+def test_update_if_status_local_fence_mismatch_keeps_the_claim_file(tmp_path, fleet):
+    """A caller fencing on a claim id we do not hold is a LOCAL 409 -- nothing was asked of
+    the control plane, so it says nothing about the claim we do hold."""
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    assert p.store.update_if_status("job-1", JobStatus.RUNNING, expect_claim_id="other",
+                                    status=JobStatus.FAILED) is False
+    assert (tmp_path / "claims" / "job-1.json").exists()

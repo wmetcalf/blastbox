@@ -56,12 +56,12 @@ import logging
 import math
 import os
 import re
+import ssl
 import stat
 import tempfile
 import threading
 import time
 import http.client
-import select
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -362,9 +362,13 @@ class HttpJobStore:
         WHY NOT urllib: it sends the WHOLE body before it reads a byte of the response. The
         ingress answers 403 (claim lost), 413 (too large) or a stored-outcome replay WITHOUT
         reading the body, then closes -- so a multi-MB upload saw EPIPE/ECONNRESET instead of
-        the answer and retried a lost claim into ``retry``. Here the socket is polled for
-        readability between writes: once the server has spoken, sending stops and its answer
-        is read. A pipe broken by an early answer is likewise followed by `getresponse()`.
+        the answer and retried a lost claim into ``retry``. Here a pipe broken mid-send (the
+        server answered and closed) is followed by `getresponse()`, and its answer is used.
+
+        NOT "the socket became readable, so the server answered": over TLS 1.3 the server's
+        post-handshake NewSessionTicket records make the raw socket readable while the body is
+        still going out, and that heuristic stopped sending and stalled every TLS upload until
+        its deadline. Readability says nothing about an HTTP answer; a closed pipe does.
         """
         u = urllib.parse.urlsplit(self._base + path)
         timeout = max(self._timeout, STREAM_TIMEOUT_S)
@@ -399,30 +403,18 @@ class HttpJobStore:
 
     def _send_body(self, conn: http.client.HTTPConnection, body: BinaryIO,
                    deadline: float | None) -> None:
-        """Send *body*, stopping early -- quietly -- the moment the server answers."""
-        sock = conn.sock
+        """Send *body*; a pipe the server closed (it has answered) ends the send quietly."""
         try:
             while True:
                 chunk = body.read(_STREAM_CHUNK)
                 if not chunk:
                     return
-                view = memoryview(chunk)
-                while view:
-                    wait = STREAM_TIMEOUT_S
-                    if deadline is not None:
-                        wait = deadline - self._clock()
-                        if wait <= 0:
-                            raise TimeoutError("deadline exceeded")
-                    readable, writable, _ = select.select([sock], [sock], [],
-                                                          min(wait, STREAM_TIMEOUT_S))
-                    if readable:
-                        return          # an early answer (or a close): go read it
-                    if not writable:
-                        continue        # loop re-checks the deadline
-                    sent = sock.send(view[:_STREAM_CHUNK])
-                    view = view[sent:]
-        except (BrokenPipeError, ConnectionResetError):
-            # The server stopped reading -- typically because it has already answered.
+                _bound_socket(conn.sock, deadline, self._clock)
+                conn.send(chunk)
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError,
+                ssl.SSLZeroReturnError):
+            # The server stopped reading -- typically because it has already answered. Over
+            # TLS the same close surfaces as an SSL EOF rather than EPIPE.
             # getresponse() decides: a status if one arrived, an OSError (retryable) if not.
             return
 
@@ -727,14 +719,22 @@ class HttpJobStore:
     def update_if_status(self, job_id: str, expect_status: "JobStatus", *,
                          expect_claim_id: str | None = None, **fields) -> bool:
         generation = self._claims.get(job_id)
+        if (generation is not None and expect_claim_id is not None
+                and expect_claim_id != generation[0]):
+            # A LOCAL fence miss: the caller fenced on a claim we do not hold. Nothing was
+            # asked of the control plane, so it says nothing about the claim we DO hold.
+            return False
         status, _body = self._write(job_id, fields,
                                    expect_status=getattr(expect_status, "value",
                                                          str(expect_status)),
                                    claim_id=expect_claim_id)
-        if status == 409:
-            return False                # lost the CAS; the caller's normal branch
-        if status == 403:
-            return False                # no longer ours to write, which is also "did not apply"
+        if status in (403, 409):
+            # The control plane's definitive answer: no longer ours to write (403), or the
+            # CAS on (status, our claim) failed (409) -- the job left the state our claim was
+            # running it in. Either way a restart has nothing to release, so the claim file
+            # of THIS generation goes (fenced, as on every forget).
+            self._forget_generation(job_id, generation)
+            return False                # "did not apply": the caller's normal branch
         if status != 200:
             raise RuntimeError(f"control plane conditional update failed (HTTP {status})")
         from blastbox.host.jobs.base import JobStatus
