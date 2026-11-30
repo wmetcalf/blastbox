@@ -171,6 +171,7 @@ def test_sweep_fails_past_hard_cap_whatever_started_at(rig, pki_dir, monkeypatch
                  started_at=now + 1e9)
     assert reclaim_stale_claims(store, after_s=MIN_RECLAIM_AFTER_S) == 1
     assert store.get("job-1").status is JobStatus.FAILED
+    assert "lease cap of 3600s exceeded" in store.get("job-1").error
 
 
 def test_sweep_leaves_job_inside_hard_cap(rig, pki_dir, monkeypatch):
