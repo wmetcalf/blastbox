@@ -929,6 +929,33 @@ Three things an operator must know:
   *ingress* environment. Without them it falls back to the shape + reserved-floor denylist, as
   a dispatcher would. `BLASTBOX_ENGINE_<NAME>_DEFAULT_PARAMS` are never sent to a node.
 
+#### Python pull-mode dispatcher (`BLASTBOX_DATABASE_URL=https://<ingress>`)
+
+A `blastbox dispatch` whose store is the ingress URL is a **pull node**: it claims through
+`/v1/nodes/*`, uploads raw output for the node-finalizer, and never lists the queue. So:
+
+* **`BLASTBOX_NODE_CLAIM_RECLAIM_AFTER_S` on the ingress is REQUIRED.** A pull node cannot run
+  the dispatcher's list()-based orphan sweeps (`requeue_orphaned_jobs`, the stale-QUEUED and
+  retention sweeps); the ingress's reclaim is the only bound on a claim whose node died or
+  never comes back. It FAILS such jobs, never requeues them.
+* **Leases.** The node heartbeats `POST /v1/nodes/heartbeat` every `heartbeat_s` (the ingress's
+  answer, clamped to 10-300 s, default 30) with a lease for each claim it is still running
+  (64 per beat, rotated when it holds more), so a long run is not reclaimed under it. A failed
+  heartbeat is retried with back-off and never stops dispatch.
+* **Restarts.** Every claim is persisted in `BLASTBOX_NODE_CLAIMS_DIR` (default
+  `$BLASTBOX_JOB_ROOT/.node-claims`, 0700). At startup the node FAILS each claim whose sample
+  had reached a sandbox (`node restarted mid-run`) and releases the rest. A corrupt claim file
+  is set aside as `.claim-corrupt-*`.
+* **Identity.** The key/cert pair is repaired before the first request; a pair that cannot be
+  repaired stops startup (re-enrol the node). Renewal runs hourly and verifies against
+  `BLASTBOX_NODE_ORG_CA` (the node's org anchor; default `BLASTBOX_NODE_CA`, then the store's
+  CA).
+* **Not for network-endpoint tiers yet.** A pull node with an aws/static/cascade pool refuses
+  to start.
+* `BLASTBOX_ATTEST_KEY` is unused on a pull node (the finalizer signs receipts); `dispatch`
+  warns if it is set. `blastbox doctor` adds a `pull_node` check: cert days left, the cert
+  verifies against the org CA, `/v1/nodes/challenge` reachable, claims dir writable.
+
 #### node-finalizer (seals what pull nodes upload)
 
 A credential-less node uploads its result tar to the ingress, which only *quarantines* it: the

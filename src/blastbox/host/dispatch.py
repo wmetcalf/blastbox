@@ -565,7 +565,12 @@ class Dispatcher:
         attest_key: object = _attest.FROM_ENV,
         claim_untargeted_after_s: float = 0.0,
         confinement: "_confinement.Detection | None" = None,
+        pull_renewer: Any = None,
     ) -> None:
+        #: PULL MODE: the node's `NodeRenewer`, already through `prepare_pull_identity` (the CLI
+        #: repairs the key/cert pair before the node autosizer's first handshake). None: built
+        #: and recovered by run_forever.
+        self._pull_renewer = pull_renewer
         # Host-LSM confinement detection (host/confinement.py), fixed at startup. Detection only:
         # it gates BLASTBOX_CONFINEMENT=require and is logged; receipts do not carry it yet.
         self._confinement = confinement
@@ -1104,7 +1109,8 @@ class Dispatcher:
         if pull_store is not None:
             from blastbox.host.pull_node import start_pull_node
 
-            pull_loop = start_pull_node(self, pull_store)
+            pull_loop = start_pull_node(self, pull_store,
+                                        renewer=getattr(self, "_pull_renewer", None))
         try:
             # BEFORE the first claim, and before the concurrent fan-out -- a self-test that runs after
             # work has been claimed is not a gate, it is a report.

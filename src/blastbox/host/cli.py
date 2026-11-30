@@ -968,6 +968,15 @@ def _dispatch_cmd(args: argparse.Namespace) -> int:
         build_warm_pool()
     )  # built, NOT started -- start only after all validation below, so a
     # config error (mixed cascade / multi-engine) can't leak already-spawned cloud slots.
+    from blastbox.host.jobs.http_store import HttpJobStore as _HttpJobStore
+
+    if (isinstance(store, _HttpJobStore) and pool is not None
+            and getattr(pool.runtime, "dispatch_style", "file") == "network"):
+        raise ValueError(
+            "pull mode (BLASTBOX_DATABASE_URL=https://...) is not wired for the network-endpoint "
+            "tiers (aws/static/cascade) yet: their dispatcher would run without lease "
+            "heartbeats or restart-orphan settling. Use a file-handshake tier "
+            "(cold/firecracker/gvisor) on a pull node, or point this one at the database.")
 
     # Tier identity, derived ALONGSIDE the pool so a misconfig fails fast HERE rather than the
     # dispatcher silently mislabeling/misrouting warm jobs as "cold". A built warm pool MUST
@@ -1195,6 +1204,14 @@ def _dispatch_cmd(args: argparse.Namespace) -> int:
             pool.stop()
         return 0
 
+    # PULL MODE: repair the node's key/cert pair BEFORE anything talks to the ingress -- the
+    # node autosizer's first tick (below) calls store.count, which opens a session. A pair
+    # that cannot be repaired aborts startup here (NodeRenewError: re-enrol the node).
+    pull_renewer = None
+    if isinstance(store, _HttpJobStore):
+        from blastbox.host.pull_node import prepare_pull_identity
+
+        pull_renewer = prepare_pull_identity(store)
     pre_shrunk = (
         None  # (warm_size, ceiling) captured before pre-shrink, to restore if the
     )
@@ -1254,6 +1271,7 @@ def _dispatch_cmd(args: argparse.Namespace) -> int:
         # Opt-in (0 = off): leave UNTARGETED jobs younger than this to a warm peer
         # (BLASTBOX_CLAIM_UNTARGETED_AFTER_S; parsed and validated above).
         claim_untargeted_after_s=claim_untargeted_after_s,
+        pull_renewer=pull_renewer,
     )
     # Opt-in node self-sizer started INSIDE the try below, so pool.stop() in the finally
     # always runs — even if sizer setup raises (bad BLASTBOX_NODE_* / unwritable share_dir)
@@ -3412,7 +3430,7 @@ def _doctor_pull_node():  # noqa: ANN202 - PullNodeReport | None
         return PullNodeReport(cert_days_left=None, challenge_ok=False,
                               claims_dir_writable=False,
                               problems=[f"pull node store could not be built "
-                                        f"({type(exc).__name__}: {exc})"])
+                                        f"({type(exc).__name__})"])
     return check_pull_node(store)
 
 

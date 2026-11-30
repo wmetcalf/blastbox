@@ -46,8 +46,18 @@ MAX_HEARTBEAT_S = 300.0
 RENEW_EVERY_S = 3600.0
 #: The reason a restarted node fails a claim whose sample reached a sandbox.
 RESTART_FAIL_REASON = "node restarted mid-run"
+#: The heartbeat back-off is ``base * 2**min(n, this)``, capped again at the interval.
+MAX_BACKOFF_EXPONENT = 16
+#: The loop retries pending restart orphans every this many beats, so they settle even on a
+#: dispatcher whose maintenance is disabled.
+ORPHAN_RETRY_EVERY_BEATS = 10
+#: The node's ORG anchor, used to verify its own cert for renewal. Defaults to
+#: BLASTBOX_NODE_CA, then to the store's CA.
+ORG_CA_ENV = "BLASTBOX_NODE_ORG_CA"
 
-Outcome = Literal["released", "failed", "lost", "pending"]
+Outcome = Literal["released", "failed", "lost", "pending", "superseded"]
+#: Serialises orphan settling between the heartbeat loop and maintenance.
+_ORPHAN_LOCK = threading.Lock()
 
 
 def _clamp_interval(raw: Any) -> float:
@@ -84,6 +94,7 @@ class PullNodeLoop(threading.Thread):
         self._interval_s = DEFAULT_HEARTBEAT_S
         self._attempt = 0
         self._rotation = 0
+        self._beats = 0
         self._next_renew: float | None = None
         self._started_at = _rfc3339(time.time())
         #: The last successful heartbeat response (lease receipts are never in it).
@@ -107,12 +118,19 @@ class PullNodeLoop(threading.Thread):
     def beat_once(self) -> float:
         """Renew if due, send one heartbeat; returns how long to wait before the next."""
         self._maybe_renew()
+        self._beats += 1
+        if self._beats % ORPHAN_RETRY_EVERY_BEATS == 0:
+            try:
+                retry_orphaned_claims(self._dispatcher, self._store)
+            except Exception as exc:  # noqa: BLE001 - maintenance retries too
+                _log.error("pull_node: restart-orphan retry raised %s", type(exc).__name__)
         body = self._body()
         try:
             resp = self._store.heartbeat(body)
         except Exception as exc:  # noqa: BLE001 - logged by type and retried
-            delay = min(self._interval_s, self._backoff_base_s * (2 ** self._attempt))
-            self._attempt += 1
+            delay = min(self._interval_s, self._backoff_base_s
+                        * float(2 ** min(self._attempt, MAX_BACKOFF_EXPONENT)))
+            self._attempt = min(self._attempt + 1, MAX_BACKOFF_EXPONENT)
             # The TYPE only: a transport error's text could quote a header.
             _log.warning("pull_node: heartbeat failed (%s); retrying in %.0fs",
                          type(exc).__name__, delay)
@@ -166,6 +184,9 @@ class PullNodeLoop(threading.Thread):
             "started_at": self._started_at,
             "engines": [{"name": str(name)[:128]}
                         for name in list(getattr(self._dispatcher, "_engines", {}) or {})[:64]],
+            # in_flight is the SAME rotation window as the leases, not every held job: the
+            # ingress truncates it at 64 too, and it is observability only. A node holding more
+            # than 64 claims therefore reports a different 64 each beat.
             "in_flight": [{"job_id": j, "claim_id": c} for j, c, _ in window[:MAX_IN_FLIGHT]],
             "leases": [{"job_id": j, "claim_id": c, "receipt": r} for j, c, r in window],
         }
@@ -225,6 +246,12 @@ def _settle_one(dispatcher: "Dispatcher", store: "HttpJobStore",
     from blastbox.host.dispatch import Dispatcher as _D
 
     generation = (pc.claim_id, pc.receipt)
+    if store.claim_generation(pc.job_id) != generation:
+        # This process holds a DIFFERENT claim on the job now (re-claimed since), or none:
+        # the orphan's own claim is gone, and writing on it would hit the live one.
+        _log.info("pull_node: orphaned claim on job=%s was superseded; dropping it",
+                  pc.job_id)
+        return "superseded"
     sandboxed = pc.sandboxed or _marker_says_sandboxed(
         dispatcher._job_root, pc.job_id, _D.SANDBOXED_MARKER)
     store_ = dispatcher._job_store
@@ -263,16 +290,17 @@ def _settle_one(dispatcher: "Dispatcher", store: "HttpJobStore",
 def _settle(dispatcher: "Dispatcher", store: "HttpJobStore",
             claims: "list[PersistedClaim]") -> tuple[int, int]:
     released = failed = 0
-    pending: dict[str, "PersistedClaim"] = {}
-    for pc in claims:
-        outcome = _settle_one(dispatcher, store, pc)
-        if outcome == "released":
-            released += 1
-        elif outcome == "failed":
-            failed += 1
-        elif outcome == "pending":
-            pending[pc.job_id] = pc
-    dispatcher._pull_orphans = pending
+    with _ORPHAN_LOCK:
+        pending: dict[str, "PersistedClaim"] = {}
+        for pc in claims:
+            outcome = _settle_one(dispatcher, store, pc)
+            if outcome == "released":
+                released += 1
+            elif outcome == "failed":
+                failed += 1
+            elif outcome == "pending":
+                pending[pc.job_id] = pc
+        dispatcher._pull_orphans = pending
     return released, failed
 
 
@@ -301,21 +329,53 @@ def retry_orphaned_claims(dispatcher: "Dispatcher", store: "HttpJobStore"
     return _settle(dispatcher, store, pending)
 
 
-def start_pull_node(dispatcher: "Dispatcher", store: "HttpJobStore", *,
-                    renewer_cls: "type[NodeRenewer] | Callable[..., Any] | None" = None
-                    ) -> PullNodeLoop:
-    """Startup for a pull node, in order: repair the key/cert pair (BEFORE any handshake),
-    settle the previous run's orphans, then start the heartbeat loop."""
-    if renewer_cls is None:
-        from blastbox.host.node_renew_client import NodeRenewer
+def org_ca_path(store: "HttpJobStore") -> Path:
+    """The node's ORG anchor: ``BLASTBOX_NODE_ORG_CA``, else ``BLASTBOX_NODE_CA``, else the
+    store's CA. The node's own cert must verify against it (renewal checks it before sending,
+    and an issued cert before installing it)."""
+    for env in (ORG_CA_ENV, "BLASTBOX_NODE_CA"):
+        raw = (os.environ.get(env) or "").strip()
+        if raw:
+            return Path(raw)
+    return Path(store.ca_path)
 
-        renewer_cls = NodeRenewer
-    renewer = renewer_cls(store, cert_path=store.cert_path, key_path=store.key_path)
-    try:
-        renewer.recover_pair()
-    except Exception as exc:  # noqa: BLE001 - the handshake will say what is wrong
-        _log.error("pull_node: could not repair the node key/cert pair (%s)",
-                   type(exc).__name__)
+
+def _default_renewer_cls() -> "Callable[..., Any]":
+    from blastbox.host.node_renew_client import NodeRenewer
+
+    return NodeRenewer
+
+
+def prepare_pull_identity(store: "HttpJobStore", *,
+                          renewer_cls: "Callable[..., Any] | None" = None) -> Any:
+    """Build the node's renewer and repair its key/cert pair. Run BEFORE anything talks to
+    the ingress (the dispatcher, the node autosizer's first count): a handshake on a torn
+    pair is refused, and an online renewal could never recover it.
+
+    RAISES `NodeRenewError` -- and the dispatcher must not start -- when the pair cannot be
+    repaired or still does not match afterwards: the node must be re-enrolled.
+    """
+    from blastbox.host.node_renew_client import NodeRenewError
+
+    cls = renewer_cls or _default_renewer_cls()
+    renewer = cls(store, cert_path=store.cert_path, key_path=store.key_path,
+                  node_ca_path=org_ca_path(store))
+    renewer.recover_pair()
+    if not renewer.is_paired():
+        raise NodeRenewError(
+            f"node key {store.key_path} does not match certificate {store.cert_path} and no "
+            "saved key does; re-enrol this node (`blastbox pki issue-node`)")
+    return renewer
+
+
+def start_pull_node(dispatcher: "Dispatcher", store: "HttpJobStore", *,
+                    renewer: Any = None,
+                    renewer_cls: "Callable[..., Any] | None" = None) -> PullNodeLoop:
+    """Startup for a pull node, in order: repair the key/cert pair (BEFORE any handshake;
+    skipped when *renewer* comes from `prepare_pull_identity` already), settle the previous
+    run's orphans, then start the heartbeat loop. A pair that cannot be repaired RAISES."""
+    if renewer is None:
+        renewer = prepare_pull_identity(store, renewer_cls=renewer_cls)
     try:
         release_orphaned_claims(dispatcher, store)
     except Exception as exc:  # noqa: BLE001 - never blocks serving; the files stay

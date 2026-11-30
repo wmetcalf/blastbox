@@ -1260,9 +1260,22 @@ class HttpJobStore:
                 continue
             try:
                 pc = _read_claim_file(d / name)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+            except OSError as exc:
+                # Could not READ it (permissions, a symlink, I/O): left where it is.
                 _log.warning("http_store: skipping unreadable claim file %s (%s)", name,
                              type(exc).__name__)
+                continue
+            except (ValueError, KeyError, TypeError) as exc:
+                # Read but CORRUPT: logged, then set aside under the temp prefix the loader
+                # skips, so it is kept for an operator and not re-reported every restart.
+                aside = f"{_CLAIM_TMP_PREFIX}corrupt-{time.time_ns()}-{name}"
+                _log.warning("http_store: claim file %s is corrupt (%s); set aside as %s",
+                             name, type(exc).__name__, aside)
+                try:
+                    os.replace(d / name, d / aside)
+                except OSError as rexc:
+                    _log.warning("http_store: could not set aside %s (errno=%s)", name,
+                                 rexc.errno)
                 continue
             out.append(pc)
         with self._lock:

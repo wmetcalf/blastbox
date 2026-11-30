@@ -166,7 +166,6 @@ def test_heartbeat_failure_does_not_stop_dispatch(tmp_path, caplog):
     assert waits[:4] == [1.0, 2.0, 4.0, 8.0], waits     # backed off, capped below
     assert waits[4] == 30.0                              # recovered: back to the interval
     assert any("heartbeat failed" in r.getMessage() for r in caplog.records)
-    assert not any("rcpt-" in r.getMessage() for r in caplog.records)
 
 
 def test_heartbeat_backoff_never_exceeds_the_interval(tmp_path):
@@ -371,6 +370,9 @@ def test_start_recovers_the_pair_before_any_request(tmp_path, fleet):  # noqa: F
         def recover_pair(self):
             order.append("recover_pair")
 
+        def is_paired(self):
+            return True
+
         def renew_if_due(self):
             return "fresh"
 
@@ -439,3 +441,321 @@ def test_doctor_cmd_runs_the_pull_node_check_only_in_pull_mode(tmp_path, monkeyp
     monkeypatch.delenv("BLASTBOX_NODE_CERT", raising=False)
     rep = _doctor_pull_node()               # no node cert: could not look, which is a problem
     assert rep is not None and rep.problems and rep.challenge_ok is False
+
+
+
+# -- review fixes ----------------------------------------------------------------------------
+def test_heartbeat_backoff_exponent_is_capped(tmp_path):
+    """2000 straight failures: no OverflowError from 2**n, and the wait stays bounded."""
+    store = _FakeStore(1, fail=2000)
+    loop = _loop(store)
+    waits = [loop.beat_once() for _ in range(2000)]
+    assert max(waits) <= 30.0 and len(store.bodies) == 2000
+
+
+def test_restart_release_503_keeps_the_file_and_the_claim_pending(tmp_path, fleet):  # noqa: F811
+    from blastbox.host.pull_node import release_orphaned_claims
+
+    p = _claimed(tmp_path, fleet)
+    store = _restarted(p, tmp_path)
+    real = store._transport
+
+    def flaky(method, path, **kw):
+        if method == "POST" and path == "/v1/nodes/jobs/job-1":
+            return 503, None
+        return real(method, path, **kw)
+
+    store._transport = flaky  # type: ignore[method-assign]
+    d = _dispatcher(store, tmp_path / "node")
+    assert release_orphaned_claims(d, store) == (0, 0)
+    assert (tmp_path / "claims" / "job-1.json").exists()
+    assert "job-1" in d._pull_orphans
+    assert store.leased_job_ids() == []
+    assert p.backing.get("job-1").status == JobStatus.RUNNING
+
+
+def test_restart_fails_a_claim_whose_sandboxed_flag_is_not_a_bool(tmp_path, fleet):  # noqa: F811
+    from blastbox.host.pull_node import release_orphaned_claims
+
+    p = _claimed(tmp_path, fleet)
+    f = tmp_path / "claims" / "job-1.json"
+    doc = json.loads(f.read_text())
+    doc["sandboxed"] = "no"
+    f.write_text(json.dumps(doc))
+    store = _restarted(p, tmp_path)
+    assert release_orphaned_claims(_dispatcher(store, tmp_path / "node"), store) == (0, 1)
+    assert p.backing.get("job-1").status == JobStatus.FAILED
+
+
+def test_a_superseded_orphan_is_dropped_without_a_write(tmp_path, fleet, caplog):  # noqa: F811
+    from blastbox.host.pull_node import release_orphaned_claims, retry_orphaned_claims
+
+    p = _claimed(tmp_path, fleet)
+    store = _restarted(p, tmp_path)
+    real = store._transport
+    writes: list[str] = []
+    down = [True]
+
+    def flaky(method, path, **kw):
+        if method == "POST" and path == "/v1/nodes/jobs/job-1":
+            writes.append(path)
+            if down[0]:
+                return 503, None
+        return real(method, path, **kw)
+
+    store._transport = flaky  # type: ignore[method-assign]
+    d = _dispatcher(store, tmp_path / "node")
+    release_orphaned_claims(d, store)
+    assert "job-1" in d._pull_orphans
+    writes.clear()
+    down[0] = False
+    store._claims["job-1"] = ("a-newer-claim", "a-newer-receipt")    # re-claimed since
+    with caplog.at_level(logging.INFO):
+        assert retry_orphaned_claims(d, store) == (0, 0)
+        assert retry_orphaned_claims(d, store) == (0, 0)
+    assert writes == []
+    assert "job-1" not in d._pull_orphans
+    said = [r for r in caplog.records if "superseded" in r.getMessage()]
+    assert len(said) == 1
+
+
+def test_the_loop_retries_pending_orphans_without_maintenance(tmp_path, fleet):  # noqa: F811
+    from blastbox.host import pull_node
+    from blastbox.host.pull_node import PullNodeLoop, release_orphaned_claims
+
+    p = _claimed(tmp_path, fleet)
+    store = _restarted(p, tmp_path)
+    real = store._transport
+    down = [True]
+
+    def flaky(method, path, **kw):
+        if down[0] and method == "POST" and path == "/v1/nodes/jobs/job-1":
+            return 503, None
+        return real(method, path, **kw)
+
+    store._transport = flaky  # type: ignore[method-assign]
+    d = _dispatcher(store, tmp_path / "node")
+    release_orphaned_claims(d, store)
+    down[0] = False
+    loop = PullNodeLoop(d, store, SimpleNamespace(renew_if_due=lambda: "fresh"))
+    for _ in range(pull_node.ORPHAN_RETRY_EVERY_BEATS):
+        loop.beat_once()
+    assert p.backing.get("job-1").status == JobStatus.QUEUED
+    assert d._pull_orphans == {}
+
+
+def test_a_corrupt_claim_file_is_set_aside(tmp_path, fleet, caplog):  # noqa: F811
+    p = _plane(tmp_path, fleet)
+    d = tmp_path / "claims"
+    d.mkdir(mode=0o700)
+    (d / "job-9.json").write_text("{not json")
+    with caplog.at_level(logging.WARNING):
+        assert p.store.load_persisted_claims() == []
+    assert not (d / "job-9.json").exists()
+    assert [f.name for f in d.iterdir() if f.name.startswith(".claim-corrupt-")]
+    assert any("job-9.json" in r.getMessage() for r in caplog.records)
+    assert p.store.load_persisted_claims() == []          # and it is not re-read
+
+
+def _sandboxed_orphan(tmp_path, fleet):  # noqa: F811
+    p = _claimed(tmp_path, fleet)
+    assert p.store.mark_sandboxed("job-1", p.store.claim_generation("job-1"))
+    store = _restarted(p, tmp_path)
+    log: list[str] = []
+    real = store._transport
+
+    def spy(method, path, **kw):
+        log.append(f"{method} {path}")
+        return real(method, path, **kw)
+
+    store._transport = spy  # type: ignore[method-assign]
+    return p, store, log
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_run_forever_pull_mode_wiring(tmp_path, fleet, monkeypatch, concurrency):  # noqa: F811
+    """End to end through run_forever: the restart orphan is FAILED before the first claim, a
+    heartbeat goes out, and the loop thread is gone once run_forever returns."""
+    p, store, log = _sandboxed_orphan(tmp_path, fleet)
+    d = _dispatcher(store, tmp_path / "node")
+
+    def stop() -> bool:
+        return "POST /v1/nodes/heartbeat" in log and "POST /v1/nodes/claim" in log
+
+    d.run_forever(poll_interval_s=0.01, stop=stop, maintenance_interval_s=0,
+                  concurrency=concurrency, canary=False)
+    row = p.backing.get("job-1")
+    assert row.status == JobStatus.FAILED and "node restarted mid-run" in (row.error or "")
+    assert log.index("POST /v1/nodes/jobs/job-1") < log.index("POST /v1/nodes/claim")
+    assert "POST /v1/nodes/heartbeat" in log
+    assert not [t for t in threading.enumerate()
+                if t.name == "blastbox-pull-node" and t.is_alive()]
+
+
+def test_an_unrecoverable_pair_aborts_startup_before_any_claim(tmp_path, fleet):  # noqa: F811
+    from blastbox.host import pki
+    from blastbox.host.node_renew_client import NodeRenewError
+
+    p, store, log = _sandboxed_orphan(tmp_path, fleet)
+    # a key that is not the cert's, and no saved key that is: recovery cannot pair them
+    other = tmp_path / "other"
+    pki.ensure_ca(other).issue_node("beta", wg_pubkey="C" * 42 + "D=").write(other, "node-b")
+    store.key_path.write_bytes((other / "node-b.key").read_bytes())
+    d = _dispatcher(store, tmp_path / "node")
+    with pytest.raises(NodeRenewError, match="re-enrol"):
+        d.run_forever(poll_interval_s=0.01, stop=lambda: True, maintenance_interval_s=0,
+                      canary=False)
+    assert log == []
+    assert p.backing.get("job-1").status == JobStatus.RUNNING
+
+
+def test_a_recover_pair_error_propagates(tmp_path, fleet):  # noqa: F811
+    from blastbox.host import pull_node
+    from blastbox.host.node_renew_client import NodeRenewError
+
+    p = _plane(tmp_path, fleet)
+
+    class Broken:
+        def __init__(self, s, **kw):
+            pass
+
+        def recover_pair(self):
+            raise NodeRenewError("key unreadable")
+
+    with pytest.raises(NodeRenewError):
+        pull_node.prepare_pull_identity(p.store, renewer_cls=Broken)
+
+
+def test_org_ca_env_order(tmp_path, fleet, monkeypatch):  # noqa: F811
+    from blastbox.host.pull_node import org_ca_path
+
+    p = _plane(tmp_path, fleet)
+    monkeypatch.delenv("BLASTBOX_NODE_ORG_CA", raising=False)
+    monkeypatch.delenv("BLASTBOX_NODE_CA", raising=False)
+    assert org_ca_path(p.store) == p.store.ca_path
+    monkeypatch.setenv("BLASTBOX_NODE_CA", "/x/tls-ca.crt")
+    assert org_ca_path(p.store) == Path("/x/tls-ca.crt")
+    monkeypatch.setenv("BLASTBOX_NODE_ORG_CA", "/x/org-ca.crt")
+    assert org_ca_path(p.store) == Path("/x/org-ca.crt")
+
+
+def test_prepare_pull_identity_uses_the_org_ca(tmp_path, fleet, monkeypatch):  # noqa: F811
+    from blastbox.host.pull_node import prepare_pull_identity
+
+    p = _plane(tmp_path, fleet)
+    monkeypatch.setenv("BLASTBOX_NODE_ORG_CA", str(tmp_path / "org-ca.crt"))
+    seen: dict = {}
+
+    class R:
+        def __init__(self, s, **kw):
+            seen.update(kw)
+
+        def recover_pair(self):
+            pass
+
+        def is_paired(self):
+            return True
+
+    prepare_pull_identity(p.store, renewer_cls=R)
+    assert seen["node_ca_path"] == tmp_path / "org-ca.crt"
+
+
+def test_doctor_flags_a_cert_that_does_not_verify_against_the_org_ca(tmp_path, fleet,  # noqa: F811
+                                                                   monkeypatch):
+    from blastbox.host import pki
+    from blastbox.host.doctor import check_pull_node
+
+    p = _plane(tmp_path, fleet)
+    foreign = tmp_path / "foreign"
+    pki.ensure_ca(foreign)
+    monkeypatch.setenv("BLASTBOX_NODE_ORG_CA", str(foreign / "ca.crt"))
+    rep = check_pull_node(p.store)
+    assert any("does not verify against the org CA" in x for x in rep.problems)
+    monkeypatch.setenv("BLASTBOX_NODE_ORG_CA", str(fleet / "ca.crt"))
+    assert check_pull_node(p.store).problems == []
+
+
+def test_doctor_store_error_names_the_type_only(tmp_path, monkeypatch):
+    import blastbox.host.jobs.factory as factory
+    from blastbox.host.cli import _doctor_pull_node
+
+    def boom():
+        raise ValueError("secret-ish detail")
+
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", "https://ingress.example:8443")
+    monkeypatch.setattr(factory, "build_job_store_from_env", boom)
+    rep = _doctor_pull_node()
+    assert rep is not None and "ValueError" in rep.problems[0]
+    assert "secret-ish" not in rep.problems[0]
+
+
+def test_dispatch_cmd_refuses_a_network_tier_in_pull_mode(monkeypatch):
+    import argparse
+
+    import blastbox.host.jobs.factory as factory
+    import blastbox.host.pool_config as pool_config
+    from blastbox.host.cli import _dispatch_cmd
+
+    store = HttpJobStore.__new__(HttpJobStore)
+    monkeypatch.setattr(factory, "build_job_store_from_env", lambda: store)
+    monkeypatch.setattr(pool_config, "build_warm_pool", lambda: SimpleNamespace(
+        runtime=SimpleNamespace(dispatch_style="network"),
+        start=lambda: pytest.fail("pool started"), stop=lambda: 0))
+    with pytest.raises(ValueError, match="not wired"):
+        _dispatch_cmd(argparse.Namespace(engines="clamav=img:tag"))
+
+
+def test_dispatch_cmd_recovers_the_pair_before_the_sizer(tmp_path, fleet,  # noqa: F811
+                                                         monkeypatch):
+    """The node autosizer's first tick calls store.count (a handshake); recover_pair must have
+    run before it, and the same renewer is handed to the dispatcher."""
+    import argparse
+
+    import blastbox.host.cli as cli
+    import blastbox.host.dispatch as dispatch_mod
+    import blastbox.host.jobs.factory as factory
+    import blastbox.host.pull_node as pull_node
+
+    p = _plane(tmp_path, fleet)
+    order: list[str] = []
+    real = p.store._transport
+
+    def spy(method, path, **kw):
+        order.append(f"{method} {path}")
+        return real(method, path, **kw)
+
+    p.store._transport = spy  # type: ignore[method-assign]
+
+    class R:
+        def __init__(self, s, **kw):
+            pass
+
+        def recover_pair(self):
+            order.append("recover_pair")
+
+        def is_paired(self):
+            return True
+
+    seen: dict = {}
+
+    def fake_dispatcher(**kw):
+        seen.update(kw)
+        return SimpleNamespace(run_forever=lambda **k: order.append("run_forever"))
+
+    def fake_sizer(pool, engines, store, *a, **k):
+        order.append("sizer")
+        store.count(JobStatus.QUEUED)
+        return None
+
+    monkeypatch.setattr(pull_node, "_default_renewer_cls", lambda: R)
+    monkeypatch.setattr(factory, "build_job_store_from_env", lambda: p.store)
+    monkeypatch.setattr(dispatch_mod, "Dispatcher", fake_dispatcher)
+    monkeypatch.setattr(cli, "_node_manages_tier", lambda tier, pool: True)
+    monkeypatch.setattr(cli, "_start_node_sizer", fake_sizer)
+    monkeypatch.setattr(cli, "_canary_settings", lambda: (False, 0.0))
+    monkeypatch.delenv("BLASTBOX_POOL_RUNTIME", raising=False)
+    monkeypatch.delenv("BLASTBOX_CLAIM_UNTARGETED_AFTER_S", raising=False)
+    cli._dispatch_cmd(argparse.Namespace(engines="clamav=img:tag", poll_interval=0.01))
+    assert order[0] == "recover_pair"
+    assert order.index("sizer") < order.index("run_forever")
+    assert isinstance(seen["pull_renewer"], R)

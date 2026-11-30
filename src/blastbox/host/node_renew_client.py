@@ -454,6 +454,10 @@ class NodeRenewer:
             os.unlink(self._csr)
         self._submitted = None
 
+    def is_paired(self) -> bool:
+        """Does the key on disk match the certificate on disk? (Read-only; no lock.)"""
+        return self._paired()
+
     def _paired(self) -> bool:
         cert = _probe_cert(self._cert)
         return cert is not None and _probe_key(self._key) == _spki(cert.public_key())

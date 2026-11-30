@@ -709,6 +709,29 @@ def _claims_dir_writable(d: Path) -> bool:
         return False
 
 
+def _org_ca_problem(store: object, cert: object) -> str:
+    """Does the node's own cert verify (expiry aside) against its ORG anchor
+    (`pull_node.org_ca_path`)? Renewal refuses to send a CSR otherwise. Empty: it does."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    from blastbox.host import pki
+    from blastbox.host.pull_node import org_ca_path
+
+    ca = org_ca_path(store)  # type: ignore[arg-type]
+    try:
+        anchor = pki.TrustAnchor(x509.load_pem_x509_certificate(ca.read_bytes()))
+    except (OSError, ValueError) as exc:
+        return f"the org CA {ca} is unreadable ({type(exc).__name__}); set BLASTBOX_NODE_ORG_CA"
+    pem = cert.public_bytes(serialization.Encoding.PEM)  # type: ignore[attr-defined]
+    try:
+        pki.node_identity(anchor, pem, allow_expired=True)
+    except ValueError:
+        return (f"current cert does not verify against the org CA {ca}: renewal will be "
+                "refused (set BLASTBOX_NODE_ORG_CA to the node's org anchor)")
+    return ""
+
+
 def check_pull_node(store: object, *, now: float | None = None) -> PullNodeReport:
     """The ``pull_node`` check: cert days left, the ingress challenge reachable, the claims
     dir writable. *store* is the node's `HttpJobStore`. Never raises."""
@@ -731,6 +754,9 @@ def check_pull_node(store: object, *, now: float | None = None) -> PullNodeRepor
         elif na > nb and (na - t) < PULL_CERT_LOW_FRACTION * (na - nb):
             problems.append(f"node certificate {cert_path} has {days_left:.1f} day(s) left and "
                             "has not renewed (renewal starts at half its lifetime)")
+        problem = _org_ca_problem(store, cert)
+        if problem:
+            problems.append(problem)
     except (OSError, ValueError) as exc:
         problems.append(f"node certificate {cert_path} is unreadable ({type(exc).__name__})")
     status = store.challenge_status()  # type: ignore[attr-defined]
