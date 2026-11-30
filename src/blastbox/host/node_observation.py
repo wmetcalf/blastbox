@@ -37,10 +37,6 @@ VERSION = 2
 
 #: The fields a verifier compares with what IT knows about the run.
 BOUND_FIELDS = ("job_id", "claim_id", "node_id", "input_sha256", "output_tar_sha256")
-_STR_FIELDS = BOUND_FIELDS + ("sandbox", "worker_runtime")
-_INT_FIELDS = ("started_at_ms", "finished_at_ms")
-_KEYS = frozenset(("v",) + _STR_FIELDS + _INT_FIELDS)
-_MAX_MS = (1 << 63) - 1
 
 
 @dataclass(frozen=True)
@@ -113,25 +109,24 @@ def _parse(header: object) -> tuple[dict[str, Any], bytes, bytes] | None:
     return doc, payload, sig
 
 
-def _well_formed(doc: Mapping[str, Any]) -> bool:
-    if set(doc) - {"net"} != _KEYS:
-        return False
-    if not all(isinstance(doc[k], str) for k in _STR_FIELDS):
-        return False
-    for k in _INT_FIELDS:
-        v = doc[k]
-        if type(v) is not int or not 0 <= v <= _MAX_MS:
-            return False
-    if "net" in doc:
-        net = doc["net"]
-        if not isinstance(net, dict) or not net:
-            return False
-        from blastbox.client.verify import _check_net_block
+def observed_facts(doc: Mapping[str, Any], sha256: str) -> dict[str, Any]:
+    """What a receipt's ``node_observed`` carries for a verified observation: the doc minus the
+    fields bound to the run (the receipt already states those), plus the doc's sha256."""
+    facts = {k: v for k, v in doc.items() if k not in BOUND_FIELDS}
+    facts["sha256"] = sha256
+    return facts
 
-        try:
-            _check_net_block(net)
-        except Exception:               # noqa: BLE001 - any refusal is "malformed"
-            return False
+
+def _well_formed(doc: Mapping[str, Any], sha256: str) -> bool:
+    """ONE source of truth: accepted here only if the receipt verifier accepts what it becomes.
+    Anything looser would let a node sign an observation that makes its own receipt
+    unverifiable."""
+    from blastbox.client.verify import _check_node_observed
+
+    try:
+        _check_node_observed(observed_facts(doc, sha256))
+    except Exception:                   # noqa: BLE001 - any refusal is "malformed"
+        return False
     return True
 
 
@@ -160,8 +155,9 @@ def verify_observation(header: str, cert_pem: bytes, *, job_id: str, claim_id: s
                   "input_sha256": input_sha256, "output_tar_sha256": output_tar_sha256}
         if any(doc.get(k) != v for k, v in expect.items()):
             return DroppedObservation("unbound")
-        if not _well_formed(doc):
+        sha = hashlib.sha256(payload).hexdigest()
+        if not _well_formed(doc, sha):
             return DroppedObservation("malformed")
-        return VerifiedObservation(doc=doc, sha256=hashlib.sha256(payload).hexdigest())
+        return VerifiedObservation(doc=doc, sha256=sha)
     except Exception:                   # noqa: BLE001 - verification never raises
         return DroppedObservation("malformed")

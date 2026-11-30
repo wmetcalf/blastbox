@@ -12,6 +12,7 @@ from blastbox import attest_wire
 from blastbox.client import verify
 from blastbox.host import pki
 from blastbox.host.node_observation import (
+    BOUND_FIELDS,
     DOMAIN,
     MAX_HEADER_BYTES,
     OBSERVATION_HEADER,
@@ -43,6 +44,14 @@ def _doc(**over):
               started_at_ms=1000, finished_at_ms=2000, net=None)
     kw.update(over)
     return observation_doc(**kw)
+
+
+def assert_receipt_accepts(got: VerifiedObservation) -> None:
+    """The receipt verifier must accept whatever the ingress-side verifier accepted, or a
+    node could sign an observation that makes its own receipt unverifiable."""
+    facts = {k: v for k, v in got.doc.items() if k not in BOUND_FIELDS}
+    facts["sha256"] = got.sha256
+    verify._check_node_observed(facts)
 
 
 def _b64(b: bytes) -> str:
@@ -83,6 +92,32 @@ def test_round_trip_verifies(alpha):
     assert isinstance(got, VerifiedObservation)
     assert got.doc == doc
     assert got.sha256 == hashlib.sha256(attest_wire.canonical(doc)).hexdigest()
+    assert_receipt_accepts(got)
+
+
+@pytest.mark.parametrize("net", [
+    None,
+    {"net_policy_effective": "none", "net_exit": None},
+    {"net_policy_effective": "egress", "net_exit": "socks", "net_downgraded": True,
+     "net_inspect": True},
+])
+def test_positive_observations_pass_the_receipt_checker(alpha, net):
+    got = verify_observation(sign_observation(alpha.key_pem, _doc(net=net)), alpha.cert_pem,
+                             **BOUND)
+    assert isinstance(got, VerifiedObservation)
+    assert_receipt_accepts(got)
+
+
+@pytest.mark.parametrize("over", [
+    {"net": {"net_policy_effective": "none", "net_exit": None, "evil": 1}},
+    {"net": {"foo": 1}},
+    {"sandbox": ""},
+    {"worker_runtime": "x" * 3000},
+])
+def test_what_the_receipt_rejects_is_malformed(alpha, over):
+    doc = dict(_doc(), **over)
+    h = sign_observation(alpha.key_pem, doc)
+    assert verify_observation(h, alpha.cert_pem, **BOUND) == DroppedObservation("malformed")
 
 
 @pytest.mark.parametrize("field", sorted(BOUND))

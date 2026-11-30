@@ -7,7 +7,7 @@ import logging
 
 import pytest
 
-from blastbox.host import node_results
+from blastbox.host import node_results, pki
 from blastbox.host.node_observation import (
     MAX_HEADER_BYTES,
     OBSERVATION_HEADER,
@@ -17,6 +17,7 @@ from blastbox.host.node_observation import (
     verify_observation,
 )
 
+from ..test_node_observation import assert_receipt_accepts
 from .test_node_claim import pki_dir  # noqa: F401  (fixture)
 from .test_node_data_plane import DATA, _results_dir, _setup, make_tar, put, spool_dirs  # noqa: F401
 
@@ -60,6 +61,7 @@ def test_put_persists_observation_and_cert(tmp_path, pki_dir):  # noqa: F811
                              claim_id=m.claim_id, node_id=m.node_id, input_sha256=IN_SHA,
                              output_tar_sha256=m.tar_sha256)
     assert isinstance(got, VerifiedObservation)
+    assert_receipt_accepts(got)
     assert [p for p in (tmp_path / "results").rglob("*") if "partial" in p.name] == []
 
 
@@ -86,18 +88,33 @@ def test_garbage_header_still_202_and_stored(tmp_path, pki_dir):  # noqa: F811
     assert json.loads((d / node_results.OBSERVATION).read_text())["header"] == "not.signed"
 
 
-def test_observation_write_failure_never_fails_upload(tmp_path, pki_dir, monkeypatch):  # noqa: F811
+def test_observation_write_failure_is_retry_not_no_observation(tmp_path, pki_dir, monkeypatch,  # noqa: F811
+                                                                caplog):
+    """OUR disk failing is not the node's data failing: nothing is published (so the result is
+    never recorded as "no observation sent"), the node is told to retry, and the header --
+    echoed back by the OSError -- never reaches a log."""
+    caplog.set_level(logging.DEBUG)
     _, c, hdr = _setup(tmp_path, pki_dir)
     body = make_tar([])
+    h = _signed(pki_dir, hdr, body)
 
-    def boom(*a, **k):
-        raise OSError("disk says no")
+    def boom(d, header, cert_pem):
+        raise OSError(28, f"No space left on device writing {header}")
 
     monkeypatch.setattr(node_results, "write_observation", boom)
-    r = put(c, hdr, body, **{OBSERVATION_HEADER: _signed(pki_dir, hdr, body)})
-    assert r.status_code == 202
+    r = put(c, hdr, body, **{OBSERVATION_HEADER: h})
+    assert r.status_code == 503 and r.json() == {"status": "retry"}
+    assert r.headers["retry-after"] == "30"
+    assert spool_dirs(tmp_path) == []
+    assert [p for p in (tmp_path / "results").rglob("*") if "partial" in p.name] == []
+    payload, sig = h.split(".")
+    assert payload not in caplog.text and sig not in caplog.text
+    # the retry, with the disk back, lands the observation
+    monkeypatch.undo()
+    monkeypatch.setenv("BLASTBOX_NODE_RESULTS_DIR", str(tmp_path / "results"))
+    assert put(c, hdr, body, **{OBSERVATION_HEADER: h}).status_code == 202
     (d,) = spool_dirs(tmp_path)
-    assert node_results.read_marker(d) is not None
+    assert (d / node_results.OBSERVATION).is_file()
 
 
 def test_marker_carries_org_and_anchor(tmp_path, pki_dir):  # noqa: F811
@@ -112,13 +129,45 @@ def test_marker_carries_org_and_anchor(tmp_path, pki_dir):  # noqa: F811
     assert m.node_org == "loadout"
 
 
+@pytest.fixture
+def pki_runtimes(pki_dir):  # noqa: F811
+    """alpha re-issued (same files) granted the tiers behind the warm/runsc/runc labels."""
+    return _regrant(pki_dir, ("cold", "firecracker", "gvisor"))
+
+
+def _regrant(pki_dir, runtimes):  # noqa: F811
+    ca = pki.ensure_ca(pki_dir)
+    ca.issue_node("alpha", grants=pki.NodeGrants(
+        engines=("clamav",), tiers=("socks",), credentials=True,
+        runtimes=runtimes)).write(pki_dir, "node-alpha")
+    return pki_dir
+
+
 @pytest.mark.parametrize("rt", ["warm", "runsc", "runc", "seatbelt", "nsjail"])
-def test_warm_runtime_header_accepted(tmp_path, pki_dir, rt):  # noqa: F811
-    _, c, hdr = _setup(tmp_path, pki_dir)
+def test_warm_runtime_header_accepted(tmp_path, pki_runtimes, rt):
+    _, c, hdr = _setup(tmp_path, pki_runtimes)
     assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": rt}).status_code == 202
     (d,) = spool_dirs(tmp_path)
     m = node_results.read_marker(d)
     assert m is not None and m.worker_runtime == rt
+
+
+@pytest.mark.parametrize("rt", ["warm", "runsc", "runc"])
+def test_ungranted_runtime_label_refused(tmp_path, pki_dir, rt):  # noqa: F811
+    """alpha's cert grants no runtimes: it may only say seatbelt or nsjail."""
+    _, c, hdr = _setup(tmp_path, pki_dir)
+    assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": rt}).status_code == 400
+    assert spool_dirs(tmp_path) == []
+    assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": "nsjail"}).status_code == 202
+
+
+def test_runtime_label_needs_the_tier_that_produces_it(tmp_path, pki_dir):  # noqa: F811
+    """Granted only the cold tier: runc is a cold label, warm is not."""
+    _setup_dir = _regrant(pki_dir, ("cold",))
+    _, c, hdr = _setup(tmp_path, _setup_dir)
+    assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": "warm"}).status_code == 400
+    assert spool_dirs(tmp_path) == []
+    assert put(c, hdr, make_tar([]), **{"x-blastbox-worker-runtime": "runc"}).status_code == 202
 
 
 def test_unknown_runtime_still_refused(tmp_path, pki_dir):  # noqa: F811

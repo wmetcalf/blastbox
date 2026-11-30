@@ -1919,6 +1919,24 @@ def register_node_claim_routes(
     # The ingress only QUARANTINES. It holds no attest key and runs no trust gate; the
     # node-finalizer (a separate process) does both. See blastbox.host.node_results.
     _runtimes_ok = frozenset({"seatbelt", "nsjail", "warm", "runsc", "runc"})
+    #: seatbelt/nsjail are a node's own sandboxes and need no grant. The other labels are what
+    #: the dispatcher stamps on worker_runtime, and the node's cert grants TIERS (target_tier
+    #: names), so each label is admitted only when a tier that produces it is granted: runc is
+    #: the cold docker path, runsc is cold-under-gVisor or the gvisor tier, warm is any warm
+    #: pool (firecracker, gvisor, the VM tiers).
+    _ungranted_runtimes = frozenset({"seatbelt", "nsjail"})
+    _runtime_label_tiers = {
+        "runc": frozenset({"cold"}),
+        "runsc": frozenset({"cold", "gvisor"}),
+        "warm": frozenset({"firecracker", "gvisor", "libvirt-vm", "aws-ec2",
+                           "aws-ec2-hibernate", "aws-lambda-microvm", "aws-lambda-snapstart"}),
+    }
+
+    def _runtime_granted(runtime: str, grants) -> bool:
+        if runtime in _ungranted_runtimes:
+            return True
+        granted = set(getattr(grants, "runtimes", ()) or ())
+        return bool(granted & _runtime_label_tiers.get(runtime, frozenset()))
 
     def _owned_any(job_id: str, node_id: str, claim_id: str | None, receipt: str | None,
                    org: str):
@@ -2119,6 +2137,8 @@ def register_node_claim_routes(
         cert_info = await run_in_threadpool(nr.node_cert_info, resolved, node_id)
         if cert_info is None:
             raise HTTPException(status_code=403, detail=_REFUSED)
+        if runtime is not None and not _runtime_granted(runtime, cert_info.grants):
+            raise HTTPException(status_code=400, detail="worker runtime not granted")
         # The node's signed observation is STORED, never judged here: the finalizer verifies it.
         # It can never fail the upload. Over the cap it is kept as null (the finalizer's
         # "malformed") rather than written out at whatever size the node chose.
@@ -2174,12 +2194,17 @@ def register_node_claim_routes(
                     assert partial is not None
                     if has_observation:
                         try:
-                            nr.write_observation(partial, observation, cert_info.pem)
-                        except Exception as exc:    # noqa: BLE001 - never fails the upload
-                            # the exception TYPE only: never the header, never a path that might echo it
-                            _log.warning("node_claim: could not store the node observation "
-                                         "job=%s: %s", job_id, type(exc).__name__)
-                    nr.write_marker(partial, nr.UploadMarker(
+                            await run_in_threadpool(nr.write_observation, partial, observation,
+                                                    cert_info.pem)
+                        except OSError as exc:
+                            # OUR disk failed, not the node's data: publishing without the file
+                            # would record "no observation sent". Nothing published; retry.
+                            # Logged by errno only -- the message could echo the header.
+                            _log.error("node_claim: could not store the node observation "
+                                       "job=%s: errno=%s", job_id, exc.errno)
+                            return JSONResponse({"status": "retry"}, status_code=503,
+                                                headers={"Retry-After": "30"})
+                    await run_in_threadpool(nr.write_marker, partial, nr.UploadMarker(
                         job_id=job_id, claim_id=claim_id, node_id=node_id,
                         node_cert_sha256=cert_info.sha256, worker_runtime=runtime,
                         received_at=time.time(), started_at_ms=started,

@@ -31,7 +31,10 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from blastbox.host.pki import NodeGrants
 
 RESULTS_ENV = "BLASTBOX_NODE_RESULTS_DIR"
 MARKER = "upload.json"
@@ -370,6 +373,8 @@ class NodeCertInfo:
     pem: bytes
     org: str
     anchor_sha256: str          #: sha256 (hex) of the verifying anchor's DER
+    #: the grants that cert carries (None only when built by hand, e.g. in a test)
+    grants: "NodeGrants | None" = None
 
 
 def node_cert_info(pki_dir: Path, node_id: str) -> NodeCertInfo | None:
@@ -404,7 +409,7 @@ def node_cert_info(pki_dir: Path, node_id: str) -> NodeCertInfo | None:
     a, pem = best
     der = x509.load_pem_x509_certificate(pem).public_bytes(serialization.Encoding.DER)
     return NodeCertInfo(sha256=hashlib.sha256(der).hexdigest(), pem=pem, org=a.org,
-                        anchor_sha256=a.anchor_sha256)
+                        anchor_sha256=a.anchor_sha256, grants=a.ident.grants)
 
 
 def node_cert_sha256(pki_dir: Path, node_id: str) -> str | None:
