@@ -63,10 +63,15 @@ def _open(name: str, flags: int, dir_fd: int | None = None) -> int:
         raise _refusal(f"cannot open {name!r} without following symlinks: {exc}", exc) from exc
 
 
-def _scan(dir_fd: int, prefix: str, found: list[str]) -> None:
+def _scan(dir_fd: int, prefix: str, found: list[str], seen: list[int],
+          max_entries: int | None) -> None:
     """Collect relative POSIX paths of regular files below ``dir_fd``. Every descent is an
-    ``O_NOFOLLOW|O_DIRECTORY`` open relative to the parent fd, so no path is re-resolved."""
+    ``O_NOFOLLOW|O_DIRECTORY`` open relative to the parent fd, so no path is re-resolved.
+    ``seen[0]`` counts every entry (files and directories); past *max_entries* the walk stops."""
     for name in os.listdir(dir_fd):
+        seen[0] += 1
+        if max_entries is not None and seen[0] > max_entries:
+            raise NodeTarRefused(f"result tree has more than {max_entries} entries")
         rel = f"{prefix}/{name}" if prefix else name
         if not rel.isascii():
             raise NodeTarRefused(f"path is not ASCII: {rel!r}")
@@ -79,7 +84,7 @@ def _scan(dir_fd: int, prefix: str, found: list[str]) -> None:
         if stat.S_ISDIR(mode):
             child = _open(name, _DIR_FLAGS, dir_fd)
             try:
-                _scan(child, rel, found)
+                _scan(child, rel, found, seen, max_entries)
             finally:
                 os.close(child)
         elif stat.S_ISREG(mode):
@@ -121,11 +126,19 @@ def _header(name: str, size: int) -> bytes:
     return bytes(h)
 
 
-def write_result_tar(tree: Path, out: BinaryIO) -> str:
+def write_result_tar(tree: Path, out: BinaryIO, *, max_bytes: int | None = None,
+                     max_entries: int | None = None) -> str:
     """Write ``tree`` to ``out`` as a result tar and return the sha256 hex of the bytes written.
 
     The root is opened ``O_DIRECTORY|O_NOFOLLOW`` (a symlinked root is refused) and everything
     below it is reached through directory fds, so nothing outside the tree can be archived.
+
+    BUDGETS, enforced while writing, because a live sandbox (warm gVisor) can still be writing
+    to the tree after any earlier size check: *max_entries* bounds the walk (files and dirs),
+    *max_bytes* the file content actually copied -- a member that would take the total past it
+    is refused BEFORE its header is written. A file that grows past the size it was opened at,
+    or shrinks, is refused. Every refusal is the tree's (``host_io=False``). Within budget the
+    bytes are identical to the unbounded writer's.
     """
     digest = hashlib.sha256()
 
@@ -136,13 +149,17 @@ def write_result_tar(tree: Path, out: BinaryIO) -> str:
     root_fd = _open(os.fspath(tree), _DIR_FLAGS)
     try:
         found: list[str] = []
-        _scan(root_fd, "", found)
+        _scan(root_fd, "", found, [0], max_entries)
+        copied = 0
         for rel in sorted(found, key=lambda s: s.encode("ascii")):
             with os.fdopen(_open_file(root_fd, rel), "rb") as f:
                 st = os.fstat(f.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     raise NodeTarRefused(f"not a regular file: {rel}")
                 os.set_blocking(f.fileno(), True)
+                if max_bytes is not None and copied + st.st_size > max_bytes:
+                    raise NodeTarRefused(
+                        f"result tree exceeds the {max_bytes}-byte budget at {rel}")
                 emit(_header(rel, st.st_size))
                 left = st.st_size
                 while left:
@@ -151,6 +168,10 @@ def write_result_tar(tree: Path, out: BinaryIO) -> str:
                         raise NodeTarRefused(f"{rel} shrank while being archived")
                     emit(chunk)
                     left -= len(chunk)
+                    copied += len(chunk)
+                if f.read(1):
+                    # Still being written: the header already promised st_size bytes.
+                    raise NodeTarRefused(f"{rel} grew while being archived")
                 emit(b"\0" * (-st.st_size % _BLOCK))
         emit(b"\0" * (2 * _BLOCK))
     finally:

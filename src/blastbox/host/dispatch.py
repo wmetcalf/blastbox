@@ -3741,7 +3741,11 @@ class Dispatcher:
                 fd = os.open(tar_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                              | getattr(os, "O_CLOEXEC", 0), 0o600)
                 with os.fdopen(fd, "wb") as f:
-                    tar_sha256 = write_result_tar(output_dir, f)
+                    # The SAME caps as _enforce_output_size_cap, enforced again while copying: a
+                    # warm (gVisor) sandbox can still be writing to output_dir after that check.
+                    tar_sha256 = write_result_tar(
+                        output_dir, f, max_bytes=self._limits.max_total_artifact_bytes,
+                        max_entries=_MAX_OUTPUT_ENTRIES)
             except NodeTarRefused as exc:
                 if exc.host_io:
                     # THIS HOST's I/O failed (EMFILE, EIO, ENOSPC, ...) while walking the tree:

@@ -1161,8 +1161,10 @@ class HttpJobStore:
             except PermissionError as exc:
                 # The control plane REFUSED this node's identity: no retry will change that.
                 return PutResult("failed", str(exc)[:200] or "identity refused")
-            except (OSError, RuntimeError, KeyError) as exc:
-                # the link or a transient handshake failure, not an answer: retryable
+            except (OSError, RuntimeError, KeyError, http.client.HTTPException) as exc:
+                # the link or a transient handshake failure, not an answer: retryable. Including
+                # http.client's own errors (IncompleteRead reading a truncated 503 body,
+                # BadStatusLine, RemoteDisconnected): those are the link too.
                 reason = f"transport error ({type(exc).__name__})"
             else:
                 done = self._put_outcome(job_id, code, body, generation)
