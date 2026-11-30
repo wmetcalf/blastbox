@@ -50,7 +50,7 @@ import urllib.parse
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Collection, Literal, Mapping, NamedTuple
 
 from blastbox.host.pool import release_kwargs
 from blastbox.contract.envelope import (
@@ -496,6 +496,34 @@ def require_untargeted_delay_support(store: Any) -> None:
         raise ValueError(
             f"claim_untargeted_after_s is set but {store_name}.claim_next() does not "
             "accept untargeted_min_age_s")
+
+
+def _claim_not_held(exc: BaseException) -> bool:
+    """A pull store's `ClaimNotHeld`: the node no longer holds this claim (expected after it
+    released the job). Imported lazily, as everywhere else in this module."""
+    from blastbox.host.jobs.http_store import ClaimNotHeld
+
+    return isinstance(exc, ClaimNotHeld)
+
+
+class PullOutcome(NamedTuple):
+    """What became of a pull node's result hand-off (`Dispatcher._pull_finish`).
+
+    ``status`` is the `PutResult.status` (``accepted``/``done``/``failed``/``retry``/``lost``),
+    or ``failed`` when the node failed the job itself before any upload. ``cause`` says whose
+    it was, for the warm slot's fault attribution (DB parity):
+
+    * ``ok`` -- the ingress took the tree (accepted/done).
+    * ``lost`` -- the claim is someone else's now: says nothing about the worker.
+    * ``worker`` -- the WORKER's tree was refused: oversize, untarrable (`NodeTarRefused`), or
+      refused outright by the ingress (422 `RESULT_REJECTED_REASON`). DB mode's trust gate
+      convicts the same trees.
+    * ``ours`` -- this node or the control plane failed it (a local disk error, the upload's
+      retries ran out, any other refusal or a replayed verdict).
+    """
+
+    status: str
+    cause: Literal["ok", "lost", "worker", "ours"]
 
 
 #: How many jobs' pre-GO network budgets a PULL node remembers locally (the counters a
@@ -2089,7 +2117,13 @@ class Dispatcher:
         # input vanished under it is not (upstream review of #85).
         try:
             final = self._job_store.get(job_id)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if _claim_not_held(exc):
+                # PULL MODE: released or lost, so not provably ours: left in place (the scratch
+                # sweep bounds it). Expected after a release; no traceback.
+                _log.info("job %s: claim no longer held; leaving %s for the scratch sweep",
+                          job_id, self._job_root / job_id)
+                return
             _log.warning("job %s: could not confirm ownership for the terminal purge (store "
                          "error); leaving %s in place", job_id, self._job_root / job_id,
                          exc_info=True)
@@ -2110,7 +2144,11 @@ class Dispatcher:
         # bytes for whoever does own them.
         try:
             final = self._job_store.get(job.job_id)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if _claim_not_held(exc):
+                _log.info("job %s: claim no longer held; leaving the staged input for the "
+                          "scratch sweep", job.job_id)
+                return
             _log.warning("job %s: could not confirm ownership for input deletion (store error); "
                          "leaving the staged input in place", job.job_id, exc_info=True)
             return
@@ -2130,7 +2168,13 @@ class Dispatcher:
         # instead of the DONE/FAILED the job actually produced (#85 review).
         try:
             return self._record_outcome_inner(job, path=path, started=started)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if _claim_not_held(exc):
+                # PULL MODE, after a release: the node no longer holds the claim, so it may
+                # not read the row. Expected; no outcome to read.
+                _log.info("job %s: claim no longer held; outcome metrics not recorded",
+                          job.job_id)
+                return
             _log.warning("job %s: failed to record outcome metrics", job.job_id,
                          exc_info=True)
             return
@@ -2296,8 +2340,11 @@ class Dispatcher:
                     backoff = self._NET_REQUEUE_BACKOFF_S[max(attempt, 1) - 1]
                     _log.warning("warm_net_setup_failed job_id=%s attempt=%d (requeued in %.0fs): "
                                  "%s", job.job_id, attempt, backoff, exc)
+                    # A stale slot is a routine bounce (another slot will do), not an error
+                    # the ingress's release cap should count.
                     self._requeue_claimed(job, reason=f"warm network setup failed: {exc}",
                                           defer=backoff > 0, defer_s=backoff,
+                                          release_reason="capacity" if stale else "error",
                                           net_setup_attempts=attempt,
                                           net_refused=refused_before or refused)
                     return
@@ -2575,20 +2622,23 @@ class Dispatcher:
                 # trust-gates, seals, signs the receipt and writes DONE. Steps 6-7 (trust gate,
                 # sealed materialize, upload, DONE CAS) never run on this node.
                 assert pull_input_sha256 is not None          # checked before staging
-                status = self._pull_finish(
+                outcome = self._pull_finish(
                     job, slot.output_dir, sandbox=signed_tier, worker_runtime="warm",
                     input_sha256=pull_input_sha256, started_at_ms=started_at_ms,
-                    finished_at_ms=finished_at_ms, net=pull_net)
-                if status in ("accepted", "done"):
+                    finished_at_ms=finished_at_ms, net=pull_net, size_capped=True)
+                if outcome.cause == "ok":
                     # The worker ran and handed back a tree the ingress took: a clean slot.
                     warm_fault = "job"
                     warm_clean = True
-                elif status == "lost":
+                elif outcome.cause == "lost":
                     # A peer owns the job now: says nothing about this worker.
                     warm_fault = "unknown"
+                elif outcome.cause == "worker":
+                    # DB parity: a tree refused as such (untarrable, or refused outright by
+                    # the ingress) convicts the worker, as the trust gate does in DB mode.
+                    warm_fault = "worker"
                 else:
-                    # failed/retry: our side (upload, tar) or the finalizer's verdict. With no
-                    # local trust gate, invalid output is not evidence against the slot here.
+                    # Our side (a local disk, the upload's retries) or a replayed verdict.
                     warm_fault = "job"
                 phases.mark("upload")
                 return
@@ -3562,21 +3612,23 @@ class Dispatcher:
 
     def _pull_finish(self, job: Job, output_dir: Path, *, sandbox: str, worker_runtime: str,
                      input_sha256: str, started_at_ms: int, finished_at_ms: int,
-                     net: dict[str, Any]) -> str:
+                     net: dict[str, Any], size_capped: bool = False) -> PullOutcome:
         """PULL MODE: hand the RAW output to the ingress for its node-finalizer to judge.
 
         Size-caps the tree (the node's own disk), tars it byte for byte as the Go agent does,
         signs an observation of the run bound to the claim, the input and that tar, and PUTs
         it. NEVER the trust gate, a seal, a receipt or a DONE write: the finalizer owns them.
 
-        Returns the `PutResult.status`, or "failed" when the node itself failed the job (output
-        too large, a tree no tar can carry, the upload's retries ran out). ``accepted``/``done``
+        Returns a `PullOutcome`: the `PutResult.status` (or "failed" when the node itself failed
+        the job: output too large, a tree no tar can carry, a local disk error) and whose that
+        was. ``size_capped``: the caller already ran `_enforce_output_size_cap` on this tree. ``accepted``/``done``
         and ``lost`` write nothing, leave the lease set and forget the claim file (of THIS
         generation, captured at entry). A ``failed`` answer or exhausted retries are a fail
         write (`_pull_fail`: fenced, retried, abandoned if it never lands -- the claim file then
         stays, ``sandboxed: true``). The job dir is always purged (``lost``: only if provably
         still ours -- a peer on this job_root may hold the job now).
         """
+        from blastbox.host import node_results as _nr
         from blastbox.host.node_observation import observation_doc, sign_observation
         from blastbox.host.node_tar import NodeTarRefused, write_result_tar
 
@@ -3585,11 +3637,14 @@ class Dispatcher:
         generation = store.claim_generation(job.job_id)
         status = "failed"
         try:
-            try:
-                self._enforce_output_size_cap(output_dir)
-            except OutputTrustError as exc:
-                self._pull_fail(job, f"output too large: {exc}", generation)
-                return status
+            if not size_capped:
+                try:
+                    self._enforce_output_size_cap(output_dir)
+                except OutputTrustError as exc:
+                    self._pull_fail(job, f"output too large: {exc}", generation)
+                    # OutputTrustUnknown: the host could not finish the walk -- not a verdict.
+                    return PullOutcome(status, "ours" if isinstance(exc, OutputTrustUnknown)
+                                       else "worker")
             tar_path = self._job_root / job.job_id / "result.tar"
             try:
                 tar_path.unlink(missing_ok=True)
@@ -3598,13 +3653,14 @@ class Dispatcher:
                 with os.fdopen(fd, "wb") as f:
                     tar_sha256 = write_result_tar(output_dir, f)
             except NodeTarRefused as exc:
+                # The worker's tree holds something no result tar may carry.
                 self._pull_fail(job, f"output cannot be uploaded: {exc}", generation)
-                return status
+                return PullOutcome(status, "worker")
             except OSError as exc:
                 _log.error("job %s: could not write the result tar (errno=%s)", job.job_id,
                            exc.errno)
                 self._pull_fail(job, "could not write the result tar", generation)
-                return status
+                return PullOutcome(status, "ours")
             observation: str | None = None
             try:
                 observation = sign_observation(store.node_key_pem(), observation_doc(
@@ -3623,15 +3679,20 @@ class Dispatcher:
             status = res.status
             if status == "retry":
                 self._pull_fail(job, "result upload failed", generation)
-            elif status == "failed":
+                return PullOutcome(status, "ours")
+            if status == "failed":
                 # A 422 replay (the finalizer already failed it: this write is fenced off) or a
                 # refusal of the request itself (the job is still ours and RUNNING).
                 self._pull_fail(job, f"result upload refused: {res.reason or 'refused'}",
                                 generation)
-            elif status == "lost":
+                # Only the ingress's synchronous refusal of the TREE is the worker's.
+                return PullOutcome(status, "worker" if res.reason == _nr.RESULT_REJECTED_REASON
+                                   else "ours")
+            if status == "lost":
                 _log.warning("job %s: the claim was lost before its result was taken",
                              job.job_id)
-            return status
+                return PullOutcome(status, "lost")
+            return PullOutcome(status, "ok")
         finally:
             if status in ("accepted", "done", "lost"):
                 # Settled from this node's side: the finalizer (or the new owner) has it.

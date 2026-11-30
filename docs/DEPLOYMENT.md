@@ -916,6 +916,13 @@ Three things an operator must know:
   refusal, logged at WARNING, and DONE comes only from `blastbox node-finalizer`. An unrecognised value is treated as `finalizer-only`. While
   a PKI is present and the setting is not `finalizer-only`, the ingress logs a WARNING and the
   node-finalizer an ERROR at startup.
+* **Python `HttpJobStore` (pull) dispatcher nodes also require a `finalizer-only` ingress.**
+  They never write DONE, run the trust gate or seal: cold and warm both upload the raw output
+  for `blastbox node-finalizer`. Their warm pre-GO network budget (`net_setup_attempts` /
+  `net_refused`) is node-local, since `finalizer-only` takes no counters from a node: each
+  node fails a job on its own 4th pre-GO failure (and convicts a base once per job), and
+  fleet-wide the job is bounded by the ingress's error-release cap
+  (`BLASTBOX_NODE_MAX_RELEASES`, default 5).
 * **Set the engine param gate on the ingress too.** The claim's `run.params` is what a node
   passes its engine, and the ingress computes it with the dispatcher's own gate from
   `BLASTBOX_ENGINE_<NAME>_PARAM_KEYS` and `BLASTBOX_ENGINE_<NAME>_RESERVED_KEYS`, read from the

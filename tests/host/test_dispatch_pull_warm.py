@@ -372,6 +372,7 @@ def test_db_mode_warm_unchanged(tmp_path, monkeypatch):
     assert gated == [1] and pull_finish == []
     assert seen["marker"] is False
     assert pool.release_dirty == [False]
+    assert not d._pull_net_budget
 
     # The pre-GO network counters still reach a DB store on a requeue.
     from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
@@ -403,25 +404,10 @@ def test_db_mode_warm_unchanged(tmp_path, monkeypatch):
     row2 = store.get(job2.job_id)
     assert row2.status == JobStatus.QUEUED, row2.error
     assert row2.net_setup_attempts == 1 and row2.net_refused is True
+    assert not d2._pull_net_budget
 
 
 # --------------------------------------------------------------------------------- extra
-
-def test_pull_warm_refused_result_fails_job_and_keeps_the_slot_unconvicted(tmp_path, fleet,
-                                                                         monkeypatch):
-    """With no local trust gate, a worker emitting invalid output is not convicted: the
-    finalizer fails the job (here the ingress refuses the tar outright, 422)."""
-    def no_meta(out: Path) -> None:
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "notes.txt").write_bytes(b"x")
-
-    rig = _rig(tmp_path, fleet, monkeypatch, output_fn=no_meta)
-    assert rig.dispatcher.dispatch_once() is True
-    row = rig.backing.get(rig.job.job_id)
-    assert row.status == JobStatus.FAILED and "result upload refused" in (row.error or "")
-    assert rig.pool.release_dirty == [True]
-    assert rig.pool.release_fault == ["job"]
-
 
 def test_pull_warm_upload_exhausted_fails_job_fault_job(tmp_path, fleet, monkeypatch):
     rig = _rig(tmp_path, fleet, monkeypatch, put_status=503)
@@ -562,3 +548,124 @@ def test_pull_warm_oversize_output_convicts_and_fails(tmp_path, fleet, monkeypat
     assert row.status == JobStatus.FAILED and "too large" in (row.error or "")
     assert rig.puts == []
     assert rig.pool.release_fault == ["worker"]
+
+
+# ------------------------------------------------- review round 1
+
+def test_pull_warm_structural_refusal_convicts_the_worker(tmp_path, fleet, monkeypatch):
+    """DB parity: a tree the ingress refuses synchronously (422 "result rejected") is the
+    worker's, as a trust-gate rejection is in DB mode."""
+    def no_meta(out: Path) -> None:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "notes.txt").write_bytes(b"x")
+
+    rig = _rig(tmp_path, fleet, monkeypatch, output_fn=no_meta)
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.FAILED and "result upload refused" in (row.error or "")
+    assert rig.pool.release_dirty == [True]
+    assert rig.pool.release_fault == ["worker"]
+
+
+def test_pull_warm_untarrable_tree_convicts_the_worker(tmp_path, fleet, monkeypatch):
+    """NodeTarRefused (a symlink in the worker's output) is the worker's tree."""
+    def linky(out: Path) -> None:
+        _raw_out(out)
+        (out / "evil").symlink_to("/etc/passwd")
+
+    rig = _rig(tmp_path, fleet, monkeypatch, output_fn=linky)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.FAILED
+    assert rig.puts == []
+    assert rig.pool.release_fault == ["worker"]
+
+
+def test_pull_warm_tar_write_oserror_is_ours(tmp_path, fleet, monkeypatch):
+    import blastbox.host.node_tar as node_tar
+
+    def enospc(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(node_tar, "write_result_tar", enospc)
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.FAILED
+    assert rig.pool.release_fault == ["job"]
+
+
+def test_pull_finish_reports_status_and_cause(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    seen: list = []
+    real = rig.dispatcher._pull_finish
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        seen.append((out, k.get("size_capped")))
+        return out
+
+    monkeypatch.setattr(rig.dispatcher, "_pull_finish", spy)
+    assert rig.dispatcher.dispatch_once() is True
+    assert [(o.status, o.cause, capped) for o, capped in seen] == [("accepted", "ok", True)]
+
+
+def test_pull_warm_does_not_cap_the_output_twice(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    calls: list = []
+    real = rig.dispatcher._enforce_output_size_cap
+    monkeypatch.setattr(rig.dispatcher, "_enforce_output_size_cap",
+                        lambda p: calls.append(p) or real(p))
+    assert rig.dispatcher.dispatch_once() is True
+    assert len(calls) == 1 and len(rig.puts) == 1
+
+
+def test_pull_warm_stale_slot_release_is_a_capacity_release(tmp_path, fleet, monkeypatch):
+    from blastbox.host.runtime.fc_jail import JailError
+
+    rig = _rig(tmp_path, fleet, monkeypatch, net_policy="mailnet",
+               decl="exit=tor,fc_uplink=mailnet",
+               configure_raises=JailError("uplink_replaced", "gateway replaced"))
+    assert rig.dispatcher.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED and row.node_releases == 0
+    assert [w.get("reason") for w in rig.writes] == ["capacity"]
+
+
+def test_pull_warm_cascade_signs_the_slot_tier(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    rig.runtime.slot_tier = lambda slot: "gvisor"            # type: ignore[attr-defined]
+    assert rig.dispatcher._tier == "firecracker"
+    assert rig.dispatcher.dispatch_once() is True
+    assert len(rig.puts) == 1, rig.backing.get(rig.job.job_id).error
+    assert _verified(rig, rig.puts[0]).doc["sandbox"] == "gvisor"
+
+
+def test_pull_warm_staging_raise_after_the_mark_fails(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+
+    def boom(slot, p):
+        raise RuntimeError("staging exploded")
+
+    rig.runtime.stage_warm_input = boom                      # type: ignore[method-assign]
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.runtime.gos == 0
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.FAILED
+    assert not [w for w in rig.writes if w.get("fields", {}).get("status") == "queued"]
+
+
+def test_a_released_claim_is_logged_quietly(tmp_path, fleet, monkeypatch, caplog):
+    """After a release the node holds no claim: the outcome/purge reads get ClaimNotHeld,
+    which is expected -- info, no traceback."""
+    import logging
+
+    from blastbox.host.runtime.fc_guest_net import GuestNetworkRefused
+
+    caplog.set_level(logging.INFO, logger="blastbox.host.dispatch")
+    rig = _rig(tmp_path, fleet, monkeypatch, net_policy="mailnet",
+               decl="exit=tor,fc_uplink=mailnet",
+               configure_raises=GuestNetworkRefused("guest did not acknowledge"))
+    assert rig.dispatcher.dispatch_once() is True
+    assert rig.backing.get(rig.job.job_id).status == JobStatus.QUEUED
+    recs = [r for r in caplog.records if r.name == "blastbox.host.dispatch"]
+    assert not [r for r in recs if r.exc_info], [r.getMessage() for r in recs if r.exc_info]
+    assert "failed to record outcome metrics" not in caplog.text

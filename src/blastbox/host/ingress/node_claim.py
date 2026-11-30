@@ -2431,7 +2431,8 @@ def register_node_claim_routes(
                         _log.exception("node_claim: result extraction failed job=%s", job_id)
                     else:
                         _log.warning("node_claim: result refused job=%s: %s", job_id, exc)
-                    return JSONResponse({"status": "failed", "reason": "result rejected"},
+                    return JSONResponse({"status": "failed",
+                                         "reason": nr.RESULT_REJECTED_REASON},
                                         status_code=422)
                 finally:
                     if partial is not None:

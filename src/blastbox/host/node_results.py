@@ -44,6 +44,10 @@ OUT = "out"
 # The finalizer's outcome reason when the blob upload failed and the sealed tree was retained
 # for the pending-upload sweep. Not final: that sweep may later repair the job to DONE.
 RETAINED_REASON = "result upload failed; tree retained"
+#: The ingress's synchronous answer (422) to a result tar it refuses to extract: the node's
+#: TREE is unacceptable. A pull node reads it as evidence against the worker (DB parity with
+#: a trust-gate rejection), unlike a replayed finalizer verdict.
+RESULT_REJECTED_REASON = "result rejected"
 
 
 class TarRejected(ValueError):
