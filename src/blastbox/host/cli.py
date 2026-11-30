@@ -1638,10 +1638,23 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             return 1
         for node_id, outcome in outcomes:
             print(f"{node_id}: {outcome}")
+        if args.receipt_signer:
+            from blastbox.host.node_renew import renew_receipt_signer
+            failed = False
+            for rs_path in args.receipt_signer:
+                try:
+                    verdict = renew_receipt_signer(ca, Path(rs_path), days=args.days)
+                except (ValueError, OSError) as exc:
+                    print(f"receipt-signer {rs_path}: error: {exc}", file=sys.stderr)
+                    failed = True
+                    continue
+                print(f"receipt-signer {rs_path}: {verdict}")
+            if failed:
+                return 1
         # A deferral repeats every run until someone fixes its cause; exit 2 so the timer
         # unit shows it, instead of staying green while the node's cert runs out.
         return 2 if any(o.startswith("deferred") for _, o in outcomes) else 0
-    if args.pki_action == "sign-node-csr":
+    if args.pki_action in ("sign-node-csr", "issue-receipt-signer"):
         # LOAD, never generate: a mistyped --dir must not mint a rogue CA and sign with it.
         from blastbox.host.pki import load_ca
         try:
@@ -1679,6 +1692,21 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         out = Path(args.out) if args.out else Path(args.csr).with_suffix(".crt")
         out.write_bytes(cert_pem)
         print(f"signed server cert ({args.days}d) -> {out}")
+        return 0
+    if args.pki_action == "issue-receipt-signer":
+        from blastbox.host.node_renew import _replace_file
+        try:
+            pem = ca.issue_receipt_signer(Path(args.pubkey).read_bytes(), cn=args.cn,
+                                          days=args.days)
+            out = Path(args.out)
+            _replace_file(out, pem)
+        except (ValueError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        from cryptography import x509 as _x509
+        rs_not_after = _x509.load_pem_x509_certificate(pem).not_valid_after_utc.isoformat()
+        print(f"receipt-signer cert -> {out}")
+        print(f"not_after: {rs_not_after}")
         return 0
     if args.pki_action == "issue-node":
         from blastbox.host.pki import NodeGrants
@@ -2465,6 +2493,14 @@ def build_parser() -> argparse.ArgumentParser:
              "stripped, so --out /tmp/toolz3.crt writes /tmp/toolz3.crt and .key rather "
              "than toolz3.crt.crt. Default: <pki-dir>/node-<node-id>.{crt,key} — this "
              "command ALWAYS writes a private key to disk, it never prints to stdout")
+    pk_rs = pks.add_parser(
+        "issue-receipt-signer",
+        help="mint a receipt-signer cert for a public key (the private key never reaches "
+             "the CA)")
+    pk_rs.add_argument("--pubkey", required=True, help="path to the signer's EC P-256 public key PEM")
+    pk_rs.add_argument("--cn", default="blastbox-receipt-signer")
+    pk_rs.add_argument("--days", type=int, default=7)
+    pk_rs.add_argument("--out", required=True, help="cert path to write (atomically)")
     pk_sc = pks.add_parser(
         "sign-node-csr",
         help="sign a node-generated CSR into a node cert (the key never leaves the node)")
@@ -2485,6 +2521,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="sign the CSRs nodes queued through POST /v1/nodes/renew, with the grants of "
              "each node's CURRENT cert (CA host only; run from a timer)")
     pk_rp.add_argument("--days", type=int, default=7)
+    pk_rp.add_argument(
+        "--receipt-signer", action="append", default=[], metavar="PATH",
+        help="a receipt-signer cert to renew in place when under half its lifetime "
+             "remains (repeatable)")
     pk_rp.add_argument(
         "--node-dir", action="append", default=[],
         help="an ingress host's PKI dir, reachable here (repeatable): drain its renew/ "

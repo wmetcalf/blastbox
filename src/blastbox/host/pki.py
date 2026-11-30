@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from blastbox.receipt_signer import OID_ARC, OID_NODE_AUTH
+from blastbox.receipt_signer import OID_ARC, OID_NODE_AUTH, OID_RECEIPT_SIGNER
 
 _CA_CN = "blastbox-worker-ca"
 
@@ -292,6 +292,38 @@ class CertAuthority:
         )
         return builder.sign(self._key, hashes.SHA256())
 
+    def issue_receipt_signer(self, public_key_pem: bytes, *,
+                             cn: str = "blastbox-receipt-signer", days: int = 7) -> bytes:
+        """A RECEIPT-SIGNER cert for a key the caller holds (the private key never reaches
+        the CA). EC P-256 only; the sole EKU is the critical :data:`OID_RECEIPT_SIGNER`, so
+        it is neither a node identity nor a transport cert, and it carries no node-info
+        extension. Returns PEM."""
+        try:
+            pub = serialization.load_pem_public_key(public_key_pem)
+        except Exception as exc:  # noqa: BLE001 - any parse failure is a refusal
+            raise ValueError("receipt-signer public key is not a readable PEM public key") from exc
+        if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(
+                pub.curve, ec.SECP256R1):
+            raise ValueError("receipt-signer key must be EC P-256")
+        if not 1 <= days <= MAX_NODE_CERT_DAYS:
+            raise ValueError(
+                f"receipt-signer cert lifetime must be 1..{MAX_NODE_CERT_DAYS} days, got {days}")
+        if not cn or len(cn) > 64:
+            raise ValueError("receipt-signer CN must be 1..64 characters")
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
+            .issuer_name(self._cert.subject)
+            .public_key(pub)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(_now() - datetime.timedelta(minutes=5))
+            .not_valid_after(_now() + datetime.timedelta(days=days))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([OID_RECEIPT_SIGNER]), critical=True)
+            .sign(self._key, hashes.SHA256())
+        )
+        return cert.public_bytes(serialization.Encoding.PEM)
+
     def issue_node(self, node_id: str, *, wg_pubkey: str | None = None,
                    grants: NodeGrants | None = None, days: int = 7) -> IssuedCert:
         """A NODE cert: identity + (optionally) its WireGuard public key + its grants.
@@ -474,6 +506,10 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
         eku_ext = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
     except x509.ExtensionNotFound:
         eku_ext = None
+    if eku_ext is not None and OID_RECEIPT_SIGNER in list(eku_ext.value):
+        raise ValueError(
+            "certificate carries the receipt-signer extended key usage — it is a receipt "
+            "signer, never a node identity")
     if eku_ext is None or OID_NODE_AUTH not in list(eku_ext.value):
         raise ValueError(
             "certificate does not carry the node extended key usage — it is a transport "
