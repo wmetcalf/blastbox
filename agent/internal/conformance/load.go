@@ -80,7 +80,7 @@ func Dumps(doc any) ([]byte, error) {
 	var out strings.Builder
 	for _, r := range buf.String() {
 		switch {
-		case r < 0x80:
+		case r < 0x7f: // ensure_ascii escapes DEL (0x7f) too: \u007f
 			out.WriteRune(r)
 		case r > 0xffff:
 			r -= 0x10000

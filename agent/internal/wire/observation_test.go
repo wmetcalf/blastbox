@@ -191,8 +191,10 @@ func TestObservationRefusesWhatTheVerifierWouldDrop(t *testing.T) {
 	}
 }
 
-// The Go-signed half of the observation vectors: written with -update-go-observation, checked
-// here and by scripts/gen_conformance.py --check (verify_observation must say "ok").
+// TestObservationSignatureVerifiesInPython checks the Go-signed half of the observation vectors
+// (written with -update-go-observation) on the Go side. The Python half is CI's
+// scripts/gen_conformance.py --check, which replays every entry through verify_observation and
+// requires verdict "ok".
 func TestObservationSignatureVerifiesInPython(t *testing.T) {
 	if *updateGoObservation {
 		writeGoObservations(t)

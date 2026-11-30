@@ -837,6 +837,9 @@ func (c *Client) PutResult(ctx context.Context, cl *Claim, tarPath string, meta 
 	if err != nil {
 		return Outcome{}, err
 	}
+	// Keep this ONE fd for the whole call: the observation's output_tar_sha256 is over the bytes
+	// read from it, and every send (including a re-send after a 401) streams the same fd.
+	// Reopening the path per send could upload bytes other than the ones the node signed.
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {

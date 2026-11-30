@@ -43,6 +43,8 @@ func (o Observation) check() error {
 	if o.Sandbox != "seatbelt" && o.Sandbox != "nsjail" {
 		return errors.New("wire: observation sandbox must be seatbelt or nsjail")
 	}
+	// A negative time (only possible when the server-clock correction pushes a near-zero time
+	// below 0) would be dropped as malformed by the verifier, so PutResult sends no observation.
 	if o.StartedAtMs < 0 || o.FinishedAtMs < 0 {
 		return errors.New("wire: observation times must be non-negative")
 	}
