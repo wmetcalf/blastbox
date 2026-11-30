@@ -109,7 +109,7 @@ func resultRecord(dir string) (string, wire.ResultMeta, bool) {
 	if err != nil || json.Unmarshal(raw, &rec) != nil {
 		return "", wire.ResultMeta{}, false
 	}
-	m := wire.ResultMeta{WorkerRuntime: rec.WorkerRuntime}
+	m := wire.ResultMeta{WorkerRuntime: rec.WorkerRuntime, InputSHA256: rec.InputSHA256}
 	if rec.StartedAtMs > 0 {
 		m.StartedAt = time.UnixMilli(rec.StartedAtMs)
 	}

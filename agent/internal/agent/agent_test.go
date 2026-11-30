@@ -6,7 +6,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -165,6 +168,46 @@ func TestRecoveryReplaysAnUnansweredUpload(t *testing.T) {
 	})
 	if u := e.in.update("ju"); u != nil {
 		t.Fatalf("a job whose result was delivered on replay was also failed: %v", u)
+	}
+}
+
+// A replayed upload signs the same observation binding from result.json; a result.json from an
+// older agent (no input hash) replays without one rather than with a binding the verifier drops.
+func TestRecoveryReplaySignsTheObservation(t *testing.T) {
+	e := fresh(t)
+	e.cfg.Claim = false
+	in := strings.Repeat("ab", 32)
+	// Real times: the server clock correction must not push them below zero.
+	ms := fmt.Sprintf(`"started_at_ms":%d,"finished_at_ms":%d`, time.Now().Add(-time.Minute).UnixMilli(), time.Now().UnixMilli())
+	for id, rec := range map[string]string{
+		"jo": `{"worker_runtime":"seatbelt",` + ms + `,"input_sha256":"` + in + `"}`,
+		"jl": `{"worker_runtime":"seatbelt",` + ms + `}`,
+	} {
+		d := jobDir(e, id, true, true)
+		os.WriteFile(filepath.Join(d, runner.ResultTarName), make([]byte, 1024), 0o600)
+		os.WriteFile(filepath.Join(d, runner.ResultMetaName), []byte(rec), 0o600)
+	}
+	h := newHarness(e)
+	h.start(t)
+	eventually(t, "replayed uploads", func() bool { return e.in.putCount("jo") == 1 && e.in.putCount("jl") == 1 })
+	e.in.mu.Lock()
+	obs, legacy := e.in.putObs["jo"], e.in.putObs["jl"]
+	e.in.mu.Unlock()
+	if legacy != "" {
+		t.Fatal("a result.json without the input hash replayed with an observation")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(obs, ".")[0])
+	if err != nil || obs == "" {
+		t.Fatalf("no observation on the replay: %v", err)
+	}
+	var doc map[string]any
+	json.Unmarshal(payload, &doc)
+	tar := sha256.Sum256(make([]byte, 1024))
+	for k, v := range map[string]any{"job_id": "jo", "claim_id": "cid-jo", "input_sha256": in,
+		"output_tar_sha256": hex.EncodeToString(tar[:]), "sandbox": "seatbelt"} {
+		if doc[k] != v {
+			t.Errorf("%s = %v, want %v", k, doc[k], v)
+		}
 	}
 }
 

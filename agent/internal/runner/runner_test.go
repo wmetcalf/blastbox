@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -60,6 +61,7 @@ type ingress struct {
 	inputGets int
 	puts      int
 	putTar    []byte
+	putObs    string           // the last PUT's x-blastbox-node-observation
 	updates   []map[string]any // POST /v1/nodes/jobs/<id> bodies
 	disps     int
 }
@@ -130,6 +132,7 @@ func (in *ingress) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "PUT" && r.URL.Path == jp+"/result":
 		in.puts++
 		in.putTar = body
+		in.putObs = r.Header.Get("x-blastbox-node-observation")
 		in.putTimes = append(in.putTimes, time.Now())
 		time.Sleep(in.putDelay)
 		status := in.putStatus
@@ -374,6 +377,43 @@ func TestRejectedReportIsNotKept(t *testing.T) {
 			t.Fatalf("HTTP %d: %+v kept", code, res)
 		}
 		f.wiped(t)
+	}
+}
+
+// The upload carries the node's signed observation, bound to the claim, the input the agent
+// fetched and verified, and the tar it sent; result.json keeps the input hash so a replay after
+// a restart can sign the same binding.
+func TestUploadCarriesNodeObservation(t *testing.T) {
+	f := setup(t, happyEngine)
+	f.in.putStatus = 503
+	res := f.run()
+	if !res.Keep || f.in.putObs == "" {
+		t.Fatalf("%+v: no observation header", res)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(f.in.putObs, ".")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		t.Fatal(err)
+	}
+	in := sha256.Sum256(f.in.input)
+	tar := sha256.Sum256(f.in.putTar)
+	for k, v := range map[string]any{"job_id": testJob, "claim_id": "claim-1", "node_id": "node-v2",
+		"input_sha256": hex.EncodeToString(in[:]), "output_tar_sha256": hex.EncodeToString(tar[:]),
+		"sandbox": "seatbelt", "worker_runtime": "seatbelt", "v": float64(2)} {
+		if doc[k] != v {
+			t.Errorf("%s = %v, want %v", k, doc[k], v)
+		}
+	}
+	if _, ok := doc["net"]; ok {
+		t.Error("the agent's observation carries a net block")
+	}
+	var rec ResultRecord
+	raw, _ := os.ReadFile(filepath.Join(f.state, "jobs", testJob, ResultMetaName))
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.InputSHA256 != hex.EncodeToString(in[:]) {
+		t.Fatalf("result.json %s: %v", raw, err)
 	}
 }
 

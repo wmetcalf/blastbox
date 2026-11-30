@@ -111,6 +111,10 @@ type ResultMeta struct {
 	WorkerRuntime string
 	StartedAt     time.Time
 	FinishedAt    time.Time
+	// InputSHA256 is the hash of the input the agent fetched and verified (FetchInput). With
+	// it, a seatbelt/nsjail WorkerRuntime and both times, the upload carries a signed node
+	// observation; without any of them it carries none.
+	InputSHA256 string
 }
 
 // Outcome is the control plane's answer to a result upload.
@@ -818,23 +822,47 @@ func (c *Client) PutResult(ctx context.Context, cl *Claim, tarPath string, meta 
 	if meta.WorkerRuntime != "" {
 		h["x-blastbox-worker-runtime"] = meta.WorkerRuntime
 	}
+	var startMs, finMs int64
 	if !meta.StartedAt.IsZero() {
-		h["x-blastbox-started-at-ms"] = strconv.FormatInt(c.toServer(meta.StartedAt).UnixMilli(), 10)
+		startMs = c.toServer(meta.StartedAt).UnixMilli()
+		h["x-blastbox-started-at-ms"] = strconv.FormatInt(startMs, 10)
 	}
 	if !meta.FinishedAt.IsZero() {
-		h["x-blastbox-finished-at-ms"] = strconv.FormatInt(c.toServer(meta.FinishedAt).UnixMilli(), 10)
+		finMs = c.toServer(meta.FinishedAt).UnixMilli()
+		h["x-blastbox-finished-at-ms"] = strconv.FormatInt(finMs, 10)
+	}
+	// One open file for the hash and every send (a 401 re-sends): the observation's
+	// output_tar_sha256 is over exactly the bytes uploaded.
+	f, err := os.Open(tarPath)
+	if err != nil {
+		return Outcome{}, err
+	}
+	// Keep this ONE fd for the whole call: the observation's output_tar_sha256 is over the bytes
+	// read from it, and every send (including a re-send after a 401) streams the same fd.
+	// Reopening the path per send could upload bytes other than the ones the node signed.
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return Outcome{}, errors.New("wire: result tar is not a regular file")
+	}
+	size := st.Size()
+	if meta.InputSHA256 != "" && !meta.StartedAt.IsZero() && !meta.FinishedAt.IsZero() {
+		tw := newSHA()
+		if _, err := io.Copy(tw, io.NewSectionReader(f, 0, size)); err != nil {
+			return Outcome{}, fmt.Errorf("wire: result tar: %w", err)
+		}
+		// An observation the verifier would drop is not sent: the upload never depends on it.
+		// Neither the header nor the key is ever logged or put in an error.
+		if obs, err := SignObservation(c.key, Observation{
+			JobID: cl.JobID, ClaimID: cl.ClaimID, NodeID: c.nodeID,
+			InputSHA256: meta.InputSHA256, OutputTarSHA256: tw.sum(), Sandbox: meta.WorkerRuntime,
+			StartedAtMs: startMs, FinishedAtMs: finMs,
+		}); err == nil {
+			h[ObservationHeader] = obs
+		}
 	}
 	open := func() (io.ReadCloser, int64, error) {
-		f, err := os.Open(tarPath)
-		if err != nil {
-			return nil, 0, err
-		}
-		st, err := f.Stat()
-		if err != nil || !st.Mode().IsRegular() {
-			f.Close()
-			return nil, 0, errors.New("wire: result tar is not a regular file")
-		}
-		return f, st.Size(), nil
+		return io.NopCloser(io.NewSectionReader(f, 0, size)), size, nil
 	}
 	r, err := c.authed(ctx, reqSpec{method: "PUT", path: p, headers: h, body: open,
 		ctype: "application/x-tar", timeout: streamTimeout, held: true})

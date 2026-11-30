@@ -69,6 +69,9 @@ type ResultRecord struct {
 	WorkerRuntime string `json:"worker_runtime"`
 	StartedAtMs   int64  `json:"started_at_ms"`
 	FinishedAtMs  int64  `json:"finished_at_ms"`
+	// InputSHA256 lets a replayed upload sign the same node observation. Absent in records
+	// from older agents: their replay carries no observation.
+	InputSHA256 string `json:"input_sha256,omitempty"`
 }
 
 // Blastbox's default output caps, used when a claim carries none.
@@ -147,6 +150,7 @@ type job struct {
 	scr    string
 	start  time.Time
 	inPath string
+	inSHA  string              // the input's sha256 as FetchInput verified it (the observation binds it)
 	ident  sandbox.RunIdentity // seatbelt: names the run's processes for the sweep and the watchdog
 	// nprocDone releases this run's share of the seatbelt NPROC ceiling (nil = none held).
 	nprocDone func()
@@ -235,7 +239,7 @@ func (r *Runner) Run(ctx context.Context, cl *wire.Client, eng config.Engine, c 
 	if err != nil {
 		return j.release(ctx, "argv template: "+err.Error())
 	}
-	if _, err := cl.FetchInput(ctx, c, j.inPath); err != nil {
+	if j.inSHA, err = cl.FetchInput(ctx, c, j.inPath); err != nil {
 		return j.releaseOrLost(ctx, "input: "+err.Error(), err)
 	}
 
@@ -1156,10 +1160,13 @@ func pendingFail(recorded bool, why string) string {
 func (j *job) upload(ctx context.Context, tarPath string, kind sandbox.Kind) Result {
 	rc, cancel := j.r.UploadContext(ctx)
 	defer cancel()
-	meta := wire.ResultMeta{WorkerRuntime: string(kind), StartedAt: j.start, FinishedAt: time.Now()}
+	meta := wire.ResultMeta{WorkerRuntime: string(kind), StartedAt: j.start, FinishedAt: time.Now(),
+		InputSHA256: j.inSHA}
 	// Recorded first: if the upload goes unanswered (or the agent dies), recovery replays the
 	// same idempotent PUT rather than failing a job whose result exists.
-	rec, _ := json.Marshal(ResultRecord{meta.WorkerRuntime, meta.StartedAt.UnixMilli(), meta.FinishedAt.UnixMilli()})
+	rec, _ := json.Marshal(ResultRecord{WorkerRuntime: meta.WorkerRuntime,
+		StartedAtMs: meta.StartedAt.UnixMilli(), FinishedAtMs: meta.FinishedAt.UnixMilli(),
+		InputSHA256: meta.InputSHA256})
 	if err := atomicWrite(filepath.Join(j.dir, ResultMetaName), rec); err != nil {
 		return j.fail(ctx, "result record: "+err.Error())
 	}

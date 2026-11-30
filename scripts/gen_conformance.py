@@ -1715,6 +1715,56 @@ def gen_transcript_lease_and_observation() -> list[dict[str, Any]]:
         return t.steps
 
 
+#: Committed once, written by the Go agent (``go test ./internal/wire -run
+#: TestObservationSignatureVerifiesInPython -update-go-observation``): observations the agent
+#: signed with the committed node key. ``--check`` replays each through ``verify_observation``.
+OBS_GO_SIGNED = "node_observation_go_signed.json"
+#: The agent runs offline under a native sandbox: its doc names one of these, the same for
+#: ``sandbox`` and ``worker_runtime``, and carries no ``net`` block.
+OBS_GO_SANDBOXES = ("nsjail", "seatbelt")
+
+
+def verify_go_signed_observations(out: Path) -> list[str]:
+    """Every Go-signed observation must verify (verdict ``ok``) against its committed cert and
+    bound run, and both sandboxes must be covered."""
+    try:
+        doc = json.loads((out / OBS_GO_SIGNED).read_text())
+    except (OSError, ValueError) as exc:
+        return [f"{OBS_GO_SIGNED} unreadable (the Go agent writes it): {exc}"]
+    if not isinstance(doc, dict) or set(doc) != {"cert", "go_signed"} \
+            or not isinstance(doc["go_signed"], list) or not doc["go_signed"]:
+        return [f"{OBS_GO_SIGNED}: must be exactly {{cert, go_signed}} with entries"]
+    try:
+        cert = (out / "node_certs" / doc["cert"]).read_bytes()
+    except (OSError, TypeError) as exc:
+        return [f"{OBS_GO_SIGNED}: cert unreadable: {exc}"]
+    problems: list[str] = []
+    seen: set[str] = set()
+    for i, e in enumerate(doc["go_signed"]):
+        try:
+            hdr, bound = e["header"], e["bound"]
+            if set(e) != {"header", "bound"} or set(bound) != set(node_observation.BOUND_FIELDS):
+                raise KeyError("fields")
+            got = node_observation.verify_observation(hdr, cert, **bound)
+        except (KeyError, TypeError, AttributeError) as exc:
+            problems.append(f"{OBS_GO_SIGNED}: go_signed[{i}] malformed ({exc!r})")
+            continue
+        if not isinstance(got, node_observation.VerifiedObservation):
+            problems.append(f"{OBS_GO_SIGNED}: go_signed[{i}] verdict {got.reason}, want ok")
+            continue
+        sandbox = got.doc.get("sandbox")
+        if sandbox not in OBS_GO_SANDBOXES or got.doc.get("worker_runtime") != sandbox \
+                or "net" in got.doc:
+            problems.append(f"{OBS_GO_SIGNED}: go_signed[{i}] is not an agent doc "
+                            "(sandbox = worker_runtime in nsjail|seatbelt, no net)")
+            continue
+        seen.add(sandbox)
+    if not problems and seen != set(OBS_GO_SANDBOXES):
+        problems.append(f"{OBS_GO_SIGNED}: go_signed covers {sorted(seen)}, "
+                        f"want {list(OBS_GO_SANDBOXES)}")
+    return problems
+
+
 def generate_v2(out: Path) -> dict[str, bytes]:
     """The files v2 adds to v1 (the committed-once certs are read from ``out``)."""
     files: dict[str, bytes] = {
@@ -1886,6 +1936,8 @@ def write_all(out: Path = OUT, *, regen_certs: bool = False, regen_signed: bool 
     add_ecdsa_negative(cross)
     write_result_tars(out)
     problems = verify_committed_once(out)
+    if version == "v2" and (out / OBS_GO_SIGNED).exists():
+        problems += verify_go_signed_observations(out)
     if problems:
         raise SystemExit("committed-once artifacts do not verify:\n  " + "\n  ".join(problems))
     _write(out, "SHA256SUMS", sha256sums(out))
@@ -1911,6 +1963,8 @@ def check(out: Path = OUT) -> list[str]:
         elif path.read_bytes() != data:
             problems.append(f"drift: {rel} differs from the Python reference")
     problems += verify_committed_once(out)
+    if version == "v2":
+        problems += verify_go_signed_observations(out)
     sums = out / "SHA256SUMS"
     if not sums.is_file():
         problems.append("missing: SHA256SUMS")
@@ -2008,6 +2062,11 @@ README_V2 = README.replace(
     "`POST /v1/nodes/heartbeat` for a `case` (`session`, optional pinned `created_at`, `request` with "
     "`<CLAIM_ID>`/`<RECEIPT>` standing for the live claim); `body.server_time` is `<SERVER_TIME>` | "
     "`register_node_claim_routes` (`heartbeat`, `_extend_lease`) |\n"
+    "| `node_observation_go_signed.json` (NEW) | committed once by the Go agent "
+    "(`-update-go-observation`): `go_signed` observations it signed with `cert`'s key, each "
+    "`{header, bound}`; `sandbox` = `worker_runtime` in `nsjail` or `seatbelt`, no `net`. `--check` "
+    "requires every one to verify `ok` and both sandboxes to be present | "
+    "`node_observation.verify_observation` |\n"
     "| `transcripts/lease_and_observation.json` (NEW) | claim, heartbeat with a lease, input, and "
     "a result upload carrying `x-blastbox-node-observation` (202) | the real routes |\n"
     "| `SHA256SUMS` | hash of every other file | |").replace(
