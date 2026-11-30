@@ -290,10 +290,7 @@ def _read_capped(path: Path, limit: int, *, dir_fd: int | None = None) -> bytes:
 def _intersect(a: NodeGrants | None, b: NodeGrants) -> NodeGrants:
     if a is None:
         return b
-    return NodeGrants(engines=tuple(sorted(set(a.engines) & set(b.engines))),
-                      tiers=tuple(sorted(set(a.tiers) & set(b.tiers))),
-                      credentials=a.credentials and b.credentials,
-                      runtimes=tuple(sorted(set(a.runtimes) & set(b.runtimes))))
+    return a.intersect(b)
 
 
 @dataclasses.dataclass

@@ -1735,13 +1735,13 @@ def _pki_cmd(args: argparse.Namespace) -> int:
               f"same --node-id (and the same --wg-pubkey, if it has one); a node on the "
               f"overlay then needs `egress peer-add --cert {crt}`; at "
               f"{args.days}d it is a recurring step, not a one-off enrolment.")
-        if not grants.engines and not grants.tiers:
+        if not grants.engines and not grants.tiers and not grants.runtimes:
             # Fail-closed defaults are correct but silently useless; say so once here
             # rather than let an operator debug an idle node.
-            print("  NOTE: no --engine/--tier granted, so this node is authorised for "
+            print("  NOTE: no --engine/--tier/--runtime granted, so this node is authorised for "
                   "nothing. Reissue with grants when you want it to take work.")
         print(f"  grants: engines={list(grants.engines)} tiers={list(grants.tiers)} "
-              f"credentials={grants.credentials}")
+              f"runtimes={list(grants.runtimes)} credentials={grants.credentials}")
         return 0
     if args.pki_action == "sign-node-csr":
         from cryptography import x509 as _x509
@@ -1781,7 +1781,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         print(f"node cert for {args.node_id} -> {out}")
         print(f"  not_after: {not_after.isoformat()}")
         print(f"  grants: engines={list(grants.engines)} tiers={list(grants.tiers)} "
-              f"credentials={grants.credentials}")
+              f"runtimes={list(grants.runtimes)} credentials={grants.credentials}")
         return 0
     if args.pki_action == "show-node":
         from blastbox.host.pki import node_identity
@@ -1794,6 +1794,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             "node_id": ident.node_id, "wg_pubkey": ident.wg_pubkey,
             "info_version": ident.info_version,
             "engines": list(ident.grants.engines), "tiers": list(ident.grants.tiers),
+            "runtimes": list(ident.grants.runtimes),
             "credentials": ident.grants.credentials,
             "not_after": ident.not_after.isoformat(), "expired": ident.expired,
         }, indent=2))
@@ -1848,6 +1849,7 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             status["node_id"] = gate.node_id
             status["engines"] = list(value.engines)
             status["tiers"] = list(value.tiers)
+            status["runtimes"] = list(value.runtimes)
             status["credentials"] = value.credentials
             # What this node would do with the COMMONEST job, which is the thing the
             # grant list does not make obvious: a sealed job needs no tier at all.
@@ -2488,7 +2490,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="netpolicy tier this node may be assigned (repeatable)")
     pk_node.add_argument("--runtime", action="append", default=[],
                          help="execution runtime (target_tier) this node may claim "
-                              "pinned jobs for (repeatable; default none)")
+                              "pinned jobs for (repeatable; default none). Upgrade nodes "
+                              "before issuing runtime grants: older binaries refuse v3")
     pk_node.add_argument("--credentials", action="store_true",
                          help="this node may hold provider credentials (a local VPN/proxy "
                               "sidecar). Leave OFF for a global-mode worker node.")
@@ -2519,8 +2522,9 @@ def build_parser() -> argparse.ArgumentParser:
     pk_sc.add_argument("--tier", action="append", default=[],
                        help="netpolicy tier this node may be assigned (repeatable)")
     pk_sc.add_argument("--runtime", action="append", default=[],
-                         help="execution runtime (target_tier) this node may claim "
-                              "pinned jobs for (repeatable; default none)")
+                       help="execution runtime (target_tier) this node may claim pinned "
+                            "jobs for (repeatable; default none). Upgrade nodes before "
+                            "issuing runtime grants: older binaries refuse v3 certs")
     pk_sc.add_argument("--credentials", action="store_true",
                        help="this node may hold provider credentials")
     pk_sc.add_argument("--days", type=int, default=7)

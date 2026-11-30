@@ -113,3 +113,51 @@ def test_grants_fingerprint_changes_with_runtimes():
     b = node_claim._grants_fingerprint(NodeGrants(engines=("clamav",), runtimes=("cold",)))
     c = node_claim._grants_fingerprint(NodeGrants(engines=("clamav",), runtimes=("gvisor",)))
     assert len({a, b, c}) == 3
+
+
+@pytest.mark.parametrize("bad", [["kvm"], "cold", [1], [["cold"]], [], ["cold", "cold"]])
+def test_v3_malformed_runtimes_refused(ca, bad):
+    with pytest.raises(ValueError, match="runtimes"):
+        _ident(ca, _forged(ca, _info(v=3, runtimes=bad)))
+
+
+def test_v3_missing_runtimes_refused(ca):
+    with pytest.raises(ValueError, match="runtimes"):
+        _ident(ca, _forged(ca, _info(v=3)))
+
+
+@pytest.mark.parametrize("v,kw", [(1, {"wg": WG}), (2, {})])
+def test_v1_v2_stray_runtimes_ignored(ca, v, kw):
+    pem = _forged(ca, _info(v=v, runtimes=["cold"], **kw))
+    assert _ident(ca, pem).grants.runtimes == ()
+
+
+def test_intersect_covers_every_field():
+    a = NodeGrants(engines=("a", "b"), tiers=("x", "y"), credentials=True,
+                   runtimes=("cold", "gvisor"))
+    b = NodeGrants(engines=("b", "c"), tiers=("y",), credentials=True,
+                   runtimes=("gvisor", "nsjail"))
+    assert a.intersect(b) == NodeGrants(engines=("b",), tiers=("y",), credentials=True,
+                                        runtimes=("gvisor",))
+    assert a.intersect(NodeGrants()).credentials is False
+
+
+def test_liveness_merge_keeps_runtimes(tmp_path):
+    from blastbox.host import node_liveness
+    d = tmp_path / "pki"
+    ca = pki.ensure_ca(d)
+    for name, rts in (("a.crt", ("cold", "gvisor")), ("b.crt", ("gvisor", "nsjail"))):
+        (d / name).write_bytes(ca.sign_node_csr(
+            make_csr("n1")[0], node_id="n1", days=1,
+            grants=NodeGrants(engines=("clamav",), runtimes=rts)))
+    assert node_liveness.enrolled_nodes(d)["n1"].grants.runtimes == ("gvisor",)
+
+
+def test_cli_prints_runtimes(ca, tmp_path, capsys):
+    from blastbox.host import cli
+    pem = ca.sign_node_csr(make_csr("n1")[0], node_id="n1", days=1,
+                           grants=NodeGrants(engines=("clamav",), runtimes=("cold",)))
+    f = tmp_path / "n1.crt"
+    f.write_bytes(pem)
+    cli.main(["pki", "--dir", str(tmp_path / "pki"), "show-node", "--cert", str(f)])
+    assert json.loads(capsys.readouterr().out)["runtimes"] == ["cold"]

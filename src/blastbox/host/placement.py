@@ -185,12 +185,7 @@ def fleet_grants(
             # TWO verifiable certificates for one node id, disagreeing about what it may do.
             # Take the INTERSECTION rather than the first or the last: the filesystem order of
             # two files is not an authorisation decision, and during a re-issue both exist.
-            merged = NodeGrants(
-                engines=tuple(sorted(set(prior.engines) & set(ident.grants.engines))),
-                tiers=tuple(sorted(set(prior.tiers) & set(ident.grants.tiers))),
-                credentials=prior.credentials and ident.grants.credentials,
-                runtimes=tuple(sorted(set(prior.runtimes) & set(ident.grants.runtimes))),
-            )
+            merged = prior.intersect(ident.grants)
             if log:
                 log("placement_fleet_grants_conflict node_id=%s note=two verifiable certs "
                     "disagree; taking the intersection", ident.node_id)

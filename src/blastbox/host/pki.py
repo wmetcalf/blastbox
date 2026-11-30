@@ -113,6 +113,15 @@ class NodeGrants:
     def allows_runtime(self, rt: str) -> bool:
         return rt in self.runtimes
 
+    def intersect(self, other: "NodeGrants") -> "NodeGrants":
+        """What BOTH grant sets permit. Never widens; every field is covered."""
+        return NodeGrants(
+            engines=tuple(sorted(set(self.engines) & set(other.engines))),
+            tiers=tuple(sorted(set(self.tiers) & set(other.tiers))),
+            credentials=self.credentials and other.credentials,
+            runtimes=tuple(sorted(set(self.runtimes) & set(other.runtimes))),
+        )
+
     def allows_engine(self, engine: str) -> bool:
         return engine in self.engines
 
@@ -569,6 +578,16 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
         wg = str(info.get("wg", ""))
         if not _is_wg_key(wg):
             raise ValueError("node-info extension carries no valid WireGuard public key")
+    runtimes: tuple[str, ...] = ()
+    if version == 3:
+        raw_rt = info.get("runtimes")
+        if (not isinstance(raw_rt, list) or not raw_rt
+                or not all(isinstance(r, str) and r in RUNTIME_GRANT_NAMES for r in raw_rt)
+                or len(set(raw_rt)) != len(raw_rt)):
+            raise ValueError(
+                "node-info v3 runtimes must be a non-empty list of distinct valid "
+                f"runtime names, got {raw_rt!r}")
+        runtimes = tuple(raw_rt)
     return NodeIdentity(
         node_id=node_id, wg_pubkey=wg, info_version=version,
         not_after=not_after, not_before=not_before,
@@ -576,7 +595,7 @@ def node_identity(ca: "CertAuthority | TrustAnchor", cert_pem: bytes,
             engines=tuple(info.get("engines") or ()),
             tiers=tuple(info.get("tiers") or ()),
             credentials=bool(info.get("credentials", False)),
-            runtimes=tuple(info.get("runtimes") or ()) if version == 3 else (),
+            runtimes=runtimes,
         ),
     )
 

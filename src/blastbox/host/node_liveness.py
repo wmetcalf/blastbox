@@ -477,11 +477,7 @@ def enrolled_nodes(pki_dir: "Path | str", *, now: float | None = None) -> "dict[
             out[ident.node_id] = ident
             continue
         if prior is not None:
-            from blastbox.host.pki import NodeGrants
-            grants = NodeGrants(
-                engines=tuple(sorted(set(prior.grants.engines) & set(ident.grants.engines))),
-                tiers=tuple(sorted(set(prior.grants.tiers) & set(ident.grants.tiers))),
-                credentials=prior.grants.credentials and ident.grants.credentials)
+            grants = prior.grants.intersect(ident.grants)
             ident = replace(ident, grants=grants,
                             not_after=max(prior.not_after, ident.not_after),
                             not_before=min(prior.not_before, ident.not_before))
