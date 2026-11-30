@@ -161,3 +161,9 @@ def test_cli_prints_runtimes(ca, tmp_path, capsys):
     f.write_bytes(pem)
     cli.main(["pki", "--dir", str(tmp_path / "pki"), "show-node", "--cert", str(f)])
     assert json.loads(capsys.readouterr().out)["runtimes"] == ["cold"]
+
+
+def test_duplicate_runtime_refused_at_issue(ca):
+    with pytest.raises(ValueError, match="duplicate"):
+        ca.sign_node_csr(make_csr("n1")[0], node_id="n1", days=1,
+                         grants=NodeGrants(runtimes=("cold", "cold")))

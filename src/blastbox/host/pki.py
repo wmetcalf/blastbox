@@ -298,6 +298,8 @@ class CertAuthority:
                     "wg_pubkey is not a 32-byte base64 WireGuard public key")
             wg_pubkey = wg_pubkey.strip()
         grants = grants or NodeGrants()
+        if len(set(grants.runtimes)) != len(grants.runtimes):
+            raise ValueError(f"duplicate runtime grant(s) in {list(grants.runtimes)}")
         bad = sorted(set(grants.runtimes) - set(RUNTIME_GRANT_NAMES))
         if bad:
             raise ValueError(
