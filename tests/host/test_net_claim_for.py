@@ -1,17 +1,23 @@
 """Dispatcher._net_claim_for: the one place a run's signed network claim is built (warm + cold)."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+
+import pytest
 
 
 from blastbox.host.dispatch import Dispatcher
 from blastbox.host.netpolicy import NONE, Personality
-from blastbox.host.netwire import EGRESS_PORTS_LABEL
+from blastbox.host.netwire import (
+    EGRESS_PORTS_LABEL,
+    FILTER_REPORT_CAPABILITY,
+    FILTER_REPORT_NAME,
+)
 
 _EMPTY = {"egress_ports": [], "block_internal": False}
 _DIRECT = Personality(name="direct", exit_driver="direct")
 _SOCKS = Personality(name="s", exit_driver="socks5")
-_WG = Personality(name="wg", exit_driver="wireguard")
 
 
 def _stub(bridge_internal: bool = True):
@@ -46,8 +52,48 @@ def test_warm_networked_no_exit_reported():
     assert _claim("warm", _DIRECT) == {}
 
 
-def test_warm_wireguard():
-    assert _claim("warm", _WG, net_evidence={"exit": "wireguard"}) == {}
+@pytest.mark.parametrize("driver", ["openvpn", "wireguard"])
+def test_warm_vpn_unverified(driver):
+    p = Personality(name="v", exit_driver=driver)
+    assert _claim("warm", p, net_evidence={"exit": driver}) == {}
+
+
+def test_warm_evidence_present_but_net_up_record_none():
+    out = _claim("warm", _DIRECT, net_evidence={"exit": "direct"})
+    assert "net_up" in out and out["net_up"] is None
+    assert out["net_exit"] == "direct"
+
+
+def _write_report(job_root, nonce):
+    d = job_root / "job-1" / "netd"
+    d.mkdir(parents=True)
+    f = d / FILTER_REPORT_NAME
+    f.write_text(json.dumps({"v": 1, "nonce": nonce, "capabilities": [FILTER_REPORT_CAPABILITY]}))
+    f.chmod(0o644)
+
+
+def _filtered(tmp_path, nonce):
+    d = _stub()
+    d._job_root = tmp_path
+    job = SimpleNamespace(job_id="job-1")
+    return Dispatcher._net_claim_for(
+        d, job, path="cold", personality=_SOCKS, network_args=["--network", "br-x"],
+        worker_labels={EGRESS_PORTS_LABEL: "443"}, filter_report_nonce=nonce)
+
+
+def test_cold_filtered_with_matching_report(tmp_path):
+    _write_report(tmp_path, "nonce1")
+    out = _filtered(tmp_path, "nonce1")
+    assert out["net_filters"] == {"egress_ports": [443], "block_internal": False}
+
+
+def test_cold_filtered_nonce_given_but_no_report(tmp_path):
+    assert "net_filters" not in _filtered(tmp_path, "nonce1")
+
+
+def test_cold_requires_network_args():
+    with pytest.raises(TypeError):
+        _claim("cold", NONE)
 
 
 def test_cold_network_none_drop():

@@ -96,6 +96,7 @@ from blastbox.worker.warm import HostWarmControl, WarmJobSpec
 if TYPE_CHECKING:
     from blastbox.host.concurrency_gate import DynamicConcurrencyGate
     from blastbox.host.pool import Slot, WarmPool
+    from blastbox.host.netpolicy import Personality
 
 
 
@@ -3595,7 +3596,7 @@ class Dispatcher:
         return "ok", net_id
 
     def _net_claim_for(
-        self, job: Job, *, path: Literal["warm", "cold"], personality,
+        self, job: Job, *, path: Literal["warm", "cold"], personality: Personality,
         net_evidence: "Mapping[str, Any] | None" = None,
         network_args: "list[str] | None" = None, gateway_health: Any = None,
         worker_labels: "Mapping[str, str] | None" = None,
@@ -3628,7 +3629,8 @@ class Dispatcher:
                 claim["net_up"] = _attest.net_up_record(net_evidence)
             return claim
         from blastbox.host.netwire import egress_filter_from_inspect, read_filter_report
-        assert network_args is not None
+        if network_args is None:
+            raise TypeError("_net_claim_for(path='cold') requires network_args")
         net_claim = self._verified_net_claim(personality, network_args, gateway_health)
         if "net_policy_effective" in net_claim:
             # The filters ENFORCED: what this run's labels told netd, read back with
