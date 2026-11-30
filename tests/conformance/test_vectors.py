@@ -429,13 +429,69 @@ def test_v2_check_clean():
 
 
 def test_v1_untouched():
-    """The Go agent consumes v1 byte for byte: its SHA256SUMS must equal origin/main's."""
-    try:
-        base = subprocess.run(["git", "show", "origin/main:conformance/v1/SHA256SUMS"],
-                              cwd=ROOT, capture_output=True, check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        pytest.skip("origin/main is not available in this checkout")
-    assert (VECTORS / "SHA256SUMS").read_bytes() == base
+    """The Go agent consumes v1 byte for byte. Pinned manifest captured from origin/main
+    (no git access needed): the exact path set and every sha256, so a stray, missing or edited
+    file is caught."""
+    pinned = json.loads((Path(__file__).parent / "v1_manifest.json").read_text())
+    have = {str(p.relative_to(VECTORS)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in VECTORS.rglob("*") if p.is_file()}
+    assert have == pinned
+
+
+def test_cryptography_floor_is_43_in_dev_and_host():
+    import re
+    import tomllib
+
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"]
+    for name in ("dev", "host"):
+        reqs = [r for r in extras[name] if r.startswith("cryptography")]
+        assert reqs, name
+        assert all(int(re.search(r">=(\d+)", r).group(1)) >= 43 for r in reqs), (name, reqs)
+
+
+def test_generator_refuses_old_cryptography(monkeypatch):
+    monkeypatch.setattr(gen.cryptography, "__version__", "42.0.8")
+    with pytest.raises(SystemExit) as exc:
+        gen.main(["--check"])
+    assert "cryptography>=43" in str(exc.value)
+
+
+def test_write_result_tar_refuses_symlinked_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "f").write_bytes(b"x")
+    (tmp_path / "alias").symlink_to(real, target_is_directory=True)
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tmp_path / "alias", io.BytesIO())
+
+
+def test_write_result_tar_refuses_dir_swapped_for_symlink_after_scan(tmp_path, monkeypatch):
+    import os
+
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "f").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_bytes(b"SECRET-outside")
+    real_listdir = os.listdir
+    calls = []
+
+    def listdir(path="."):
+        names = real_listdir(path)
+        calls.append(path)
+        if len(calls) == 2:                      # root listed, then sub: the scan is done
+            os.rename(tree / "sub", tmp_path / "sub-moved")
+            (tree / "sub").symlink_to(outside, target_is_directory=True)
+        return names
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    out = io.BytesIO()
+    with pytest.raises(NodeTarRefused):
+        write_result_tar(tree, out)
+    assert len(calls) >= 2, "the swap hook never fired"
+    assert b"SECRET-outside" not in out.getvalue()
 
 
 def test_v2_holds_every_v1_file():

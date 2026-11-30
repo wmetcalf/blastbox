@@ -12,7 +12,7 @@
     "server_time": "<SERVER_TIME>"
   },
   "case": {
-    "created_ago_s": 25200,
+    "created_at": 1.0,
     "request": {
       "leases": [
         {

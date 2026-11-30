@@ -29,30 +29,58 @@ class NodeTarRefused(ValueError):
     """The tree cannot be written as a node result tar; the job must fail, not upload."""
 
 
-def _entries(root: Path) -> list[str]:
-    """Relative POSIX paths of every file under ``root``; symlinks and specials refuse."""
-    found: list[str] = []
-    stack = [""]
-    while stack:
-        rel_dir = stack.pop()
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open(name: str, flags: int, dir_fd: int | None = None) -> int:
+    """open(2) one path component, never following a symlink; any failure is a refusal."""
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:       # ELOOP (symlink), ENOTDIR (swapped), ENOENT, ...
+        raise NodeTarRefused(f"cannot open {name!r} without following symlinks: {exc}") from exc
+
+
+def _scan(dir_fd: int, prefix: str, found: list[str]) -> None:
+    """Collect relative POSIX paths of regular files below ``dir_fd``. Every descent is an
+    ``O_NOFOLLOW|O_DIRECTORY`` open relative to the parent fd, so no path is re-resolved."""
+    for name in os.listdir(dir_fd):
+        rel = f"{prefix}/{name}" if prefix else name
+        if not rel.isascii():
+            raise NodeTarRefused(f"path is not ASCII: {rel!r}")
         try:
-            with os.scandir(root / rel_dir if rel_dir else root) as it:
-                children = sorted(it, key=lambda e: e.name.encode("utf-8", "surrogateescape"))
+            mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
         except OSError as exc:
-            raise NodeTarRefused(f"cannot read {rel_dir or '.'}: {exc}") from exc
-        for e in children:
-            rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
-            if not rel.isascii():
-                raise NodeTarRefused(f"path is not ASCII: {rel!r}")
-            if e.is_symlink():
-                raise NodeTarRefused(f"symlink in result tree: {rel}")
-            if e.is_dir(follow_symlinks=False):
-                stack.append(rel)
-            elif e.is_file(follow_symlinks=False):
-                found.append(rel)
-            else:
-                raise NodeTarRefused(f"not a regular file: {rel}")
-    return found
+            raise NodeTarRefused(f"cannot stat {rel}: {exc}") from exc
+        if stat.S_ISLNK(mode):
+            raise NodeTarRefused(f"symlink in result tree: {rel}")
+        if stat.S_ISDIR(mode):
+            child = _open(name, _DIR_FLAGS, dir_fd)
+            try:
+                _scan(child, rel, found)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(mode):
+            found.append(rel)
+        else:
+            raise NodeTarRefused(f"not a regular file: {rel}")
+
+
+def _open_file(root_fd: int, rel: str) -> int:
+    """Open ``rel`` component by component from ``root_fd``, ``O_NOFOLLOW`` at every step: a
+    directory swapped for a symlink after the scan is refused, never followed."""
+    *dirs, leaf = rel.split("/")
+    cur, own = root_fd, False
+    try:
+        for part in dirs:
+            nxt = _open(part, _DIR_FLAGS, cur)
+            if own:
+                os.close(cur)
+            cur, own = nxt, True
+        return _open(leaf, _FILE_FLAGS, cur)
+    finally:
+        if own:
+            os.close(cur)
 
 
 def _header(name: str, size: int) -> bytes:
@@ -72,32 +100,36 @@ def _header(name: str, size: int) -> bytes:
 
 
 def write_result_tar(tree: Path, out: BinaryIO) -> str:
-    """Write ``tree`` to ``out`` as a result tar and return the sha256 hex of the bytes written."""
-    root = Path(tree)
+    """Write ``tree`` to ``out`` as a result tar and return the sha256 hex of the bytes written.
+
+    The root is opened ``O_DIRECTORY|O_NOFOLLOW`` (a symlinked root is refused) and everything
+    below it is reached through directory fds, so nothing outside the tree can be archived.
+    """
     digest = hashlib.sha256()
 
     def emit(data: bytes) -> None:
         out.write(data)
         digest.update(data)
 
-    for rel in sorted(_entries(root), key=lambda s: s.encode("ascii")):
-        # O_NOFOLLOW: a file swapped for a symlink after the scan is refused, not followed.
-        try:
-            fd = os.open(root / rel, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-        except OSError as exc:
-            raise NodeTarRefused(f"cannot open {rel}: {exc}") from exc
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise NodeTarRefused(f"not a regular file: {rel}")
-            emit(_header(rel, st.st_size))
-            left = st.st_size
-            while left:
-                chunk = f.read(min(_CHUNK, left))
-                if not chunk:
-                    raise NodeTarRefused(f"{rel} shrank while being archived")
-                emit(chunk)
-                left -= len(chunk)
-            emit(b"\0" * (-st.st_size % _BLOCK))
-    emit(b"\0" * (2 * _BLOCK))
+    root_fd = _open(os.fspath(tree), _DIR_FLAGS)
+    try:
+        found: list[str] = []
+        _scan(root_fd, "", found)
+        for rel in sorted(found, key=lambda s: s.encode("ascii")):
+            with os.fdopen(_open_file(root_fd, rel), "rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise NodeTarRefused(f"not a regular file: {rel}")
+                emit(_header(rel, st.st_size))
+                left = st.st_size
+                while left:
+                    chunk = f.read(min(_CHUNK, left))
+                    if not chunk:
+                        raise NodeTarRefused(f"{rel} shrank while being archived")
+                    emit(chunk)
+                    left -= len(chunk)
+                emit(b"\0" * (-st.st_size % _BLOCK))
+        emit(b"\0" * (2 * _BLOCK))
+    finally:
+        os.close(root_fd)
     return digest.hexdigest()

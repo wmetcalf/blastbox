@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import cryptography
 import datetime
 import gzip
 import hashlib
@@ -1430,10 +1431,7 @@ def _b64u(data: bytes) -> str:
 def _det_sign(key: ec.EllipticCurvePrivateKey, data: bytes) -> bytes:
     """RFC 6979 deterministic ECDSA-P256-SHA256 (DER), so the vector is a pure function of the
     committed test key. Verification is unaffected: any implementation verifies it."""
-    try:
-        return key.sign(data, ec.ECDSA(hashes.SHA256(), deterministic_signing=True))
-    except TypeError as exc:                 # cryptography < 43
-        raise SystemExit("gen_conformance: v2 needs cryptography>=43 (deterministic ECDSA)") from exc
+    return key.sign(data, ec.ECDSA(hashes.SHA256(), deterministic_signing=True))
 
 
 OBS_NODE_CERT = "v2_without_wg"             # the committed node cert + key the observation uses
@@ -1610,6 +1608,8 @@ def add_v2_node_certs(certs: Path) -> bool:
 
 # ---- heartbeat leases: the real POST /v1/nodes/heartbeat -------------------------------
 HB_PATH = "/v1/nodes/heartbeat"
+HB_CREATED_FUTURE = 4102444800.0            # 2100-01-01: the lease cap is never reached
+HB_CREATED_LONG_AGO = 1.0                   # 1970: always past the lease cap
 
 
 def _lease(job_id: str = "job-1", claim_id: str = "<CLAIM_ID>",
@@ -1619,7 +1619,7 @@ def _lease(job_id: str = "job-1", claim_id: str = "<CLAIM_ID>",
 
 def heartbeat_cases() -> dict[str, tuple[str, dict[str, Any]]]:
     """name -> (description, case). ``case`` is what ``run_heartbeat_case`` replays:
-    ``session`` (send the node session), ``created_ago_s`` (age the job's ``created_at``) and
+    ``session`` (send the node session), ``created_at`` (the job's pinned ``created_at``) and
     ``request`` (the JSON body; ``<CLAIM_ID>`` / ``<RECEIPT>`` stand for the live claim)."""
     return {
         "extended": ("a lease for the claim this node holds is extended",
@@ -1640,7 +1640,7 @@ def heartbeat_cases() -> dict[str, tuple[str, dict[str, Any]]]:
                           _lease(job_id=f"ghost-{i}") for i in range(1, 65)]}}),
         "lease_cap_exceeded": ("a lease past BLASTBOX_NODE_LEASE_MAX_S (default 21600 s) "
                                "from created_at is not extended",
-                               {"session": True, "created_ago_s": 25200,
+                               {"session": True, "created_at": HB_CREATED_LONG_AGO,
                                 "request": {"leases": [_lease()]}}),
         "no_session": ("no session header: refused before any lease is read",
                        {"session": False, "request": {"leases": [_lease()]}}),
@@ -1661,9 +1661,12 @@ def run_heartbeat_case(case: dict[str, Any]) -> dict[str, Any]:
         tok = rig.token("alpha")
         got = rig.client.post("/v1/nodes/claim", json={"engine": "clamav"},
                               headers={SESSION_HDR: tok}).json()
-        # rig.submit() stamps created_at=1.0 (1970): without this every lease would be past the
-        # hard cap measured from created_at.
-        rig.store.update("job-1", created_at=time.time() - case.get("created_ago_s", 0))
+        # Pinned, not wall-clock, so the vectors are deterministic. rig.submit() stamps
+        # created_at=1.0 (1970), which would put EVERY lease past the hard cap measured from
+        # created_at (now - created_at > BLASTBOX_NODE_LEASE_MAX_S), so a case sets it
+        # explicitly: HB_CREATED_FUTURE (year 2100, never past the cap) unless it says otherwise;
+        # `created_at` 1.0 is the cap-exceeded case.
+        rig.store.update("job-1", created_at=case.get("created_at", HB_CREATED_FUTURE))
         subst = {"<CLAIM_ID>": got["job"]["claim_id"], "<RECEIPT>": got["receipt"]}
         body = json.loads(json.dumps(case["request"]),
                           object_hook=lambda d: {k: subst.get(v, v) if isinstance(v, str) else v
@@ -2002,7 +2005,7 @@ README_V2 = README.replace(
     "an accepted cert grants), its refusals, `v2_runtimes_ignored` (a v2 cert grants no runtimes), "
     "and `receipt_signer_cert` (a receipt-signer cert is refused as a node) | `pki.node_identity` |\n"
     "| `heartbeat_lease/*.json` (NEW) | `{description, case, status, body}`: the REAL "
-    "`POST /v1/nodes/heartbeat` for a `case` (`session`, optional `created_ago_s`, `request` with "
+    "`POST /v1/nodes/heartbeat` for a `case` (`session`, optional pinned `created_at`, `request` with "
     "`<CLAIM_ID>`/`<RECEIPT>` standing for the live claim); `body.server_time` is `<SERVER_TIME>` | "
     "`register_node_claim_routes` (`heartbeat`, `_extend_lease`) |\n"
     "| `transcripts/lease_and_observation.json` (NEW) | claim, heartbeat with a lease, input, and "
@@ -2020,7 +2023,18 @@ README_V2 = README.replace(
 assert README_V2 != README
 
 
+def require_cryptography() -> None:
+    """Fail loudly, for --check as well as a write, rather than skip: v2's observation vector
+    needs RFC 6979 deterministic ECDSA, which arrived in cryptography 43."""
+    major = int(cryptography.__version__.split(".")[0])
+    if major < 43:
+        raise SystemExit(f"gen_conformance: cryptography>=43 is required (found "
+                         f"{cryptography.__version__}); older versions cannot sign "
+                         "deterministically, so the conformance vectors cannot be checked")
+
+
 def main(argv: list[str] | None = None) -> int:
+    require_cryptography()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="exit 1 if committed files drift")
     ap.add_argument("--version", choices=VERSIONS, default=None,
