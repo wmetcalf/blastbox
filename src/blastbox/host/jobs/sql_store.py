@@ -871,9 +871,9 @@ class SqlJobStore:
                            exclude: "Collection[str]" = (),
                            untargeted_min_age_s: float = 0.0) -> Job | None:
         # target_tier routing: claim a job only if it has no target, or its target matches
-        # this claimant's tier. Binding claimant_tier=None makes `target_tier = NULL` (never
-        # true in SQL), so the predicate collapses to `target_tier IS NULL` — an untiered
-        # claimant takes only untargeted jobs. Existing rows are NULL → unchanged behaviour.
+        # one of this claimant's tiers. `_tier_clause` builds it: with no tiers the predicate is
+        # the literal `target_tier IS NULL` — an untiered claimant takes only untargeted jobs —
+        # else `target_tier IS NULL OR target_tier IN (...)`. Existing rows are NULL → unchanged behaviour.
         # `engines`: when set, restrict to `engine IN (...)`; absent = no engine filter.
         eng_clause, eng_params = self._engine_clause(engines)
         exc_clause, exc_params = self._exclude_clause(exclude)
@@ -940,7 +940,7 @@ class SqlJobStore:
                              untargeted_min_age_s: float = 0.0) -> Job | None:
         cols_jobs = ", ".join(f"jobs.{col}" for col in _COLUMNS)
         # target_tier routing (see _claim_next_sqlite): only rows with no target or a target
-        # matching this claimant are eligible; claimant_tier=None ⇒ target_tier IS NULL only.
+        # matching one of this claimant's tiers are eligible; no tiers ⇒ literal `IS NULL` only.
         # `engines`: when set, restrict to `engine IN (...)`; absent = no engine filter.
         eng_clause, eng_params = self._engine_clause(engines)
         exc_clause, exc_params = self._exclude_clause(exclude)
