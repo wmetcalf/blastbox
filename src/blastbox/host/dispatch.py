@@ -49,7 +49,7 @@ import uuid
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Collection, Literal, Mapping
 
 from blastbox.host.pool import release_kwargs
 from blastbox.contract.envelope import (
@@ -96,6 +96,7 @@ from blastbox.worker.warm import HostWarmControl, WarmJobSpec
 if TYPE_CHECKING:
     from blastbox.host.concurrency_gate import DynamicConcurrencyGate
     from blastbox.host.pool import Slot, WarmPool
+    from blastbox.host.netpolicy import Personality
 
 
 
@@ -2366,28 +2367,13 @@ class Dispatcher:
             # (firecracker / gvisor), and "cascade" names the router, not the sandbox.
             slot_tier_fn = getattr(runtime, "slot_tier", None)
             signed_tier = slot_tier_fn(slot) if callable(slot_tier_fn) else self._tier
-            # A VPN exit is signed only when VERIFIED, as on the cold path (_verified_net_claim):
-            # net_up attests the jail's path to its uplink, not the gateway's tunnel (C6).
-            # AD1-S: a networked slot signs the exit its OWN net_up reported (the gateway the
-            # traffic took), never a recomputed route nor the label.
-            signed_exit: "str | None" = warm_personality.exit_driver
-            if warm_personality.exit_driver not in ("none", "drop"):
-                signed_exit = str((net_evidence or {}).get("exit") or "") or None
-            # No reported exit (an older helper) is unverified too: the posture is omitted.
-            unverified = signed_exit is None or signed_exit in ("openvpn", "wireguard")
-            # net_filters: the empty record, by construction -- a personality with a
-            # destination filter never routes warm (warm_refusal), so no filter was in force.
-            # net_up: from the SAME net_up evidence the signed exit comes from (AD1-S), omitted
-            # when the helper reported less (an older helper).
+            # The network claim (C6, AD1-S, net_filters, net_up) is built in _net_claim_for.
             observation = None if receipt_input_sha256 is None else _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime="warm", worker_tier=signed_tier,
-                net_policy_effective=None if unverified else warm_personality.name,
-                net_exit=None if unverified else signed_exit,
-                net_filters=None if unverified else _attest.net_filters_record((), False),
-                net_up=None if unverified or net_evidence is None
-                else _attest.net_up_record(net_evidence),
-                started_at_ms=started_at_ms, finished_at_ms=finished_at_ms)
+                started_at_ms=started_at_ms, finished_at_ms=finished_at_ms,
+                **self._net_claim_for(job, path="warm", personality=warm_personality,
+                                      net_evidence=net_evidence))
 
             # The guest is done; the sealing phase below (rdump materialize, output-cap, validate,
             # re-seal of up to max_total_artifact_bytes) is real wall-clock work NOT bounded by
@@ -2716,10 +2702,8 @@ class Dispatcher:
             BLOCK_INTERNAL_LABEL,
             EGRESS_PORTS_LABEL,
             FILTER_REPORT_LABEL,
-            egress_filter_from_inspect,
             parse_egress_ports,
             prepare_filter_report_dir,
-            read_filter_report,
         )
         filter_report_nonce: "str | None" = None
         personality = resolve_net_policy(
@@ -3218,34 +3202,10 @@ class Dispatcher:
         if receipt_input_sha256 is not None:
             # Receipts on only: a keyless dispatcher signs nothing, so it must not inspect
             # bridges or warn about a claim it will never make (RC11).
-            net_claim: dict[str, Any] = self._verified_net_claim(personality, network_args,
-                                                                 gateway_health)
-            if "net_policy_effective" in net_claim:
-                # The filters ENFORCED: what this run's labels told netd, read back with
-                # netd's own parser (egress_filter_from_inspect), so the receipt can never sign
-                # a filter netd would not have applied. netd's leak guard is a precondition of
-                # any egress on these tiers, so a run that had egress had them. A run with no
-                # network (none, drop, or a downgrade to --network=none) had nothing to
-                # filter: the empty record.
-                if net_claim.get("net_exit") in ("none", "drop"):
-                    net_claim["net_filters"] = _attest.net_filters_record((), False)
-                else:
-                    ports, block = egress_filter_from_inspect(
-                        {"Config": {"Labels": worker_labels}})
-                    record = _attest.net_filters_record(ports, block)
-                    if record == _attest.net_filters_record((), False):
-                        # "No destination filter applied" is true of every netd.
-                        net_claim["net_filters"] = record
-                    elif filter_report_nonce is not None and read_filter_report(
-                            str(self._job_root), job.job_id, filter_report_nonce):
-                        net_claim["net_filters"] = record
-                    else:
-                        # RC4: no word from a netd that installs the filters before wiring
-                        # (an older netd -- v0.1.16 wires the route without them -- or a lost
-                        # report): the filters are NOT attested. Fail closed: omit them.
-                        _log.warning("attestation: no filter report from netd for job %s; the "
-                                     "receipt omits net_filters (needs a netd with %s)",
-                                     job.job_id, "egress-filters-before-wire/1")
+            net_claim = self._net_claim_for(
+                job, path="cold", personality=personality, network_args=network_args,
+                gateway_health=gateway_health, worker_labels=worker_labels,
+                filter_report_nonce=filter_report_nonce)
             observation = _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime=runtime.runtime, worker_tier=None,
@@ -3634,6 +3594,71 @@ class Dispatcher:
         cache = self.__dict__.setdefault("_bridge_internal_cache", {})
         cache[net_id] = (True, time.monotonic())
         return "ok", net_id
+
+    def _net_claim_for(
+        self, job: Job, *, path: Literal["warm", "cold"], personality: Personality,
+        net_evidence: "Mapping[str, Any] | None" = None,
+        network_args: "list[str] | None" = None, gateway_health: Any = None,
+        worker_labels: "Mapping[str, str] | None" = None,
+        filter_report_nonce: "str | None" = None,
+    ) -> dict[str, Any]:
+        """The RunObservation network kwargs this run may sign, or ``{}`` (C6: an unverified
+        exit omits posture, filters and net_up together). One builder for the warm and cold
+        paths, so a receipt and any node-signed observation claim exactly the same thing."""
+        if path == "warm":
+            # A VPN exit is signed only when VERIFIED, as on the cold path (_verified_net_claim):
+            # net_up attests the jail's path to its uplink, not the gateway's tunnel (C6).
+            # AD1-S: a networked slot signs the exit its OWN net_up reported (the gateway the
+            # traffic took), never a recomputed route nor the label.
+            signed_exit: "str | None" = personality.exit_driver
+            if personality.exit_driver not in ("none", "drop"):
+                signed_exit = str((net_evidence or {}).get("exit") or "") or None
+            # No reported exit (an older helper) is unverified too: the posture is omitted.
+            if signed_exit is None or signed_exit in ("openvpn", "wireguard"):
+                return {}
+            # net_filters: the empty record, by construction -- a personality with a
+            # destination filter never routes warm (warm_refusal), so no filter was in force.
+            # net_up: from the SAME net_up evidence the signed exit comes from (AD1-S), omitted
+            # when the helper reported less (an older helper).
+            claim: dict[str, Any] = {
+                "net_policy_effective": personality.name,
+                "net_exit": signed_exit,
+                "net_filters": _attest.net_filters_record((), False),
+            }
+            if net_evidence is not None:
+                claim["net_up"] = _attest.net_up_record(net_evidence)
+            return claim
+        from blastbox.host.netwire import egress_filter_from_inspect, read_filter_report
+        if network_args is None:
+            raise TypeError("_net_claim_for(path='cold') requires network_args")
+        net_claim = self._verified_net_claim(personality, network_args, gateway_health)
+        if "net_policy_effective" in net_claim:
+            # The filters ENFORCED: what this run's labels told netd, read back with
+            # netd's own parser (egress_filter_from_inspect), so the receipt can never sign
+            # a filter netd would not have applied. netd's leak guard is a precondition of
+            # any egress on these tiers, so a run that had egress had them. A run with no
+            # network (none, drop, or a downgrade to --network=none) had nothing to
+            # filter: the empty record.
+            if net_claim.get("net_exit") in ("none", "drop"):
+                net_claim["net_filters"] = _attest.net_filters_record((), False)
+            else:
+                ports, block = egress_filter_from_inspect(
+                    {"Config": {"Labels": worker_labels}})
+                record = _attest.net_filters_record(ports, block)
+                if record == _attest.net_filters_record((), False):
+                    # "No destination filter applied" is true of every netd.
+                    net_claim["net_filters"] = record
+                elif filter_report_nonce is not None and read_filter_report(
+                        str(self._job_root), job.job_id, filter_report_nonce):
+                    net_claim["net_filters"] = record
+                else:
+                    # RC4: no word from a netd that installs the filters before wiring
+                    # (an older netd -- v0.1.16 wires the route without them -- or a lost
+                    # report): the filters are NOT attested. Fail closed: omit them.
+                    _log.warning("attestation: no filter report from netd for job %s; the "
+                                 "receipt omits net_filters (needs a netd with %s)",
+                                 job.job_id, "egress-filters-before-wire/1")
+        return net_claim
 
     def _verified_net_claim(self, personality, network_args: list[str],
                             gateway_health) -> dict:
