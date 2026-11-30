@@ -465,6 +465,9 @@ class SessionRequest(BaseModel):
     signature: str = Field(..., max_length=1024, description="base64 ECDSA over the payload")
 
 
+_RuntimeName = Annotated[str, StringConstraints(max_length=64)]
+
+
 class ClaimRequest(BaseModel):
     """A node asking for work it is entitled to, holding a session token.
 
@@ -491,6 +494,15 @@ class ClaimRequest(BaseModel):
         None, max_length=64,
         description="NOT ACCEPTED over this path -- see the claim route. Present so a client "
                     "sending it gets a reason rather than silence.")
+    runtimes: list[_RuntimeName] | None = Field(
+        None, max_length=64,
+        description="The runtimes the POLLING dispatcher actually runs (at most 8, each a "
+                    "runtime grant name). Intersected with the certificate's `runtimes` grant, "
+                    "so it can only NARROW which target_tier-pinned jobs are offered, never "
+                    "widen them. Absent = every granted runtime. Untargeted work is unaffected.")
+
+#: Most runtimes one claim may name: a dispatcher runs one; a few is generous.
+_MAX_CLAIM_RUNTIMES = 8
 
 
 _Str = Annotated[str, StringConstraints(max_length=128)]
@@ -1085,6 +1097,15 @@ def register_node_claim_routes(
                 detail="claimant_tier is not accepted over the node claim path: a node's "
                        "runtime tiers come from the `runtimes` grant in its certificate, "
                        "never from the request.")
+        if req.runtimes is not None:
+            from blastbox.host.pki import RUNTIME_GRANT_NAMES
+
+            if (len(req.runtimes) > _MAX_CLAIM_RUNTIMES
+                    or any(r not in RUNTIME_GRANT_NAMES for r in req.runtimes)):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"runtimes: at most {_MAX_CLAIM_RUNTIMES}, each one of "
+                           f"{'/'.join(RUNTIME_GRANT_NAMES)}")
         grants = _grants_now(node_id)
         if grants is None:
             _log.warning("node_claim: refused node=%s: no verifiable certificate", node_id)
@@ -1121,6 +1142,12 @@ def register_node_claim_routes(
         # ordered pass over the granted runtimes (a pass per runtime starved the later ones while
         # untargeted work kept arriving); no `runtimes` = None = untargeted only, as before.
         tiers = tuple(grants.runtimes) or None
+        if req.runtimes is not None:
+            # NARROWING ONLY: the polling dispatcher says which runtimes it runs, so a node
+            # granted firecracker whose COLD dispatcher is polling is not handed firecracker-
+            # pinned work. Intersected with the grant -- a runtime it is not granted names
+            # nothing extra -- and empty means untargeted work only.
+            tiers = tuple(r for r in (tiers or ()) if r in set(req.runtimes)) or None
         probes = 0
         skips = 0
         # The refusal memo is per (node, ORG, GRANTS): see _REFUSAL_MEMO_TTL_S. The org because a

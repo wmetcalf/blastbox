@@ -150,3 +150,75 @@ def test_walk_refuses_pinned_job_the_store_hands_over(tmp_path, store, monkeypat
     assert r.status_code == 204, r.text
     j = store.get("job-1")
     assert j.status == JobStatus.QUEUED and j.claim_id is None
+
+
+# --- `runtimes` in the claim body: the polling dispatcher's own runtimes, narrowing only -------
+
+def _claim_rt(c, d, who, runtimes):
+    from tests.host.ingress.test_node_claim import auth, token_for
+
+    return c.post("/v1/nodes/claim", json={"engine": "clamav", "runtimes": runtimes},
+                  headers=auth(token_for(c, d, who)))
+
+
+def test_runtimes_narrow_to_the_polling_dispatchers_own(tmp_path, store):
+    """A node granted cold+firecracker whose COLD dispatcher polls must not be handed the
+    firecracker-pinned job; its firecracker dispatcher must."""
+    d = _rig(tmp_path, n=("cold", "firecracker"))
+    c = client(store, d)
+    _queued(store, target_tier="firecracker")
+    r = _claim_rt(c, d, "n", ["cold"])
+    assert r.status_code == 204, r.text
+    j = store.get("job-1")
+    assert j.status == JobStatus.QUEUED and j.claim_id is None
+    r = _claim_rt(c, d, "n", ["firecracker"])
+    assert r.status_code == 200, r.text
+    assert r.json()["job"]["job_id"] == "job-1"
+
+
+def test_runtimes_cannot_widen_past_the_grant(tmp_path, store):
+    d = _rig(tmp_path, fc=("firecracker",))
+    c = client(store, d)
+    _queued(store, "g", target_tier="gvisor")
+    _queued(store, "f", target_tier="firecracker")
+    r = _claim_rt(c, d, "fc", ["gvisor"])          # intersects to nothing: untargeted only
+    assert r.status_code == 204, r.text
+    assert store.get("g").claim_id is None and store.get("f").claim_id is None
+
+
+def test_runtimes_still_take_untargeted_work(tmp_path, store):
+    d = _rig(tmp_path, fc=("firecracker",))
+    c = client(store, d)
+    _queued(store)
+    assert _claim_rt(c, d, "fc", ["cold"]).status_code == 200
+
+
+@pytest.mark.parametrize("bad", [["bogus"], ["FIRECRACKER"], ["cold"] * 9, ["cold", ""]])
+def test_invalid_runtimes_are_a_400(tmp_path, store, bad):
+    d = _rig(tmp_path, fc=("firecracker",))
+    c = client(store, d)
+    _queued(store, target_tier="firecracker")
+    assert _claim_rt(c, d, "fc", bad).status_code == 400
+    assert store.get("job-1").claim_id is None
+
+
+def test_http_store_sends_its_runtimes(tmp_path, store):
+    """`HttpJobStore.claim_next(claimant_tiers=...)` (and the singular `claimant_tier` every
+    Dispatcher passes) reach the control plane as `runtimes`, so a cold dispatcher on a node
+    granted firecracker is not handed firecracker-pinned work."""
+    from blastbox.host.jobs.http_store import HttpJobStore
+
+    d = _rig(tmp_path, n=("cold", "firecracker"))
+    c = client(store, d)
+
+    def transport(method, path, *, json=None, params=None, headers=None):
+        r = c.request(method, path, json=json, params=params, headers=headers or {})
+        return r.status_code, (r.json() if r.content else None)
+
+    s = HttpJobStore("http://cp", cert_path=d / "node-n.crt", transport=transport)
+    _queued(store, target_tier="firecracker")
+    assert s.claim_next(claimant_tier="cold", engine="clamav") is None
+    assert s.claim_next(claimant_tiers=("cold",), engine="clamav") is None
+    assert store.get("job-1").claim_id is None
+    got = s.claim_next(claimant_tiers=("firecracker",), engine="clamav")
+    assert got is not None and got.job_id == "job-1"
