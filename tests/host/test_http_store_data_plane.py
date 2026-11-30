@@ -330,7 +330,7 @@ def test_claim_persisted_0600_and_forgotten_on_release(tmp_path, fleet):
     assert pc == PersistedClaim(job_id="job-1", claim_id=job.claim_id or "",
                                 receipt=doc["receipt"], claimed_at=doc["claimed_at"],
                                 input_sha256=hashlib.sha256(DATA).hexdigest(),
-                                input_bytes=len(DATA))
+                                input_bytes=len(DATA), node_id="alpha")
     # the release goes through on the recovered receipt, and the file goes with it
     assert again.update_if_status("job-1", JobStatus.RUNNING, expect_claim_id=job.claim_id,
                                   status=JobStatus.QUEUED, claim_id=None) is True
@@ -402,13 +402,14 @@ def test_factory_passes_claims_dir(tmp_path, fleet):
             "BLASTBOX_NODE_CERT": str(fleet / "node-alpha.crt")}
     s = build_job_store_from_env({**base, "BLASTBOX_JOB_ROOT": str(tmp_path / "jr")})
     assert isinstance(s, HttpJobStore)
-    assert s.claims_dir == tmp_path / "jr" / ".node-claims"
+    # the default is namespaced by node identity (two dispatchers on one job_root, PR #256)
+    assert s.claims_dir == tmp_path / "jr" / ".node-claims" / "alpha"
     assert not s.claims_dir.exists(), "constructing the store must not touch the disk"
     s = build_job_store_from_env({**base, "BLASTBOX_NODE_CLAIMS_DIR": str(tmp_path / "c")})
     assert isinstance(s, HttpJobStore) and s.claims_dir == tmp_path / "c"
     s = build_job_store_from_env(base)
     assert isinstance(s, HttpJobStore)
-    assert s.claims_dir == Path("/var/lib/blastbox/jobs/.node-claims")
+    assert s.claims_dir == Path("/var/lib/blastbox/jobs/.node-claims/alpha")
 
 
 # ---------------------------------------------------------------- secrecy

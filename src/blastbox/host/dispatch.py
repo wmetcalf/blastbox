@@ -1057,6 +1057,14 @@ class Dispatcher:
         rather than at the next collection.
         """
         try:
+            pull_store = getattr(self, "_pull_store", None)
+            if pull_store is not None:
+                # PULL MODE never touches the blob store (the input comes from the ingress, the
+                # result goes to it), so a blob round-trip would only gate the node on a store
+                # it does not use -- an unreachable or uncredentialed BLASTBOX_BLOB_URL must not
+                # stop it. Its data plane is the ingress: prove THAT instead.
+                _log.info("canary.ok %s", self._pull_data_plane_check(pull_store))
+                return True
             # BEFORE the round-trip. A LocalBlobStore round-trips perfectly -- it reads back its
             # own directory -- so the write/read test cannot see the single worst deployment bug
             # this fleet has had. Only the COMBINATION (shared queue, private store) reveals it.
@@ -1079,6 +1087,26 @@ class Dispatcher:
                 raise
             _log.error("canary.FAILED (already serving; not gating) — %s", exc)
             return False
+
+    @staticmethod
+    def _pull_data_plane_check(store: "HttpJobStore") -> str:
+        """PULL MODE canary: the ingress answers ``/v1/nodes/challenge`` and accepts this node's
+        handshake. Raises `CanaryFailure` naming the remedy; never logs a token."""
+        status = store.challenge_status()
+        if status != 200:
+            raise CanaryFailure(
+                "the ingress /v1/nodes/challenge is not reachable"
+                + (f" (HTTP {status})" if status else ""),
+                "check BLASTBOX_DATABASE_URL (the ingress URL), BLASTBOX_NODE_CA and that this "
+                "host has a route to the ingress")
+        try:
+            store.open_session()
+        except Exception as exc:  # noqa: BLE001 - reported with its remedy
+            raise CanaryFailure(
+                "the ingress refused this node's handshake",
+                "check BLASTBOX_NODE_CERT / BLASTBOX_NODE_KEY verify against the ingress's CA "
+                "and have not expired (`blastbox pki node-status`)", exc) from None
+        return "pull data plane: ingress challenge reachable, session opened"
 
     def run_forever(
         self,
@@ -1132,7 +1160,10 @@ class Dispatcher:
             if canary:
                 self.self_test(gate=True)
                 # results/ is writable; inputs are a different prefix and often a different grant.
-                check_sample_read_access(self._blobs, role="dispatcher", scratch_dir=self._job_root)
+                # PULL MODE reads inputs from the ingress, never the blob store: not probed.
+                if pull_store is None:
+                    check_sample_read_access(self._blobs, role="dispatcher",
+                                             scratch_dir=self._job_root)
             # ...and the half coherence cannot see: that the OTHER side of this queue writes to the
             # same place. Also outside the toggle, for the same reason -- it is topology, not a probe.
             #
@@ -1809,16 +1840,16 @@ class Dispatcher:
             # Shutdown began while we were between claim and cold admission (e.g. a slow
             # claim_next). Do NOT spawn a container after the reservation is being torn down —
             # requeue the job for a fresh dispatcher/restart to pick up.
-            self._requeue_claimed(job, reason="shutdown before cold admission",
-                                  release_reason="capacity")
+            self._pull_safe_release(job, reason="shutdown before cold admission",
+                                    release_reason="capacity")
             return
         if gate is not None and not gate.acquire(timeout=0.0):
             # DEFER (set claimable_after) so this capacity-blocked cold job is temporarily
             # INELIGIBLE: claim_next() skips it for a short window, so warm-eligible work reaches
             # idle warm slots instead of dispatch threads reclaiming+requeuing this same job in a
             # loop. created_at (submission time / max_queued_age) is preserved.
-            self._requeue_claimed(job, reason="no cold budget headroom", defer=True,
-                                  release_reason="capacity")
+            self._pull_safe_release(job, reason="no cold budget headroom", defer=True,
+                                    release_reason="capacity")
             return
         t0 = time.monotonic()
         orphaned: list[str] = []           # container name(s) whose timeout kill FAILED
@@ -3635,6 +3666,22 @@ class Dispatcher:
             return False
         return True
 
+    def _pull_safe_release(self, job: Job, **kw: Any) -> None:
+        """`_requeue_claimed` for a claim that never reached a sandbox. DB mode: unchanged (an
+        error propagates). PULL MODE: a release that raises goes to the orphan retry
+        (`_pull_orphan_release`), like every other pull release path."""
+        store = self._pull_store
+        if store is None:
+            self._requeue_claimed(job, **kw)
+            return
+        generation = store.claim_generation(job.job_id)
+        try:
+            self._requeue_claimed(job, **kw)
+        except Exception as exc:  # noqa: BLE001 - retried as an orphan
+            _log.error("job %s: release (%s) raised %s; leaving it to the orphan retry",
+                       job.job_id, kw.get("reason", ""), type(exc).__name__)
+            self._pull_orphan_release(job, generation)
+
     def _pull_orphan_release(self, job: Job, generation: "tuple[str, str] | None") -> None:
         """An UNSANDBOXED claim whose release did not land: stop leasing it (the ingress's
         reclaim bounds it otherwise) and hand it to the orphan retry (maintenance /
@@ -3695,6 +3742,12 @@ class Dispatcher:
                 with os.fdopen(fd, "wb") as f:
                     tar_sha256 = write_result_tar(output_dir, f)
             except NodeTarRefused as exc:
+                if exc.host_io:
+                    # THIS HOST's I/O failed (EMFILE, EIO, ENOSPC, ...) while walking the tree:
+                    # ours, never the worker's -- a host outage must not convict its slots.
+                    _log.error("job %s: host I/O failed while tarring the output", job.job_id)
+                    self._pull_fail(job, "could not write the result tar", generation)
+                    return PullOutcome(status, "ours")
                 # The worker's tree holds something no result tar may carry.
                 self._pull_fail(job, f"output cannot be uploaded: {exc}", generation)
                 return PullOutcome(status, "worker")

@@ -246,6 +246,10 @@ def _settle_one(dispatcher: "Dispatcher", store: "HttpJobStore",
     from blastbox.host.dispatch import Dispatcher as _D
 
     generation = (pc.claim_id, pc.receipt)
+    if store.claim_generation(pc.job_id) is None:
+        # EVICTED from the bounded claim map while pending (settled entries go first): put the
+        # orphan's own receipt back so its settle write can be sent.
+        store.restore_claim(pc.job_id, generation)
     if store.claim_generation(pc.job_id) != generation:
         # This process holds a DIFFERENT claim on the job now (re-claimed since), or none:
         # the orphan's own claim is gone, and writing on it would hit the live one.
@@ -367,7 +371,8 @@ def prepare_pull_identity(store: "HttpJobStore", *,
     pair is refused, and an online renewal could never recover it.
 
     RAISES `NodeRenewError` -- and the dispatcher must not start -- when the pair cannot be
-    repaired or still does not match afterwards: the node must be re-enrolled.
+    repaired or still does not match afterwards: the node must be re-enrolled. RAISES
+    `ClaimsDirLocked` when another live process holds this node's claims dir.
     """
     from blastbox.host.node_renew_client import NodeRenewError
 
@@ -379,6 +384,10 @@ def prepare_pull_identity(store: "HttpJobStore", *,
         raise NodeRenewError(
             f"node key {store.key_path} does not match certificate {store.cert_path} and no "
             "saved key does; re-enrol this node (`blastbox pki issue-node`)")
+    # THEN the claims dir: exclusively ours for the process lifetime, or refuse to start
+    # (`ClaimsDirLocked`). After the pair is sound: the per-node dir is named by the cert, and
+    # adopting legacy claims asks the ingress.
+    store.lock_claims_dir()
     return renewer
 
 

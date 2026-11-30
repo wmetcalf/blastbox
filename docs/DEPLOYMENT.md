@@ -943,7 +943,12 @@ A `blastbox dispatch` whose store is the ingress URL is a **pull node**: it clai
   (64 per beat, rotated when it holds more), so a long run is not reclaimed under it. A failed
   heartbeat is retried with back-off and never stops dispatch.
 * **Restarts.** Every claim is persisted in `BLASTBOX_NODE_CLAIMS_DIR` (default
-  `$BLASTBOX_JOB_ROOT/.node-claims`, 0700). At startup the node FAILS each claim whose sample
+  `$BLASTBOX_JOB_ROOT/.node-claims/<node_id>`, 0700: one dir per node identity, so a cold and
+  a warm dispatcher sharing a job root never settle each other's claims). Give every dispatcher
+  stack its own node certificate. The dir is `flock`ed for the process lifetime; a second
+  process on the same dir refuses to start. Claim files a pre-namespacing node left in
+  `.node-claims/` are adopted only when the ingress confirms they are this node's; the rest
+  are left in place and logged. At startup the node FAILS each claim whose sample
   had reached a sandbox (`node restarted mid-run`) and releases the rest. A corrupt claim file
   is set aside as `.claim-corrupt-*`.
 * **Identity.** The key/cert pair is repaired before the first request; a pair that cannot be

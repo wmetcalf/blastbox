@@ -147,6 +147,17 @@ class ClaimNotHeld(RuntimeError):
     """
 
 
+class ClaimsDirLocked(RuntimeError):
+    """Another live process holds this claims dir: this one must not start (it would settle
+    the other's live claims as restart orphans)."""
+
+
+#: The flock file inside a claims dir (not ``*.json``, so the claim loader never reads it).
+_CLAIMS_LOCK_NAME = ".lock"
+#: A node id names its claims subdirectory: no separators, no dot-leading names.
+_NODE_DIR_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+
+
 class NodeStoreUnsupported(NotImplementedError):
     """This operation is not something a NODE may do. Not a gap -- a boundary.
 
@@ -189,6 +200,8 @@ class PersistedClaim:
     #: The sample reached a sandbox under this claim (`mark_sandboxed`): a restart must FAIL
     #: it, never release it. Absent in an older file = False.
     sandboxed: bool = False
+    #: The node that wrote the file (absent in files from before per-node claims dirs).
+    node_id: str | None = None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -254,6 +267,7 @@ class HttpJobStore:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         env_only: bool = True,
         claims_dir: "Path | str | None" = None,
+        claims_dir_per_node: bool = False,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._timeout = timeout_s
@@ -284,7 +298,14 @@ class HttpJobStore:
         #: Where each held claim is persisted (``<job_id>.json``, 0600) so a restarted node
         #: can release or fail what it held. None: not persisted (embedders, tests). Created
         #: on the first claim, never at construction.
-        self._claims_dir: Path | None = Path(claims_dir) if claims_dir is not None else None
+        self._claims_root: Path | None = Path(claims_dir) if claims_dir is not None else None
+        #: True: the claims live in ``<claims_dir>/<node_id>`` (the factory's default), so
+        #: dispatchers of different identities sharing a job_root never see each other's
+        #: claims. Resolved on first use: construction never reads the certificate.
+        self._claims_per_node = bool(claims_dir_per_node)
+        self._claims_resolved: Path | None = None
+        #: The flock on the claims dir, held for the process lifetime (`lock_claims_dir`).
+        self._claims_lock_fd: int | None = None
         #: Serialises claim-FILE writes and removals, so a release of one generation cannot
         #: delete the file a concurrent re-claim just wrote. Never held across a request.
         self._claims_io_lock = threading.Lock()
@@ -812,6 +833,11 @@ class HttpJobStore:
         redirects, the private CA), re-handshaking once on 401 like every node call."""
         return self._call(method, path, json=json)
 
+    def open_session(self) -> None:
+        """Handshake now (or keep a live session): proves the ingress accepts this node's
+        identity. Raises what the handshake raises; the token is never returned or logged."""
+        self._auth()
+
     def challenge_status(self) -> int:
         """The HTTP status of ``GET /v1/nodes/challenge`` -- unauthenticated, so it opens no
         session -- or 0 when the request did not complete. 200: the ingress is reachable and
@@ -840,6 +866,141 @@ class HttpJobStore:
     @property
     def claims_dir(self) -> "Path | None":
         return self._claims_dir
+
+    @property
+    def _claims_dir(self) -> "Path | None":
+        root = self._claims_root
+        if root is None or not self._claims_per_node:
+            return root
+        if self._claims_resolved is None:
+            nid = self.node_id
+            if not _NODE_DIR_RE.match(nid):
+                raise ValueError(f"node id {nid[:64]!r} cannot name a claims directory")
+            self._claims_resolved = root / nid
+        return self._claims_resolved
+
+    @_claims_dir.setter
+    def _claims_dir(self, value: "Path | None") -> None:
+        self._claims_root = Path(value) if value is not None else None
+        self._claims_per_node = False
+        self._claims_resolved = None
+
+    def lock_claims_dir(self) -> None:
+        """Take an exclusive flock on the claims dir for the life of this process.
+
+        Two live processes settling ONE claims dir would each treat the other's live claims as
+        restart orphans and release or fail them. So the second refuses to start
+        (`ClaimsDirLocked`). Idempotent. On the first lock of a per-node dir, claims a
+        pre-namespacing node left in the parent dir are adopted when the ingress confirms they
+        are this node's (`_adopt_legacy_claims`).
+        """
+        if self._claims_lock_fd is not None:
+            return
+        d = self._claims_dir
+        if d is None:
+            return
+        import fcntl
+
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(d / _CLAIMS_LOCK_NAME,
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise ClaimsDirLocked(
+                f"another live process holds the claims dir {d}: two dispatchers with the same "
+                "node identity would settle each other's live claims. Give each dispatcher "
+                "stack its own node certificate, or set BLASTBOX_NODE_CLAIMS_DIR apart.") from None
+        except OSError:
+            os.close(fd)
+            raise
+        self._claims_lock_fd = fd
+        if self._claims_per_node and self._claims_root is not None:
+            self._adopt_legacy_claims(self._claims_root, d)
+
+    def release_claims_lock(self) -> None:
+        """Drop the claims-dir lock (process exit does this too)."""
+        fd, self._claims_lock_fd = self._claims_lock_fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def _adopt_legacy_claims(self, legacy: Path, mine: Path) -> None:
+        """Move ``<legacy>/<job>.json`` files (written before the per-node namespacing, so they
+        carry no node id) into *mine* -- but ONLY those the ingress confirms are this node's
+        (`owns_claim`). A file this node cannot prove is left where it is and LOGGED by name:
+        it may be a peer's live claim, and settling that would release or fail its sample."""
+        try:
+            names = sorted(e.name for e in os.scandir(legacy)
+                           if e.name.endswith(".json") and not e.name.startswith("."))
+        except OSError:
+            return
+        nid = self.node_id
+        for name in names:
+            try:
+                pc = _read_claim_file(legacy / name)
+            except (OSError, ValueError, KeyError, TypeError):
+                _log.warning("http_store: legacy claim file %s is unreadable; left in %s",
+                             name, legacy)
+                continue
+            if pc.node_id is not None:
+                owned: "bool | None" = pc.node_id == nid
+            else:
+                owned = self.owns_claim(pc.job_id, pc.claim_id, pc.receipt)
+            if owned is not True:
+                _log.warning("http_store: legacy claim file %s cannot be shown to be node %s's; "
+                             "left in %s for an operator (its owner settles it on restart, "
+                             "else the ingress reclaims the job)", name, nid, legacy)
+                continue
+            with self._claims_io_lock:
+                if (mine / name).exists():
+                    _log.warning("http_store: legacy claim file %s also exists in %s; left",
+                                 name, mine)
+                    continue
+                try:
+                    os.replace(legacy / name, mine / name)
+                except OSError as exc:
+                    _log.warning("http_store: could not adopt legacy claim file %s (errno=%s)",
+                                 name, exc.errno)
+                    continue
+            _log.info("http_store: adopted legacy claim file %s into %s", name, mine)
+        _fsync_dir_quietly(mine)
+        _fsync_dir_quietly(legacy)
+
+    def owns_claim(self, job_id: str, claim_id: str, receipt: str) -> "bool | None":
+        """Does the ingress accept (*claim_id*, *receipt*) as THIS node's live claim on
+        *job_id*? True / False (403: not ours, or not live) / None (could not tell)."""
+        if not _valid_job_id(job_id):
+            return False
+        try:
+            status, _ = self._call("GET", f"/v1/nodes/jobs/{job_id}",
+                                   headers={"x-blastbox-claim-id": claim_id,
+                                            "x-blastbox-receipt": receipt})
+        except Exception:  # noqa: BLE001 - "could not tell"
+            return None
+        if status == 200:
+            return True
+        if status in (403, 404):
+            return False
+        return None
+
+    def restore_claim(self, job_id: str, generation: "tuple[str, str]") -> bool:
+        """Re-track a claim whose receipt was EVICTED from the map (e.g. a pending restart
+        orphan pushed out by newer settled claims), so its settle write can be sent. Never
+        replaces a different live claim. True when *generation* is (now) the tracked one."""
+        with self._lock:
+            cur = self._claims.get(job_id)
+            if cur is None:
+                self._claims[job_id] = generation
+                self._settled.add(job_id)        # an orphan: never leased again
+                return True
+            return cur == generation
+
+    def _node_id_quiet(self) -> "str | None":
+        try:
+            return self.node_id
+        except Exception:  # noqa: BLE001 - provenance only
+            return None
 
     def _claim_headers(self, job_id: str) -> "dict[str, str] | None":
         held = self._claims.get(job_id)
@@ -1113,7 +1274,7 @@ class HttpJobStore:
         doc = {"job_id": job_id, "claim_id": claim_id, "receipt": receipt,
                "claimed_at": time.time(),
                "input": {"sha256": run_input[0], "bytes": run_input[1]},
-               "sandboxed": False}
+               "sandboxed": False, "node_id": self._node_id_quiet()}
         with self._claims_io_lock:
             if self._claims.get(job_id) != (claim_id, receipt):
                 return                  # superseded by a newer claim before we got here
@@ -1184,7 +1345,7 @@ class HttpJobStore:
                         "job_id": job_id, "claim_id": generation[0],
                         "receipt": generation[1], "claimed_at": time.time(),
                         "input": {"sha256": run_input[0], "bytes": run_input[1]},
-                        "sandboxed": True})
+                        "sandboxed": True, "node_id": self._node_id_quiet()})
                     return True
                 with os.fdopen(fd, "rb") as f:
                     raw = f.read(_MAX_CLAIM_FILE + 1)
@@ -1225,6 +1386,11 @@ class HttpJobStore:
         ingress's own reclaim bounds it from here. The claim FILE is left alone (a restart may
         still need to fail it); `forget_claim` removes that."""
         self._mark_settled(job_id, generation)
+        # BOUNDED HERE TOO: this is the pull path's settlement, and only update() /
+        # update_if_status() evicted before, so a node whose results all went through
+        # put_result grew the map for ever (and every heartbeat rescanned it). Settled entries
+        # go first, oldest first, so the read-back window after a terminal write is kept.
+        self._evict_tracked()
 
     def leased_job_ids(self) -> "list[str]":
         """Job ids whose claims this node still holds and has not settled or abandoned."""
@@ -1236,6 +1402,7 @@ class HttpJobStore:
         """Remove this job's claim file. Quiet when there is none. With *generation*, only if
         that claim is still the current one (a re-claim's file is never removed)."""
         self._forget_generation(job_id, generation)
+        self._evict_tracked()
 
     def _forget_generation(self, job_id: str, generation: "tuple[str, str] | None") -> None:
         """Remove the claim file -- unless *generation* is given and is no longer current.
@@ -1467,9 +1634,12 @@ def _read_claim_file(path: Path) -> PersistedClaim:
     if not isinstance(sandboxed, bool):
         # Fail toward "it ran": a mangled flag must never let a restart release a sample.
         sandboxed = True
+    node_id = doc.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        node_id = None
     return PersistedClaim(job_id=job_id, claim_id=claim_id, receipt=receipt,
                           claimed_at=float(claimed_at), input_sha256=sha, input_bytes=size,
-                          sandboxed=sandboxed)
+                          sandboxed=sandboxed, node_id=node_id)
 
 
 def _run_input(run: Any) -> "tuple[str | None, int | None]":

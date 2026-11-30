@@ -14,6 +14,7 @@ pin the output, and ``scripts/gen_conformance.py`` builds them through this func
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat
@@ -26,7 +27,26 @@ _CHUNK = 1 << 20
 
 
 class NodeTarRefused(ValueError):
-    """The tree cannot be written as a node result tar; the job must fail, not upload."""
+    """The tree cannot be written as a node result tar; the job must fail, not upload.
+
+    ``host_io``: the refusal is THIS HOST's I/O failing (EMFILE, EIO, ENOSPC, ...), not the
+    worker's tree. Scored as the node's fault, never the worker's: a host outage must not
+    convict the slots that happened to be running.
+    """
+
+    def __init__(self, msg: str, *, host_io: bool = False) -> None:
+        super().__init__(msg)
+        self.host_io = host_io
+
+
+#: errnos an open/stat on the worker's tree returns because of the tree's SHAPE (a symlink, a
+#: swapped or vanished entry, a FIFO, permissions the worker set). Anything else is the host.
+_SHAPE_ERRNOS = frozenset({errno.ELOOP, errno.ENOTDIR, errno.ENOENT, errno.EISDIR,
+                           errno.ENXIO, errno.EACCES, errno.EPERM, errno.ENAMETOOLONG})
+
+
+def _refusal(msg: str, exc: OSError) -> NodeTarRefused:
+    return NodeTarRefused(msg, host_io=exc.errno not in _SHAPE_ERRNOS)
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
@@ -40,7 +60,7 @@ def _open(name: str, flags: int, dir_fd: int | None = None) -> int:
     try:
         return os.open(name, flags, dir_fd=dir_fd)
     except OSError as exc:       # ELOOP (symlink), ENOTDIR (swapped), ENOENT, ...
-        raise NodeTarRefused(f"cannot open {name!r} without following symlinks: {exc}") from exc
+        raise _refusal(f"cannot open {name!r} without following symlinks: {exc}", exc) from exc
 
 
 def _scan(dir_fd: int, prefix: str, found: list[str]) -> None:
@@ -53,7 +73,7 @@ def _scan(dir_fd: int, prefix: str, found: list[str]) -> None:
         try:
             mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
         except OSError as exc:
-            raise NodeTarRefused(f"cannot stat {rel}: {exc}") from exc
+            raise _refusal(f"cannot stat {rel}: {exc}", exc) from exc
         if stat.S_ISLNK(mode):
             raise NodeTarRefused(f"symlink in result tree: {rel}")
         if stat.S_ISDIR(mode):
