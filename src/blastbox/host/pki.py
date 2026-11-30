@@ -714,6 +714,280 @@ def import_ca(pki_dir: Path, cert_pem: bytes, key_pem: bytes) -> CertAuthority:
     return ca
 
 
+# ---------------------------------------------------------------------------------------
+# Multiple trust anchors, each tagged with an org
+# ---------------------------------------------------------------------------------------
+#
+# ``ca.crt`` is org :data:`DEFAULT_ORG`. Every regular ``anchors/<org>.crt`` adds one more
+# org whose CA may enrol nodes on this host. The anchor set is the only thing that says
+# which org a node belongs to: the org comes from WHICH anchor verified the cert, never from
+# anything inside it.
+#
+# AMBIGUITY IS REFUSED. A cert that verifies under two anchors (the same CA key registered
+# twice, or a CA re-issued under a second name) has no single org, and choosing one by
+# file order would make directory listing an authorisation decision -- so it is refused.
+
+DEFAULT_ORG = "loadout"
+ANCHORS_DIR = "anchors"
+#: Anchor files are a CA certificate; anything near this is not one.
+_MAX_ANCHOR_BYTES = 64 * 1024
+
+
+def _valid_org(org: str) -> bool:
+    # The node-id shape, minus the queue-file suffixes: an org names a directory under
+    # ``renew/``, beside ``<node>.csr`` / ``<node>.csr.signing`` entries, and must never be
+    # mistaken for one by a drain of the default queue.
+    return (bool(_NODE_ID_RE.match(org))
+            and not org.endswith((".csr", ".signing", ".tmp")))
+
+
+@dataclass(frozen=True)
+class AnchoredIdentity:
+    """A node identity plus the org whose anchor verified it."""
+
+    ident: NodeIdentity
+    org: str
+    #: sha256 (hex) of the anchor certificate's DER.
+    anchor_sha256: str
+
+
+def _cert_sha256(cert: x509.Certificate) -> str:
+    import hashlib
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def _signed_by(anchor: x509.Certificate, cert: x509.Certificate) -> bool:
+    pub = anchor.public_key()
+    algo = cert.signature_hash_algorithm
+    if not isinstance(pub, ec.EllipticCurvePublicKey) or algo is None:
+        return False
+    try:
+        pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(algo))
+    except Exception:  # noqa: BLE001 - any failure is "not this anchor"
+        return False
+    return True
+
+
+class AnchorSet:
+    """The trust anchors of one PKI dir, by org. Built by :func:`load_anchors`.
+
+    ``unusable`` maps an org whose anchor file could not be used to the reason: that org
+    is failed closed (its nodes verify under nothing), the others are unaffected.
+    """
+
+    def __init__(self, anchors: "dict[str, x509.Certificate]",
+                 unusable: "dict[str, str] | None" = None) -> None:
+        self._anchors = dict(anchors)
+        self._unusable = dict(unusable or {})
+
+    def orgs(self) -> tuple[str, ...]:
+        """The USABLE orgs: :data:`DEFAULT_ORG` first, then the others sorted."""
+        rest = sorted(o for o in self._anchors if o != DEFAULT_ORG)
+        return ((DEFAULT_ORG,) if DEFAULT_ORG in self._anchors else ()) + tuple(rest)
+
+    def unusable(self) -> dict[str, str]:
+        """Org -> why its anchor file was skipped."""
+        return dict(self._unusable)
+
+    def anchor_sha256(self, org: str) -> str:
+        return _cert_sha256(self._anchors[org])
+
+    def anchor_cert(self, org: str) -> x509.Certificate | None:
+        return self._anchors.get(org)
+
+    def identify(self, cert_pem: bytes, *, allow_expired: bool = False) -> AnchoredIdentity:
+        """Verify a node cert against exactly one anchor; raise ValueError otherwise."""
+        if len(self._anchors) == 1:
+            # The single-CA case is exactly :func:`node_identity`, errors included.
+            (org, anchor), = self._anchors.items()
+            ident = node_identity(TrustAnchor(anchor), cert_pem, allow_expired=allow_expired)
+            return AnchoredIdentity(ident, org, _cert_sha256(anchor))
+        cert = x509.load_pem_x509_certificate(cert_pem)
+        signers = [o for o in self.orgs() if _signed_by(self._anchors[o], cert)]
+        if len(signers) > 1:
+            raise ValueError(
+                f"node certificate verifies under more than one trust anchor "
+                f"(orgs {', '.join(signers)}); refused rather than resolved by order")
+        if not signers:
+            raise ValueError("node certificate is not signed by any trusted anchor")
+        org = signers[0]
+        anchor = self._anchors[org]
+        ident = node_identity(TrustAnchor(anchor), cert_pem, allow_expired=allow_expired)
+        return AnchoredIdentity(ident, org, _cert_sha256(anchor))
+
+
+class _Tampered(ValueError):
+    """A structural problem with an anchor entry (a link, a non-regular file): global."""
+
+
+def _read_anchor(name: str, dir_fd: int) -> bytes:
+    """A REGULAR anchor file in the pinned anchors dir, never through a link, never
+    blocking on a FIFO. A link or non-regular entry raises :class:`_Tampered`; an oversize
+    file raises a plain ValueError (a per-org content problem)."""
+    import errno
+    import stat
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                     | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _Tampered(f"anchors/{name} is a symlink; anchors must be regular "
+                            "files") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _Tampered(f"anchors/{name} is not a regular file")
+        if st.st_size > _MAX_ANCHOR_BYTES:
+            raise ValueError(f"over {_MAX_ANCHOR_BYTES} bytes")
+        chunks, total = [], 0
+        while chunk := os.read(fd, _MAX_ANCHOR_BYTES + 1 - total):
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_ANCHOR_BYTES:
+                raise ValueError(f"over {_MAX_ANCHOR_BYTES} bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _parse_anchor(raw: bytes, where: object) -> x509.Certificate:
+    try:
+        cert = x509.load_pem_x509_certificate(raw)
+    except Exception as exc:  # noqa: BLE001 - unparsable is refused, loudly
+        raise ValueError(f"{where} is not a PEM certificate") from exc
+    try:
+        is_ca = cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    except x509.ExtensionNotFound:
+        is_ca = False
+    if not is_ca:
+        raise ValueError(f"{where} is not a CA certificate (BasicConstraints ca=True)")
+    if not isinstance(cert.public_key(), ec.EllipticCurvePublicKey):
+        raise ValueError(f"{where}: only EC CA keys can verify node certificates")
+    return cert
+
+
+#: (pki dir, org, reason) already logged as unusable by this process.
+_LOGGED_UNUSABLE: set[tuple[str, str, str]] = set()
+
+
+def _spki_der(cert: x509.Certificate) -> bytes:
+    return cert.public_key().public_bytes(serialization.Encoding.DER,
+                                          serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def load_anchors(pki_dir: Path) -> AnchorSet:
+    """``ca.crt`` as org :data:`DEFAULT_ORG`, plus every usable ``anchors/<org>.crt``.
+
+    GLOBAL fail-closed (raises) for ``ca.crt`` problems and structural tampering: an
+    ``anchors`` that is not a real directory (a symlink included), ``anchors/loadout.crt``,
+    a ``*.crt`` entry that is a symlink or not a regular file, or an org name outside the
+    node-id shape -- the same stance as ``resolve_pki_dir``.
+
+    PER-ORG fail-closed for one org's anchor CONTENT: unparsable, not a CA, not EC,
+    oversize, or sharing its key with ``ca.crt`` or another anchor. That org is skipped
+    (its nodes verify under nothing), logged once, and listed in ``unusable()``; every
+    other org is unaffected. Hidden entries and non-``.crt`` names are ignored.
+    """
+    import errno
+    import logging
+    import stat
+    d = Path(pki_dir)
+    ca = x509.load_pem_x509_certificate((d / "ca.crt").read_bytes())
+    anchors: dict[str, x509.Certificate] = {DEFAULT_ORG: ca}
+    unusable: dict[str, str] = {}
+    try:
+        dfd = os.open(d / ANCHORS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                      | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return AnchorSet(anchors)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"{d / ANCHORS_DIR} is not a directory (a symlink is "
+                             "refused)") from None
+        raise
+    try:
+        if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+            raise ValueError(f"{d / ANCHORS_DIR} is not a directory")
+        extra: dict[str, x509.Certificate] = {}
+        for name in sorted(os.listdir(dfd)):
+            if name.startswith(".") or not name.endswith(".crt"):
+                continue
+            org = name[:-len(".crt")]
+            where = f"{d / ANCHORS_DIR / name}"
+            if org == DEFAULT_ORG:
+                raise ValueError(
+                    f"{where}: the {DEFAULT_ORG!r} org is ca.crt and cannot be an extra "
+                    "anchor")
+            if not _valid_org(org):
+                raise ValueError(f"{where}: invalid org name {org!r}")
+            try:
+                extra[org] = _parse_anchor(_read_anchor(name, dfd), "anchor")
+            except _Tampered:
+                raise
+            except ValueError as exc:
+                unusable[org] = str(exc)
+    finally:
+        os.close(dfd)
+    # Key sharing: an anchor whose key is ca.crt's, or another anchor's, is ambiguous.
+    keys: dict[bytes, list[str]] = {}
+    for org, cert in extra.items():
+        keys.setdefault(_spki_der(cert), []).append(org)
+    ca_key = _spki_der(ca)
+    for key, orgs in keys.items():
+        for org in orgs:
+            if key == ca_key:
+                unusable[org] = "shares its key with ca.crt"
+            elif len(orgs) > 1:
+                unusable[org] = f"shares its key with anchor(s) {sorted(set(orgs) - {org})}"
+            else:
+                anchors[org] = extra[org]
+    log = logging.getLogger(__name__)
+    for org, why in sorted(unusable.items()):
+        k = (str(d), org, why)
+        if k not in _LOGGED_UNUSABLE:
+            _LOGGED_UNUSABLE.add(k)
+            log.warning("pki: anchor for org %s in %s is unusable (%s); its nodes are "
+                        "refused", org, d, why)
+    return AnchorSet(anchors, unusable)
+
+
+def add_anchor(pki_dir: Path, org: str, cert_pem: bytes) -> Path:
+    """Register ``cert_pem`` as the CA of ``org`` (atomic write, mode 0644).
+
+    Refuses the default org, an invalid org name, a non-CA cert, and a CA key already
+    registered under a DIFFERENT org (including ``ca.crt``): that would make every one of
+    its nodes verify under two anchors, and so be refused. Replacing an org's own anchor
+    (rotation) is allowed.
+    """
+    import tempfile
+    if org == DEFAULT_ORG:
+        raise ValueError(f"the {DEFAULT_ORG!r} org is ca.crt; it cannot be added as an anchor")
+    if not _valid_org(org):
+        raise ValueError(f"invalid org name {org!r}: the node-id shape (lowercase letters, "
+                         "digits, dot, dash, underscore; 1-63 chars)")
+    cert = _parse_anchor(cert_pem, "anchor certificate")
+    d = Path(pki_dir)
+    spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    mine = cert.public_key().public_bytes(*spki)
+    current = load_anchors(d)
+    for other in current.orgs():
+        if other != org and current._anchors[other].public_key().public_bytes(*spki) == mine:
+            raise ValueError(f"this CA key is already the anchor of org {other!r}")
+    adir = d / ANCHORS_DIR
+    adir.mkdir(mode=0o755, exist_ok=True)
+    target = adir / f"{org}.crt"
+    fd, tmp = tempfile.mkstemp(dir=adir, prefix=f".{org}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(cert.public_bytes(serialization.Encoding.PEM))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return target
+
+
 # SSL context builders moved to ``blastbox.tls`` (stdlib-only, so the worker can use them without
 # pulling ``cryptography``). Re-exported here for callers that already import from ``pki``.
 from blastbox.tls import client_ssl_context, server_ssl_context  # noqa: E402,F401

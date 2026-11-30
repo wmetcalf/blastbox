@@ -376,7 +376,7 @@ class TestTheSessionTokenIsNotACapability:
     def test_a_token_from_another_deployment_is_refused(self, store, pki_dir):
         c = client(store, pki_dir)
         queued(store)
-        forged = node_auth.issue_session("alpha", secret=b"another server's secret key!!!")
+        forged = node_auth.issue_session("alpha", org="loadout", secret=b"another server's secret key!!!")
         r = _claim(c, pki_dir, "alpha", engine="clamav", token=forged)
         assert r.status_code == 401
         assert store.get("job-1").status == JobStatus.QUEUED
@@ -395,7 +395,7 @@ class TestTheSessionTokenIsNotACapability:
         c = client(store, pki_dir)
         queued(store)
         stale = node_auth.issue_session(
-            "alpha", secret=node_auth.challenge_secret(pki_dir),
+            "alpha", org="loadout", secret=node_auth.challenge_secret(pki_dir),
             now=time.time() - node_auth.SESSION_TTL_S - 5)
         assert _claim(c, pki_dir, "alpha", engine="clamav",
                       token=stale).status_code == 401

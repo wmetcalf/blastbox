@@ -333,27 +333,52 @@ def vet_tar(fileobj: Any, *, max_members: int, max_total_bytes: int,
     fileobj.seek(0)
 
 
-def node_cert_sha256(pki_dir: Path, node_id: str) -> str | None:
-    """sha256 (hex) of the DER of the verifying cert for ``node_id`` with the latest not_after."""
+@dataclass(frozen=True)
+class NodeCertInfo:
+    """The node's verifying cert with the latest not_after, and the org that vouches for it."""
+
+    sha256: str                 #: sha256 (hex) of the cert's DER
+    pem: bytes
+    org: str
+    anchor_sha256: str          #: sha256 (hex) of the verifying anchor's DER
+
+
+def node_cert_info(pki_dir: Path, node_id: str) -> NodeCertInfo | None:
+    """The verifying cert for ``node_id`` with the latest not_after, across every org's
+    anchor, or None. None too when the node id verifies under two different orgs: the same
+    rule as ``placement.fleet_identities``, which drops such a node from the fleet."""
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
 
-    from blastbox.host.pki import load_trust_anchor, node_identity
+    from blastbox.host.pki import AnchoredIdentity, load_anchors
+    from blastbox.host.placement import _read_cert_file
 
     try:
-        ca = load_trust_anchor(Path(pki_dir))
+        anchors = load_anchors(Path(pki_dir))
     except Exception:                                   # noqa: BLE001 - no CA verifies nothing
         return None
-    best: tuple[Any, bytes] | None = None
+    best: tuple[AnchoredIdentity, bytes] | None = None
+    orgs: set[str] = set()
     for crt in sorted(Path(pki_dir).glob("*.crt")):
         try:
-            pem = crt.read_bytes()
-            ident = node_identity(ca, pem)
+            pem = _read_cert_file(crt)
+            a = anchors.identify(pem)
         except Exception:                               # noqa: BLE001
             continue
-        if ident.node_id != node_id:
+        if a.ident.node_id != node_id:
             continue
-        if best is None or ident.not_after > best[0]:
-            der = x509.load_pem_x509_certificate(pem).public_bytes(serialization.Encoding.DER)
-            best = (ident.not_after, der)
-    return hashlib.sha256(best[1]).hexdigest() if best else None
+        orgs.add(a.org)
+        if best is None or a.ident.not_after > best[0].ident.not_after:
+            best = (a, pem)
+    if best is None or len(orgs) != 1:
+        return None
+    a, pem = best
+    der = x509.load_pem_x509_certificate(pem).public_bytes(serialization.Encoding.DER)
+    return NodeCertInfo(sha256=hashlib.sha256(der).hexdigest(), pem=pem, org=a.org,
+                        anchor_sha256=a.anchor_sha256)
+
+
+def node_cert_sha256(pki_dir: Path, node_id: str) -> str | None:
+    """sha256 (hex) of the DER of the verifying cert for ``node_id`` with the latest not_after."""
+    info = node_cert_info(pki_dir, node_id)
+    return info.sha256 if info else None
