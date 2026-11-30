@@ -49,6 +49,8 @@ from blastbox.host.pki import NodeGrants
 
 __all__ = [
     "fleet_grants",
+    "fleet_identities",
+    "FleetEntry",
     "Candidate",
     "eligible",
     "rank",
@@ -143,7 +145,8 @@ def fleet_grants(
     THE READER'S OWN CERTIFICATES, and nothing a node published. That is the whole point:
     :func:`eligible` needs a `Mapping[node_id, NodeGrants]`, and if that mapping came from the
     registry then a node could widen itself by writing a bigger number. It comes from here
-    instead -- the certificates on this host, verified against this host's trust anchor -- so
+    instead -- the certificates on this host, verified against this host's trust anchors
+    (every org's; a view of :func:`fleet_identities`) -- so
     what a node claims cannot influence what it is permitted.
 
     EVERY ``*.crt``, not just ``node-*.crt``. `pki issue-node --out` lets an operator name the
@@ -162,38 +165,75 @@ def fleet_grants(
     and issue #178 tracks. Without that binding a node can publish under another node's id and
     inherit its grants here, so this resolver is a necessary half, not a sufficient one.
     """
+    return {node: e.grants for node, e in fleet_identities(pki_dir, log=log).items()}
+
+
+@dataclass(frozen=True)
+class FleetEntry:
+    """One node's grants and the org (trust anchor) that vouches for it."""
+
+    grants: NodeGrants
+    org: str
+    anchor_sha256: str
+
+
+def fleet_identities(
+    pki_dir: Path | str,
+    *,
+    log: Callable[..., None] | None = None,
+) -> dict[str, FleetEntry]:
+    """Every verifiable node id -> its grants and org; :func:`fleet_grants` is a view of this.
+
+    Certs are verified against EVERY anchor of the dir (``pki.load_anchors``); one that
+    verifies under none, or under more than one, is absent. Two certs for one node id under
+    the SAME org merge to the intersection of their grants, as before. A node id seen under
+    two DIFFERENT orgs is DROPPED -- absent, logged once -- never merged: two authorities
+    disagreeing about who a node is is not resolved by intersecting what each allows.
+    A broken anchor set verifies nobody (the result is empty).
+    """
     from pathlib import Path as _Path
 
-    from blastbox.host.pki import load_trust_anchor, node_identity
+    from blastbox.host.pki import load_anchors
 
     d = _Path(pki_dir)
-    out: dict[str, NodeGrants] = {}
+    out: dict[str, FleetEntry] = {}
     try:
-        ca = load_trust_anchor(d)
+        anchors = load_anchors(d)
     except Exception as exc:                      # noqa: BLE001 - any CA problem is "verify nothing"
         if log:
             log("placement_fleet_grants_no_ca pki_dir=%s err=%s note=no node can be verified, "
                 "so no node is eligible", d, exc)
         return out
+    dropped: set[str] = set()
     for crt in sorted(d.glob("*.crt")):
         try:
-            ident = node_identity(ca, _read_cert_file(crt))
+            a = anchors.identify(_read_cert_file(crt))
         except Exception:                          # noqa: BLE001 - one bad file is not a fleet outage
             continue
-        prior = out.get(ident.node_id)
-        if prior is not None and prior != ident.grants:
+        node_id = a.ident.node_id
+        if node_id in dropped:
+            continue
+        prior = out.get(node_id)
+        if prior is not None and prior.org != a.org:
+            del out[node_id]
+            dropped.add(node_id)
+            if log:
+                log("placement_fleet_org_conflict node_id=%s orgs=%s,%s note=one node id "
+                    "under two orgs; dropped from the fleet", node_id,
+                    *sorted((prior.org, a.org)))
+            continue
+        if prior is not None and prior.grants != a.ident.grants:
             # TWO verifiable certificates for one node id, disagreeing about what it may do.
             # Take the INTERSECTION rather than the first or the last: the filesystem order of
             # two files is not an authorisation decision, and during a re-issue both exist.
-            merged = prior.intersect(ident.grants)
             if log:
                 log("placement_fleet_grants_conflict node_id=%s note=two verifiable certs "
-                    "disagree; taking the intersection", ident.node_id)
-            out[ident.node_id] = merged
+                    "disagree; taking the intersection", node_id)
+            out[node_id] = FleetEntry(prior.grants.intersect(a.ident.grants), a.org,
+                                      a.anchor_sha256)
             continue
-        out[ident.node_id] = ident.grants
+        out[node_id] = FleetEntry(a.ident.grants, a.org, a.anchor_sha256)
     return out
-
 
 def eligible(
     view: Sequence[NodeRecord],

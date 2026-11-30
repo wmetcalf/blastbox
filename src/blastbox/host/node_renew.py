@@ -43,12 +43,16 @@ from cryptography.x509.oid import NameOID
 
 from blastbox.host.pki import _NODE_ID_RE as _PKI_NODE_ID
 from blastbox.host.pki import (
+    DEFAULT_ORG,
     MAX_NODE_CERT_DAYS,
+    AnchorSet,
     CertAuthority,
     NodeGrants,
     NodeIdentity,
     OID_RECEIPT_SIGNER,
     TrustAnchor,
+    _valid_org,
+    load_anchors,
     load_trust_anchor,
     node_identity,
 )
@@ -114,7 +118,16 @@ def sign_renew_proof(key: ec.EllipticCurvePrivateKey, node_id: str, csr_pem: str
     return base64.b64encode(sig).decode()
 
 
-def verify_renew_proof(anchor: CertAuthority | TrustAnchor, node_id: str, csr_pem: str,
+def _identify(anchor: CertAuthority | TrustAnchor | AnchorSet, pem: bytes
+              ) -> tuple[NodeIdentity, str | None]:
+    """(identity, org) of a node cert; the org is None for a single explicit anchor."""
+    if isinstance(anchor, AnchorSet):
+        a = anchor.identify(pem)
+        return a.ident, a.org
+    return node_identity(anchor, pem), None
+
+
+def verify_renew_proof(anchor: CertAuthority | TrustAnchor | AnchorSet, node_id: str, csr_pem: str,
                        cert_pem: str, issued_at: object, signature_b64: str, *,
                        now: float, max_skew: float,
                        current_keys: set[bytes] | None = None) -> NodeIdentity:
@@ -136,7 +149,7 @@ def verify_renew_proof(anchor: CertAuthority | TrustAnchor, node_id: str, csr_pe
     except (binascii.Error, ValueError, TypeError):
         raise RenewRefused("signature is not base64") from None
     try:
-        ident = node_identity(anchor, cert_pem.encode("utf-8"))
+        ident, _ = _identify(anchor, cert_pem.encode("utf-8"))
     except Exception:                                   # noqa: BLE001 - any verify failure
         raise RenewRefused("proof certificate does not verify", identity=True) from None
     if ident.node_id != node_id:
@@ -154,12 +167,22 @@ def verify_renew_proof(anchor: CertAuthority | TrustAnchor, node_id: str, csr_pe
     return ident
 
 
-def _renew_dir(pki_dir: Path, *, create: bool = False) -> Path:
+def _check_org(org: str) -> None:
+    if org != DEFAULT_ORG and not _valid_org(org):
+        raise ValueError(f"invalid org {org!r}")
+
+
+def _renew_dir(pki_dir: Path, *, create: bool = False, org: str = DEFAULT_ORG) -> Path:
+    """``renew/`` for the default org, ``renew/<org>/`` for any other: each org's CA host
+    drains its own queue and nothing else."""
+    _check_org(org)
     d = Path(pki_dir) / RENEW_DIR
+    dirs = [d] if org == DEFAULT_ORG else [d, d / org]
     if create:
-        d.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(d, 0o700)          # an existing dir may predate this mode
-    return d
+        for x in dirs:
+            x.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(x, 0o700)          # an existing dir may predate this mode
+    return dirs[-1]
 
 
 def queue_csr(pki_dir: Path, node_id: str, csr_pem: bytes, *, cert_pem: bytes,
@@ -169,7 +192,9 @@ def queue_csr(pki_dir: Path, node_id: str, csr_pem: bytes, *, cert_pem: bytes,
     """Validate ``csr_pem`` and its proof for ``node_id``; queue them, newest-wins, one file
     per node, as JSON ``{csr_pem, cert_pem, issued_at, signature}``.
 
-    ``anchor`` defaults to this PKI dir's own ``ca.crt`` (the ingress's trust anchor).
+    ``anchor`` defaults to this PKI dir's own trust anchors (``ca.crt`` and every
+    ``anchors/<org>.crt``); the entry is queued in the node's ORG's queue (see
+    :func:`_renew_dir`), so only that org's CA host ever reads it.
     """
     if not _NODE_ID.match(node_id):
         raise RenewRefused("invalid node id")
@@ -196,27 +221,40 @@ def queue_csr(pki_dir: Path, node_id: str, csr_pem: bytes, *, cert_pem: bytes,
     except UnicodeDecodeError:
         raise RenewRefused("CSR and certificate must be UTF-8 PEM") from None
     explicit = anchor is not None
+    verifier: CertAuthority | TrustAnchor | AnchorSet
     if anchor is None:
         try:
-            anchor = load_trust_anchor(Path(pki_dir))
+            verifier = load_anchors(Path(pki_dir))
         except OSError:
             raise                                       # the caller's 503
-        except Exception:                               # noqa: BLE001 - a garbled ca.crt
-            raise OSError(errno.EIO, f"{pki_dir}/ca.crt is not a certificate") from None
+        except Exception:                               # noqa: BLE001 - a garbled anchor
+            raise OSError(errno.EIO, f"{pki_dir}: a trust anchor is not usable") from None
+    else:
+        verifier = anchor
     # The node's current certs as THIS ingress holds them (regular files only; a dir with
     # anything else raises NonRegularEntries, the route's 503).
     cur = _find_current(Path(pki_dir), node_id, anchor=anchor if explicit else None)
-    verify_renew_proof(anchor, node_id, csr_text, cert_text, issued_at, signature,
+    verify_renew_proof(verifier, node_id, csr_text, cert_text, issued_at, signature,
                        now=time.time() if now is None else now,
                        max_skew=RENEW_PROOF_MAX_SKEW_S,
                        current_keys=cur.keys if cur else set())
+    if cur is None:                         # (an empty current_keys already refused)
+        raise RenewRefused("no current certificate", identity=True)
+    org = cur.org
+    if isinstance(verifier, AnchorSet):
+        try:
+            proof_org = _identify(verifier, cert_text.encode("utf-8"))[1]
+        except Exception:                               # noqa: BLE001 - verified just above
+            proof_org = None
+        if proof_org != org:
+            raise RenewRefused("proof certificate is not under the node's org", identity=True)
     entry = json.dumps({"csr_pem": csr_text, "cert_pem": cert_text,
                         "issued_at": issued_at, "signature": signature},
                        sort_keys=True).encode()
     if len(entry) > MAX_QUEUE_ENTRY_BYTES:      # the CA host would refuse it unread
         raise RenewRefused("renewal request too large")
 
-    d = _renew_dir(pki_dir, create=True)
+    d = _renew_dir(pki_dir, create=True, org=org)
     target = d / f"{node_id}.csr"
     if not target.exists():
         try:
@@ -304,6 +342,8 @@ class _Current:
     idents: list[NodeIdentity]          #: every verifying cert's identity
     keys: set[bytes]                    #: every verifying cert's public key (SPKI DER)
     others: list[tuple[Path, bytes]]    #: the rest, superseded by a renewal
+    #: The org whose anchor verified them (the default org for an explicit ``anchor``).
+    org: str = DEFAULT_ORG
 
 
 class NonRegularEntries(OSError):
@@ -339,9 +379,11 @@ def _find_current(pki_dir: Path, node_id: str,
     :func:`blastbox.host.placement.fleet_grants` applies on the ingress, so a renewal can
     never restore a grant a narrower cert beside it is withholding.
 
-    ``anchor`` None verifies against the dir's own ``ca.crt`` (the ingress serving its own
-    certs). The CA host passes ITS OWN CA instead: a node dir is the ingress's to write,
-    so its ``ca.crt`` may not decide what the real CA signs.
+    ``anchor`` None verifies against the dir's own trust anchors (``ca.crt`` and every
+    ``anchors/<org>.crt``: the ingress serving its own certs); a node id whose certs verify
+    under two different orgs has no current cert (None), as it is absent from the fleet.
+    The CA host passes ITS OWN CA instead: a node dir is the ingress's to write, so its
+    anchors may not decide what the real CA signs.
 
     PKI and node dirs must contain REGULAR files: a dir with any other *.crt entry (a
     symlink, FIFO, directory...) raises :class:`NonRegularEntries`, and nothing in it is
@@ -357,14 +399,18 @@ def _find_current(pki_dir: Path, node_id: str,
         bad = _non_regular(d)
         if bad:
             raise NonRegularEntries(d, bad)
+    verifier: CertAuthority | TrustAnchor | AnchorSet
     if anchor is None:
         try:
-            anchor = load_trust_anchor(d)
+            verifier = load_anchors(d)
         except OSError:
             raise
         except Exception:                               # noqa: BLE001 - garbled CA: verify nothing
             return None
+    else:
+        verifier = anchor
     found: list[tuple[Path, bytes, NodeIdentity]] = []
+    orgs: set[str] = set()
     for crt in sorted(d.glob("*.crt")):
         try:
             # Bounded, no-follow, FIFO-safe: the dir may be someone else's to write.
@@ -379,12 +425,13 @@ def _find_current(pki_dir: Path, node_id: str,
             # non-regular entry after all -- never "no cert here".
             raise NonRegularEntries(d, [crt]) from None
         try:
-            ident = node_identity(anchor, pem)
+            ident, org = _identify(verifier, pem)
         except Exception:                               # noqa: BLE001 - one bad file is not fatal
             continue
         if ident.node_id == node_id:
             found.append((crt, pem, ident))
-    if not found:
+            orgs.add(org or DEFAULT_ORG)
+    if not found or len(orgs) != 1:
         return None
     best = max(found, key=lambda f: f[2].not_after)
     grants: NodeGrants | None = None
@@ -395,7 +442,8 @@ def _find_current(pki_dir: Path, node_id: str,
                     idents=[f[2] for f in found],
                     keys={_spki(x509.load_pem_x509_certificate(f[1]).public_key())
                           for f in found},
-                    others=[(f[0], f[1]) for f in found if f is not best])
+                    others=[(f[0], f[1]) for f in found if f is not best],
+                    org=next(iter(orgs)))
 
 
 def current_cert(pki_dir: Path, node_id: str) -> bytes | None:
@@ -536,7 +584,8 @@ def _locked(dirs: list[Path], timeout: float | None = None):
 
 
 def sign_pending(ca: CertAuthority, pki_dir: Path, *, days: int = 7,
-                 node_dirs: list[Path] | None = None) -> list[tuple[str, str]]:
+                 node_dirs: list[Path] | None = None,
+                 org: str = DEFAULT_ORG) -> list[tuple[str, str]]:
     """Sign every queued CSR with its node's CURRENT grants. Returns (node_id, outcome).
 
     ``pki_dir`` holds the CA key. ``node_dirs`` are further PKI dirs whose certs authorise
@@ -555,11 +604,17 @@ def sign_pending(ca: CertAuthority, pki_dir: Path, *, days: int = 7,
     vanished meanwhile, the CSR is kept and the next run redoes the whole renewal; a partly
     published one converges then (``pki_dir`` records it, see :data:`PUBLISHING_DIR`).
 
-    Raises ValueError for an out-of-range ``days``, and OSError when a node dir cannot be
-    locked (an unreachable mount), BEFORE touching any queue.
+    ``org`` picks WHICH queue is drained in each dir -- ``renew/`` for the default org,
+    ``renew/<org>/`` otherwise -- and ``ca`` must be that org's CA. Another org's queue is
+    never read, signed or deleted: on a shared ingress the loadout CA host would otherwise
+    refuse (and so discard) every CSR it cannot verify, which is all of another org's.
+
+    Raises ValueError for an out-of-range ``days`` or an invalid ``org``, and OSError when
+    a node dir cannot be locked (an unreachable mount), BEFORE touching any queue.
     """
     if not 1 <= days <= MAX_NODE_CERT_DAYS:
         raise ValueError(f"node cert lifetime must be 1..{MAX_NODE_CERT_DAYS} days, got {days}")
+    _check_org(org)
     every = _dirs(pki_dir, node_dirs)
     results: list[tuple[str, str]] = []
     with _locked(every):
@@ -572,7 +627,7 @@ def sign_pending(ca: CertAuthority, pki_dir: Path, *, days: int = 7,
             results.append((f"<{d}>", f"deferred: {LINKS_REFUSED} ({names})"))
         for qdir in every:
             try:
-                results += _drain(ca, qdir, days, every, bad, ledger=Path(pki_dir))
+                results += _drain(ca, qdir, days, every, bad, ledger=Path(pki_dir), org=org)
             except OSError as exc:
                 # One queue going bad mid-run (a mount dropping) must not abort the others,
                 # nor lose the outcomes already reached; say it, so the run exits 2.
@@ -580,15 +635,25 @@ def sign_pending(ca: CertAuthority, pki_dir: Path, *, days: int = 7,
     return results
 
 
-def _open_queue(qdir: Path) -> int | None:
-    """Pin ``qdir``'s ``renew/`` once, never through a link; None if there is no such dir.
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_queue(qdir: Path, org: str = DEFAULT_ORG) -> int | None:
+    """Pin ``qdir``'s queue for ``org`` once, never through a link; None if there is none.
 
     Everything after works relative to this descriptor: the ingress owns ``qdir`` and can
-    swap ``renew/`` for a link to anywhere on the CA host at any moment.
+    swap ``renew/`` (or ``renew/<org>/``) for a link to anywhere on the CA host at any
+    moment, so each component is opened relative to the last, without following links.
     """
+    _check_org(org)
     try:
-        return os.open(_renew_dir(qdir),
-                       os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(_renew_dir(qdir), _DIR_FLAGS)
+        if org == DEFAULT_ORG:
+            return fd
+        try:
+            return os.open(org, _DIR_FLAGS, dir_fd=fd)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -605,8 +670,8 @@ def _lstat_at(name: str, dfd: int) -> os.stat_result | None:
 
 
 def _drain(ca: CertAuthority, qdir: Path, days: int, every: list[Path],
-           bad: frozenset[Path] = frozenset(), *, ledger: Path | None = None
-           ) -> list[tuple[str, str]]:
+           bad: frozenset[Path] = frozenset(), *, ledger: Path | None = None,
+           org: str = DEFAULT_ORG) -> list[tuple[str, str]]:
     """Sign what ``qdir``'s ingress queued.
 
     A CSR being worked on is ``<id>.csr.signing``, and it is never renamed back: a kept
@@ -615,7 +680,7 @@ def _drain(ca: CertAuthority, qdir: Path, days: int, every: list[Path],
     a name the ingress may be writing, which needs no hard links and has no window.
     """
     results: list[tuple[str, str]] = []
-    dfd = _open_queue(qdir)
+    dfd = _open_queue(qdir, org)
     if dfd is None:
         return results
     try:
@@ -866,7 +931,8 @@ class PartialRevoke(OSError):
         self.removed, self.unlocked, self.failed = removed, unlocked, failed
 
 
-def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None) -> list[Path]:
+def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None,
+           org: str = DEFAULT_ORG) -> list[Path]:
     """Revoke ``node_id``: delete its certs and queued CSRs in every node dir.
 
     Revocation must not be blockable, and must not lose to a renewal in flight. So each
@@ -877,11 +943,14 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None) 
     whose lock never comes (a hostile ingress can hold its own; it can also rewrite its
     own dir at will) or that cannot be revoked at all is reported by
     :class:`PartialRevoke`; the others are revoked regardless. Certs are matched by verifying them (expired ones too) against ``pki_dir``'s
-    CA, never a node dir's own ``ca.crt``. Returns the cert files removed.
-    Raises ValueError for a malformed node id, OSError for an unreadable CA.
+    CA, never a node dir's own ``ca.crt``. Queued CSRs are deleted from ``org``'s queue
+    only (``pki_dir``'s CA is that org's): another org's node of the same name is not
+    touched. Returns the cert files removed.
+    Raises ValueError for a malformed node id or org, OSError for an unreadable CA.
     """
     if not _PKI_NODE_ID.match(node_id):
         raise ValueError(f"invalid node id {node_id!r}")
+    _check_org(org)
     anchor = load_trust_anchor(Path(pki_dir))
     out: dict[str, Path] = {}
     for p in [Path(pki_dir), *(Path(p) for p in node_dirs or [])]:
@@ -897,10 +966,10 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None) 
         sorted order renew-pending locks in, and the two would wait on each other."""
         try:
             with _locked([d], timeout=wait):
-                gone, errs = _revoke_in(anchor, d, node_id)
+                gone, errs = _revoke_in(anchor, d, node_id, org)
                 got = True
         except OSError:                       # the lock did not come: revoke anyway
-            gone, errs = _revoke_in(anchor, d, node_id)
+            gone, errs = _revoke_in(anchor, d, node_id, org)
             got = False
         removed.extend(g for g in gone if g not in removed)
         errors_by_dir[d] = errs               # the latest pass is what stands
@@ -931,7 +1000,8 @@ def revoke(pki_dir: Path, node_id: str, *, node_dirs: list[Path] | None = None) 
     return removed
 
 
-def _revoke_in(anchor: TrustAnchor, d: Path, node_id: str) -> tuple[list[Path], list[str]]:
+def _revoke_in(anchor: TrustAnchor, d: Path, node_id: str,
+               org: str = DEFAULT_ORG) -> tuple[list[Path], list[str]]:
     """Revoke in one dir, file by file: one unreadable file must not shield the rest."""
     removed: list[Path] = []
     errors: list[str] = []
@@ -953,7 +1023,7 @@ def _revoke_in(anchor: TrustAnchor, d: Path, node_id: str) -> tuple[list[Path], 
         except OSError as exc:                   # cannot tell: it MAY be the node's
             errors.append(f"{crt.name}: {exc.strerror or exc}")
     try:
-        dfd = _open_queue(d)            # pinned: never through a renew/ swapped for a link
+        dfd = _open_queue(d, org)       # pinned: never through a renew/ swapped for a link
         if dfd is not None:
             try:
                 for name in (f"{node_id}.csr", f"{node_id}.csr.signing"):

@@ -43,7 +43,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:                       # pragma: no cover - typing only
-    from blastbox.host.pki import NodeIdentity, TrustAnchor
+    from collections.abc import Callable
+
+    from blastbox.host.pki import AnchoredIdentity, AnchorSet, NodeIdentity, TrustAnchor
 
 #: How long a challenge is valid. Short: it exists to make a captured signature useless,
 #: and every legitimate claim redeems one within a round trip of minting it.
@@ -463,11 +465,44 @@ def admit_identity(
     of the identity half rather than two -- `SelfGrants` records what this codebase paid
     for having two copies of "may I run this".
     """
+    from blastbox.host.pki import node_identity
+
+    return _admit(lambda pem: node_identity(anchor, pem), cert_pem, challenge=challenge,
+                  scope=scope, signature=signature, secret=secret, now=now)
+
+
+def admit_anchored(
+    anchors: "AnchorSet",
+    cert_pem: bytes,
+    *,
+    challenge: str,
+    scope: str,
+    signature: bytes,
+    secret: bytes,
+    now: float | None = None,
+) -> "AnchoredIdentity":
+    """:func:`admit_identity` against every org's trust anchor; also says WHICH org.
+
+    A cert that verifies under no anchor, or under more than one, is refused.
+    """
+    found: "list[AnchoredIdentity]" = []
+
+    def _identify(pem: bytes) -> "NodeIdentity":
+        a = anchors.identify(pem)
+        found.append(a)
+        return a.ident
+
+    _admit(_identify, cert_pem, challenge=challenge, scope=scope, signature=signature,
+           secret=secret, now=now)
+    return found[0]
+
+
+def _admit(identify: "Callable[[bytes], NodeIdentity]", cert_pem: bytes, *, challenge: str, scope: str, signature: bytes,
+           secret: bytes, now: float | None) -> "NodeIdentity":
+    """The one implementation of the identity half; ``identify`` is the verifier."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec
-
-    from blastbox.host.pki import node_identity
 
     _check_challenge(challenge, scope, secret=secret, now=now)
 
@@ -477,7 +512,7 @@ def admit_identity(
     # that check was written here first and mutation testing showed it dead: deleting it
     # failed nothing, because nothing can reach it.
     try:
-        ident = node_identity(anchor, cert_pem)
+        ident = identify(cert_pem)
     except Exception as exc:            # noqa: BLE001 - any verify problem is a refusal
         raise ClaimRefused(f"certificate does not verify: {exc}") from None
 

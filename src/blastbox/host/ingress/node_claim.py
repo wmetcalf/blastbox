@@ -583,9 +583,9 @@ def resolve_pki_dir(pki_dir: "Path | str | None" = None) -> Path | None:
     if not anchor.exists():
         return None                     # genuinely not opted in
     try:
-        from blastbox.host.pki import load_trust_anchor
+        from blastbox.host.pki import load_anchors
 
-        load_trust_anchor(d)
+        load_anchors(d)                 # ca.crt AND every anchors/<org>.crt
     except Exception as exc:            # noqa: BLE001 - present but unreadable or malformed
         # NOT None. A truncated ca.crt mid re-issue, or a permissions mistake, used to read as
         # "no PKI": the routes silently vanished for the life of the process, DB-backed nodes
@@ -721,7 +721,7 @@ def register_node_claim_routes(
     if _open:
         _log.warning("node_claim: %s", _open)
 
-    from blastbox.host.pki import load_trust_anchor
+    from blastbox.host.pki import DEFAULT_ORG, load_anchors
 
     router = APIRouter(prefix="/v1/nodes", tags=["nodes"])
     _jobs_dir = Path(job_root or os.environ.get("BLASTBOX_JOB_ROOT", "/var/lib/blastbox/jobs"))
@@ -786,8 +786,9 @@ def register_node_claim_routes(
                       "filename": job.filename},
         }
 
-    def _anchor():
-        """Loaded PER REQUEST, not once at startup.
+    def _anchors():
+        """Every org's trust anchor (``ca.crt`` + ``anchors/<org>.crt``), loaded PER REQUEST,
+        not once at startup.
 
         Re-issuing the CA, or adding a node, must take effect without restarting ingress --
         and more importantly a cached anchor would keep verifying against a CA an operator
@@ -795,7 +796,7 @@ def register_node_claim_routes(
         verification holds no cache: every cached authorisation verdict this codebase has
         had produced a defect, five of them from one cache.
         """
-        return load_trust_anchor(resolved)
+        return load_anchors(resolved)
 
     @router.get("/challenge")
     def challenge() -> dict[str, Any]:
@@ -872,15 +873,27 @@ def register_node_claim_routes(
         that has lapsed or been removed since the token was issued resolves to absent here,
         so the node is refused within the token's lifetime rather than at its expiry.
         """
-        from blastbox.host.placement import fleet_grants
+        _refresh_fleet()
+        return _grants_cache["map"].get(node_id)
+
+    def _org_now(node_id: str) -> "str | None":
+        """The org whose anchor vouches for this node, from the same read as `_grants_now`.
+        None when the node is not in the fleet (including a node id under two orgs)."""
+        _refresh_fleet()
+        entry = _grants_cache["ids"].get(node_id)
+        return entry.org if entry is not None else None
+
+    def _refresh_fleet() -> None:
+        from blastbox.host.placement import fleet_identities
 
         sig = _pki_signature()
         now = time.time()
         if sig != _grants_cache["sig"] or now >= _grants_cache["until"]:
-            _grants_cache["map"] = fleet_grants(resolved)
+            ids = fleet_identities(resolved, log=_log.warning)
+            _grants_cache["ids"] = ids
+            _grants_cache["map"] = {n: e.grants for n, e in ids.items()}
             _grants_cache["sig"] = sig
             _grants_cache["until"] = now + _GRANTS_CACHE_TTL_S
-        return _grants_cache["map"].get(node_id)
 
     def _refuse_irregular_pki_dir() -> None:
         """503 up front: links and other non-regular cert entries are refused for renewal.
@@ -949,8 +962,13 @@ def register_node_claim_routes(
             _log.warning("node_claim: session refused, signature is not base64")
             raise HTTPException(status_code=403, detail=_REFUSED) from None
         try:
-            ident = node_auth.admit_identity(
-                _anchor(), req.cert_pem.encode(), challenge=req.challenge,
+            anchors = _anchors()
+        except Exception as exc:        # noqa: BLE001 - a broken anchor set verifies nobody
+            _log.warning("node_claim: session refused, trust anchors unusable: %s", exc)
+            raise HTTPException(status_code=503, detail="trust anchors unavailable") from None
+        try:
+            anchored = node_auth.admit_anchored(
+                anchors, req.cert_pem.encode(), challenge=req.challenge,
                 scope=node_auth.SCOPE_CLAIM_NEXT, signature=signature, secret=_secret())
         except node_auth.ClaimRefused as exc:
             # NAME THE LIKELIEST CAUSE. "challenge was not issued by this server" behind a
@@ -964,7 +982,21 @@ def register_node_claim_routes(
                         f"location on every host")
             _log.warning("node_claim: session refused: %s%s", exc, hint)
             raise HTTPException(status_code=403, detail=_REFUSED) from None
-        _log.info("node_claim: session opened for node=%s", ident.node_id)
+        ident = anchored.ident
+        # The token names the node id only, and grants are resolved per request from the
+        # certs ON THIS HOST. So the org that proved this identity must be the org those
+        # certs are under: else one org's CA could mint a cert named like another org's
+        # node and inherit its grants. A node with no cert here yet may open a session
+        # only under the default org (it is granted nothing until one appears).
+        fleet_org = _org_now(ident.node_id)
+        if fleet_org != anchored.org and not (fleet_org is None
+                                              and anchored.org == DEFAULT_ORG):
+            _log.warning("node_claim: session refused for node=%s: proved under org %s, "
+                         "enrolled here under %s", ident.node_id, anchored.org,
+                         fleet_org or "no org")
+            raise HTTPException(status_code=403, detail=_REFUSED)
+        _log.info("node_claim: session opened for node=%s org=%s", ident.node_id,
+                  anchored.org)
         return {
             "token": node_auth.issue_session(ident.node_id, secret=_secret()),
             "expires_in": node_auth.SESSION_TTL_S,
@@ -1148,6 +1180,7 @@ def register_node_claim_routes(
             "job": job.to_node_dict(),
             "run": _run_block(job),
             "node_id": node_id,
+            "node_org": _org_now(node_id) or DEFAULT_ORG,
             # The receipt, not just the claim id: see node_auth.claim_receipt for why
             # knowing a claim id must not be sufficient to write to a job.
             "receipt": node_auth.claim_receipt(
@@ -1190,13 +1223,15 @@ def register_node_claim_routes(
     #: kept authorising a lapsed identity indefinitely, which broke the one revocation
     #: mechanism this design has ("stop renewing"). Removal and replacement do change the
     #: signature and are caught immediately; expiry needs the clock. Reviewed and confirmed.
-    _grants_cache: "dict[str, Any]" = {"sig": None, "map": {}, "until": 0.0}
+    _grants_cache: "dict[str, Any]" = {"sig": None, "map": {}, "ids": {}, "until": 0.0}
 
     def _pki_signature() -> tuple:
+        # anchors/ too: adding or removing an org's anchor re-verifies the fleet at once
+        # (removal is in any case caught by the deadline, within _GRANTS_CACHE_TTL_S).
         try:
             return tuple(sorted(
-                (c.name, c.stat().st_mtime_ns, c.stat().st_size)
-                for c in resolved.glob("*.crt")))
+                (str(c.relative_to(resolved)), c.stat().st_mtime_ns, c.stat().st_size)
+                for c in [*resolved.glob("*.crt"), *(resolved / "anchors").glob("*.crt")]))
         except OSError:
             return ("unreadable", time.time())
 

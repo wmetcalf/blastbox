@@ -1601,12 +1601,33 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             f"  ca.key  (issuing key -- keep on issuing hosts only, 0600)      : {pki_dir / 'ca.key'}"
         )
         return 0
+    if args.pki_action == "add-anchor":
+        # Verify-only material: never loads or generates a CA key.
+        from blastbox.host.pki import add_anchor
+        try:
+            path = add_anchor(pki_dir, args.org, Path(args.cert).read_bytes())
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"anchor for org {args.org} -> {path}")
+        return 0
+    if args.pki_action == "list-anchors":
+        from blastbox.host.pki import load_anchors
+        try:
+            anchors = load_anchors(pki_dir)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        for org in anchors.orgs():
+            print(f"{org}\tsha256:{anchors.anchor_sha256(org)}")
+        return 0
     if args.pki_action == "revoke-node":
         from blastbox.host.node_renew import revoke
         from blastbox.host.node_renew import PartialRevoke
         try:
             removed = revoke(pki_dir, args.node_id,
-                             node_dirs=[Path(p) for p in args.node_dir] or None)
+                             node_dirs=[Path(p) for p in args.node_dir] or None,
+                             org=args.org)
         except PartialRevoke as exc:         # the rest WAS revoked; say what was not
             for path in exc.removed:
                 print(f"removed {path}")
@@ -1634,7 +1655,8 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         outcomes: list[tuple[str, str]] = []
         try:
             outcomes = sign_pending(ca, pki_dir, days=args.days,
-                                    node_dirs=[Path(p) for p in args.node_dir] or None)
+                                    node_dirs=[Path(p) for p in args.node_dir] or None,
+                                    org=args.org)
         except (ValueError, OSError) as exc:   # bad --days / unreachable node dir: nothing touched
             print(f"error: {exc}", file=sys.stderr)
             rc = 1
@@ -2544,11 +2566,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="an ingress host's PKI dir, reachable here (repeatable): drain its renew/ "
              "queue and write renewed certs to every node dir where the node still "
              "verifies. --dir is always included")
+    pk_rp.add_argument(
+        "--org", default="loadout",
+        help="drain only this org's queue (renew/ for loadout, renew/<org>/ otherwise); "
+             "--dir must hold that org's CA (default: loadout)")
+    pk_aa = pks.add_parser(
+        "add-anchor",
+        help="trust another org's CA to enrol nodes here (writes anchors/<org>.crt; "
+             "deleting that file revokes the org's nodes)")
+    pk_aa.add_argument("--org", required=True)
+    pk_aa.add_argument("--cert", required=True, help="the org's CA certificate (PEM)")
+    pks.add_parser("list-anchors", help="print each trusted org and its anchor's sha256")
     pk_rv = pks.add_parser(
         "revoke-node",
         help="revoke a node: delete its certs and queued renewal CSRs from --dir and every "
              "--node-dir, under the renewal lock so an in-flight renewal cannot undo it")
     pk_rv.add_argument("--node-id", required=True)
+    pk_rv.add_argument("--org", default="loadout",
+                       help="the org whose CA --dir holds: only that org's queued renewal "
+                            "CSRs are deleted (default: loadout)")
     pk_rv.add_argument("--node-dir", action="append", default=[],
                        help="an ingress host's PKI dir, reachable here (repeatable)")
     pk_ns = pks.add_parser(
