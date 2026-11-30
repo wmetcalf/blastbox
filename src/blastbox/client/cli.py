@@ -37,16 +37,24 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
              "keys",
         description="Fetch GET /v1/jobs/{id}/attestation and /metadata from the ingress, verify "
                     "the receipt's ES256 signature under a PINNED dispatcher key (selected by "
-                    "the receipt's key_id; an unpinned key_id fails), and bind it to this job, "
+                    "the receipt's key_id) or, with --anchor, under the key of the receipt's "
+                    "signer_cert, which must chain to an anchor, carry only the receipt-signer "
+                    "EKU and have been valid at signing time (a key_id that is neither pinned "
+                    "nor so certified fails), and bind it to this job, "
                     "to the fetched metadata.json bytes and, with --input, to the bytes you "
                     "submitted. Exit 0 verified, 1 not verified, 2 usage/key error, 3 retry "
                     "later (job not finished, server/network trouble).")
     pv.add_argument("--url", required=True, help="the ingress base URL (http:// or https://)")
     pv.add_argument("--job", required=True, help="the job id POST /v1/jobs returned")
-    pv.add_argument("--key", action="append", required=True, metavar="PATH",
+    pv.add_argument("--key", action="append", default=[], metavar="PATH",
                     help="a pinned dispatcher public key: the PEM (the output of `blastbox "
                          "attest-key` works as-is) or the JSON body of GET "
-                         "/v1/attestation/key. Repeat once per signing host")
+                         "/v1/attestation/key. Repeat once per signing host. Required unless "
+                         "--anchor is given")
+    pv.add_argument("--anchor", action="append", default=[], metavar="PATH",
+                    help="a CA certificate (PEM) that receipt-signer certificates must chain "
+                         "to; the signer is judged valid at the receipt's signing time. A "
+                         "pinned --key still wins. Repeatable")
     pv.add_argument("--input", metavar="FILE",
                     help="the file you submitted; its sha256 must equal the signed "
                          "input_sha256 (without it the input is NOT checked)")
@@ -168,6 +176,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     # never "absent": treating it as absent would silently drop what the caller asked for
     # (input binding, a private CA, the token file, the metadata output).
     empty = ["--key"] if "" in args.key else []
+    if "" in args.anchor:
+        empty.append("--anchor")
+    if not args.key and not args.anchor:
+        _err("error: give at least one --key or --anchor")
+        return EXIT_USAGE
     empty += [name for name, value in (
         ("--input", args.input), ("--cacert", args.cacert), ("--token-file", args.token_file),
         ("--metadata-out", args.metadata_out), ("--engine", args.engine),
@@ -177,10 +190,17 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return EXIT_USAGE
 
     try:
-        keys = v.load_pinned_keys(*(Path(p) for p in args.key))
+        keys = v.load_pinned_keys(*(Path(p) for p in args.key)) if args.key else ()
     except v.VerifyKeyRefused as exc:
         _err(f"error: --key {exc}")
         return EXIT_USAGE
+    anchors = None
+    if args.anchor:
+        try:
+            anchors = v.ReceiptAnchors.from_files(*(Path(p) for p in args.anchor))
+        except ValueError as exc:
+            _err(f"error: --anchor {exc}")
+            return EXIT_USAGE
     expect_input = None
     if args.input is not None:
         try:
@@ -205,7 +225,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         kwargs["max_metadata_bytes"] = args.max_metadata_bytes
     try:
         result = v.fetch_and_verify(
-            args.url, args.job, keys=keys, expect_input_sha256=expect_input,
+            args.url, args.job, keys=keys, anchors=anchors, expect_input_sha256=expect_input,
             expect_engine=args.engine, max_age=args.max_age, token=token,
             timeout=args.timeout, ssl_context=ctx, **kwargs)
     except v.ReceiptError as exc:

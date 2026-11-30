@@ -29,6 +29,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from blastbox.receipt_signer import OID_ARC, OID_NODE_AUTH
+
 _CA_CN = "blastbox-worker-ca"
 
 # ---------------------------------------------------------------------------------------
@@ -57,7 +59,7 @@ _CA_CN = "blastbox-worker-ca"
 # organisation's own CA, which is the current design, but it MUST be replaced with a real
 # PEN arc before these certs are trusted by anything outside it. The extension is
 # non-critical so any standard tool simply ignores it.
-_OID_ARC = "1.3.6.1.4.1.99999"
+_OID_ARC = OID_ARC
 OID_NODE_INFO = x509.ObjectIdentifier(f"{_OID_ARC}.1.1")
 #: A DISTINCT extended key usage for node certs.
 #:
@@ -68,7 +70,8 @@ OID_NODE_INFO = x509.ObjectIdentifier(f"{_OID_ARC}.1.1")
 #: workers directly. A private EKU keeps node identity positively identifiable and
 #: unusable anywhere a client cert is expected. When the control plane learns to
 #: authenticate nodes, it checks for THIS.
-OID_NODE_AUTH = x509.ObjectIdentifier(f"{_OID_ARC}.1.2")
+# OID_NODE_AUTH is defined in blastbox.receipt_signer (lean-client safe) and re-exported here;
+# it is imported at the top of this module.
 
 #: Upper bound on a node cert's life: revocation is "stop renewing", so it must be short.
 MAX_NODE_CERT_DAYS = 30
