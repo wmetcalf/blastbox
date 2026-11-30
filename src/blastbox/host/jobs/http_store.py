@@ -785,6 +785,39 @@ class HttpJobStore:
         """This node's private key, for signing observations. Never logged."""
         return self._key_path.read_bytes()
 
+    # -- identity, for the online renewal (`blastbox.host.node_renew_client`) -------
+    @property
+    def cert_path(self) -> Path:
+        return self._cert_path
+
+    @property
+    def key_path(self) -> Path:
+        return self._key_path
+
+    @property
+    def ca_path(self) -> Path:
+        return self._ca_path
+
+    def node_call(self, method: str, path: str, *, json: dict | None = None) -> Response:
+        """One authenticated JSON request on this store's session and transport (no
+        redirects, the private CA), re-handshaking once on 401 like every node call."""
+        return self._call(method, path, json=json)
+
+    @contextlib.contextmanager
+    def identity_swap(self) -> Iterator[None]:
+        """Hold the session lock while the key/cert files are replaced, then drop the token.
+
+        The handshake reads the cert and the key as two files under this lock, so no
+        handshake in this process can pair the new key with the old cert mid-swap; the
+        next call opens a session with whatever pair is on disk afterwards.
+        """
+        with self._lock:
+            try:
+                yield
+            finally:
+                self._token = None
+                self._token_expires_at = 0.0
+
     @property
     def claims_dir(self) -> "Path | None":
         return self._claims_dir
