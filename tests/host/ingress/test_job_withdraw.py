@@ -164,6 +164,10 @@ def test_claim_between_check_and_removal_wins_409(tmp_path):
 def test_concurrent_withdraw_and_node_claim_exactly_one_wins(tmp_path):
     store = SqlJobStore(f"sqlite:///{tmp_path / 'jobs.db'}")
     client, _ = _client(tmp_path, store=store)
+    # Outcome counts are collected for diagnosis only. Which side wins is scheduler-dependent,
+    # so we do not assert both branches occurred (flaky); the deterministic test above
+    # (test_claim_between_check_and_removal_wins_409) is what proves the interleaving.
+    wins = {"withdraw": 0, "claim": 0}
     for i in range(50):
         jid = _submit(client)
         out: dict = {}
@@ -185,8 +189,11 @@ def test_concurrent_withdraw_and_node_claim_exactly_one_wins(tmp_path):
         if out["w"] == 200:
             assert out["c"] is None, f"iter {i}: withdrawn AND claimed"
             assert store.get(jid) is None
+            wins["withdraw"] += 1
         else:
             assert out["w"] == 409, f"iter {i}: {out}"
             assert out["c"] is not None and out["c"].job_id == jid, f"iter {i}: neither won"
             assert store.get(jid).status == JobStatus.RUNNING
             store.update(jid, status=JobStatus.DONE, finished_at=time.time())
+            wins["claim"] += 1
+    assert sum(wins.values()) == 50, wins

@@ -1469,6 +1469,10 @@ def build_app(
         with no claim, so it is withdrawable too). Nothing is checked outside the CAS, so there
         is no check-then-act window: exactly one of {withdraw, node claim} wins. Only after the
         CAS applies is the input removed, so a lost race never touches a running job's input.
+
+        If the final row delete fails the row stays FAILED and unclaimable; retention reaps it
+        only when BLASTBOX_JOB_RETENTION_SECONDS is set (expires_at is stamped), otherwise that
+        leftover FAILED row is never reaped.
         """
         _validate_job_id(job_id)
 
@@ -1501,6 +1505,10 @@ def build_app(
 
         # The job is ours alone now: nothing can claim a FAILED row.
         shutil.rmtree(root, ignore_errors=True)
+        try:
+            _blob_store.delete_job(job_id)
+        except Exception:  # noqa: BLE001 - best-effort, as the CAS already succeeded
+            _log.warning("withdraw_blob_delete_failed", job_id=job_id, exc_info=True)
         try:
             _job_store.delete(job_id)
         except Exception:  # noqa: BLE001 - row stays FAILED, unclaimable; retention reaps it
