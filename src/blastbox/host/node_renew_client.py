@@ -312,7 +312,8 @@ class NodeRenewer:
             if exc.errno is None:        # the handshake's refusal, not a file's EACCES
                 raise RenewRefusedError(f"control plane refused this node: {exc}") from None
             raise NodeRenewError(f"{method} {path}: {exc}") from None
-        except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError,
+                http.client.HTTPException) as exc:
             raise NodeRenewError(f"{method} {path} failed: {type(exc).__name__}: {exc}") from None
 
     # -- verification ----------------------------------------------------------------
@@ -374,7 +375,6 @@ class NodeRenewer:
         cert_spki = _spki(cert.public_key()) if cert is not None else None
         key_spki = _probe_key(self._key)
         next_spki = _probe_key(self._next_key)
-        prev_spki = _probe_key(self._prev_key)
         paired = cert_spki is not None and key_spki == cert_spki
         nxt_raw = _probe(self._next_cert)
         nxt = _probe_cert(self._next_cert) if nxt_raw is not None else None
@@ -415,7 +415,8 @@ class NodeRenewer:
         # 3. Roll back to the working old pair from key.prev, keeping the displaced key:
         #    as key.next when free (so its issued cert can still be fetched and installed),
         #    else in <key>.displaced -- durably, BEFORE the key is overwritten.
-        prev_raw = _probe(self._prev_key) if prev_spki == cert_spki else None
+        # key.prev is read only here: an unreadable one must not fail steady-state steps.
+        prev_raw = _probe(self._prev_key) if _probe_key(self._prev_key) == cert_spki else None
         if prev_raw is not None:
             with self._store.identity_swap():
                 if key_raw is not None:

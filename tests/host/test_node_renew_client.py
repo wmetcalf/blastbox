@@ -587,3 +587,32 @@ def test_key_next_matching_the_cert_is_promoted(tmp_path, monkeypatch):
     assert _matching(r.cert, r.key) and _spki_of_key(r.key) == new_spki
     assert not _side(r.key, ".next").exists()
     assert _side(r.key, ".displaced").read_bytes() == old_key
+
+
+def test_unreadable_prev_key_does_not_block_steady_state(tmp_path, monkeypatch):
+    """key.prev is only read when a rollback needs it."""
+    r = _rig(tmp_path, monkeypatch)
+    rn = _queue_and_sign(r)
+    assert rn.renew_if_due(now=_due(r.cert)) == "renewed"
+    os.chmod(_side(r.key, ".prev"), 0)
+    try:
+        assert rn.renew_if_due(now=time.time()) == "fresh"
+        rn.recover_pair()
+        assert rn.renew_if_due(now=_due(r.cert)) == "queued"
+    finally:
+        os.chmod(_side(r.key, ".prev"), 0o600)
+
+
+@pytest.mark.parametrize("body", [{"no_token": 1}, {"token": "t", "expires_in": None}])
+def test_malformed_handshake_body_is_a_node_renew_error(tmp_path, monkeypatch, body):
+    r = _rig(tmp_path, monkeypatch)
+    real = r.store._transport
+
+    def transport(method, path, **kw):
+        if path == "/v1/nodes/session":
+            return 200, body
+        return real(method, path, **kw)
+    r.store._transport = transport
+    with pytest.raises(NodeRenewError) as ei:
+        _renewer(r).renew_if_due(now=_due(r.cert))
+    assert not isinstance(ei.value, RenewRefusedError)
