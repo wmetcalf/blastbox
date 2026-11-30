@@ -1146,6 +1146,14 @@ Run netd as **the same user (or group) that owns the job tree** (or share a grou
 so the dispatcher can later `rmtree` the root-created `<job>/capture/` — otherwise a non-root
 dispatcher can't remove netd's root-owned capture dir on job retention.
 
+The filter report (`<job>/netd/filters.json`, see CONFIGURATION.md "Minimum netd for attested
+filters") does not need that, and needs no extra capability: the **dispatcher** creates
+`<job>/netd/` itself (0755, owned by the dispatcher) before it starts a filtered worker, and netd
+only writes a 0644 root-owned file into it (`CAP_DAC_OVERRIDE`, already in the unit's bounding
+set). netd never creates or chowns a directory (the unit has no `CAP_CHOWN`): a missing,
+group/other-writable or foreign-owned `netd/` means no report, and the receipt omits the filters.
+The dispatcher reads the report (owned by root or by itself) and removes `netd/` with the job dir.
+
 The unit runs the `blastbox-netd` console script and reads its config from `/etc/blastbox/netd.env`
 (`BLASTBOX_JOB_ROOT` + the `BLASTBOX_NETD_*` knobs; each tier is inert until its gateway/proxy is
 set). netd genuinely needs privilege (docker socket, `nsenter` into worker netns, route/iptables/tun

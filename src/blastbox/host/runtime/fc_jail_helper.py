@@ -2820,8 +2820,16 @@ class Helper:
                     "gateway_ipv4": lease.gateway_ipv4, "jail_addr": lease.jail_addr}
         digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
         _log.info("fc_jail.net_up jail=%s uplink=%s guest=%s", jail.id, jail.net, lease.guest_cidr)
+        # Receipt evidence (M9), from what this net_up INSTALLED: the jail's whole blackhole set
+        # (spawn's plus any added just now) as sha256(canonical(sorted(set(prefixes)))) -- the
+        # signer's definition (attest.blackholes_sha256), canonical JSON of a list of ASCII
+        # strings -- and the allow routes actually added, ascending. Additive keys: an older
+        # client reads only the ones it knows.
+        holes = json.dumps(sorted(set(jail.net_holes)), separators=(",", ":"))
         return {"uplink": jail.net, "exit": lease.uplink.exit, "netns_id": ino,
-                "uplink_addr": lease.uplink_addr, "state_digest": digest}, []
+                "uplink_addr": lease.uplink_addr, "state_digest": digest,
+                "blackholes_sha256": hashlib.sha256(holes.encode()).hexdigest(),
+                "allow": sorted(set(allow))}, []
 
     def op_seal(self, owner: Owner, req: "dict[str, Any]", fds: "list[int]") -> "tuple[dict[str, Any], list[int]]":
         jail = self._jail_of(owner, req["jail"])

@@ -80,7 +80,8 @@ restarted with a re-declared exit is seen at the next spawn, old-exit slots are 
 blame-free, and a slot whose gateway is not the exit a job was judged for is refused before
 `net_up`), and it declares no destination filter: `egress_ports` / `block_internal` cannot be enforced on a
 warm restore (the helper is policy-free), so such a personality runs **cold**, where netd enforces
-them. A pool therefore needs a personality carrying `fc_uplink=<its uplink>`; preflight `fc-net`
+them (and where the receipt attests them only with a netd new enough to report it installed
+them before wiring -- see CONFIGURATION.md, "Minimum netd for attested filters"). A pool therefore needs a personality carrying `fc_uplink=<its uplink>`; preflight `fc-net`
 WARNs when none routes warm, naming each that would not and why. When the helper lacks net/1 or
 the uplink, the tier starts OFFLINE (an ERROR; preflight `fc-jailer` WARNs) and egress runs cold.
 Admission is decided from the startup hello and RE-DECIDED at every base rebuild from a fresh

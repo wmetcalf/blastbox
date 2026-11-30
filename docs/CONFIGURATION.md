@@ -250,20 +250,30 @@ sandbox's host processes are confined with, the one applied). Dispatchers do not
 the confinement tier's enforcement change will ([HOST-PREP.md](HOST-PREP.md#confinement-tier)).
 Older verifiers refuse unknown fields, so verifiers must be upgraded before that ships.
 
-Verifiers also accept, and `VerifiedReceipt.network` exposes (`filters`, `net_up`), two optional
-network records. Dispatchers do not sign them yet; a later release will, once every verifier
-(Loadout included) runs this one. Like the flags, each appears only beside `net_policy_effective`,
-and each is an object of exactly these keys:
+Verifiers accept, and `VerifiedReceipt.network` exposes (`filters`, `net_up`), two optional
+network records, and dispatchers sign them. **Release requirement (two-phase hold):** no
+published release accepts these fields yet — blastbox v0.1.50–v0.1.52 and `main` all refuse them.
+The signing dispatchers must NOT be released until a blastbox release containing the verifier
+change is published **and deployed to every receipt consumer**: every `blastbox.client.verify`
+user (`blastbox attest verify`, SDK callers) *and Loadout* (its own accept change). A verifier at
+0.1.52 or earlier rejects the whole receipt —
+`ReceiptMalformed: receipt v1 carries unknown field(s) net_filters[, net_up]` — so every signed
+fact on it, not just the new record, becomes unverifiable. Like the flags, each
+appears only beside `net_policy_effective`, and each is an object of exactly these keys:
 
 - `net_filters: {egress_ports, block_internal}` — the destination filters the dispatcher
   enforced: the ports egress was limited to (a strictly ascending list of ints 1–65535; `[]` = no
   port filter) and whether netd's destination filter blocked internal destinations (a boolean;
   `false` = no internal filter applied by netd, not reachability: a networked warm FC jail still
-  blackholes internal ranges, see `net_up`). The cold path will sign what it handed netd; a warm
-  run will sign `{"egress_ports": [], "block_internal": false}`, because a personality with a
-  destination filter never runs warm. The empty record means no destination filter applied; a
-  run with exit `none`/`drop` also signs it (nothing to filter). An absent record is *not
-  attested*.
+  blackholes internal ranges, see `net_up`). The cold path signs what its labels handed netd
+  (read back with netd's own parser; netd's leak guard is a precondition of any egress on those
+  tiers) — a non-empty record **only when that run's netd reported** that it installs the
+  filters in the leak guard before wiring egress (the per-job filter report, below); without
+  the report (an older netd, which wires a VPN route without the filters) the record is
+  omitted, i.e. not attested; a warm run signs `{"egress_ports": [], "block_internal": false}`, because a
+  personality with a destination filter never runs warm. The empty record means no destination
+  filter applied; a run with exit `none`/`drop` (a downgrade included) also signs it (nothing to
+  filter). An absent record is *not attested*.
 - `net_up: {uplink, gen, blackholes_sha256, allow}` — the jail helper's `net_up` evidence for a
   networked warm Firecracker restore: the uplink name (`[a-z][a-z0-9-]{0,15}`, the jail helper's
   grammar; anything else is refused), its gateway's generation (the kernel netns
@@ -272,7 +282,9 @@ and each is an object of exactly these keys:
   and the prefixes actually routed to the gateway (canonical IPv4 CIDRs, strictly ascending as
   strings, after the host blackholes won). The helper accepts only RFC1918 sub-prefixes at
   config; verifiers check spelling and order, not range, so a receipt that signs any other
-  prefix still verifies and it is the consumer's to flag.
+  prefix still verifies and it is the consumer's to flag. The jail helper reports the digest and
+  allow list from what its `net_up` installed; a helper too old to report them gets a receipt
+  without `net_up` (the rest is still signed).
 
 Lists are strictly ascending (ports numerically, prefixes as strings) so each set has exactly
 one signed spelling. Receipts without either record verify exactly as before (`as_dict` and
@@ -1087,6 +1099,37 @@ Dispatcher-side knobs (not written to the file):
 ## Network policy / egress overlay (netpolicy)
 
 Egress control has two layers: the **dispatcher** resolves a per-job *personality* (a named egress policy) and picks the worker's Docker `--network`; the privileged **`blastbox-netd`** helper (a host systemd unit, out-of-band from the cap-dropped dispatcher) wires the actual exit — netns TUN + tun2socks, host REDIRECT → tor, a VPN gateway route, or an MITM inspect gateway. Everything is **fail-closed**: unset/malformed knobs leave the worker with **no route out**, and the whole feature is inert until an operator declares a personality.
+
+**Minimum netd for attested filters.** netd is a separate host unit, so a newer dispatcher can
+run beside an older netd. A filtered worker (`egress_ports` / `block_internal`) carries a
+per-attempt nonce label (`blastbox.net.filter-report`); a netd from the **same release as the
+dispatcher** (the first after 0.1.52) — once the leak guard with the filters is installed and
+before it wires the route — writes `<job_root>/<job_id>/netd/filters.json` =
+`{"v": 1, "nonce": …, "capabilities": ["egress-filters-before-wire/1"]}`. The dispatcher signs
+the run's non-empty `net_filters` only on a report for that nonce (read without following
+symlinks, owner root or the dispatcher, not group/other-writable, ≤ 4 KiB). Every older netd
+(0.1.52 and before; v0.1.16 even ignores the filter labels) writes none, so its runs' receipts
+omit `net_filters` and log `no filter report from netd`. netd reports only for a worker
+whose netns, when it installed the guard, had **only `lo` and `eth0`** (`ip -j link show`; any
+other device means something already wired it; the kernel's fallback tunnel devices -- tunl0,
+sit0, ip6tnl0, gre0, ... present in every netns when ipip/sit/gre are loaded and
+`net.core.fb_tunnels_only_for_init_net=0` -- are tolerated only while down and unaddressed but
+for an IPv6 link-local), **no route out** (every route in every table,
+`ip -j -4|-6 route show table all`, is local/broadcast/anycast/multicast or link/host scope
+without a gateway, and on `lo` or `eth0`; a gateway-less, non-default v6 unicast route on `eth0` -- e.g. an `--internal --ipv6` bridge's
+prefix, which iproute2 prints without a scope -- counts as on-link), **only the stock policy
+rules** (`ip -j rule show`: 0 local, 32766 main, 32767 default), and **pristine OUTPUT chains**
+(`iptables -S OUTPUT` and `ip6tables -S OUTPUT` show only the policy line). On a host without
+IPv6 (the v6 route listing answers "Operation not supported" / "Address family not supported by
+protocol") the v6 checks are moot and an ip6tables with no filter table counts as pristine, so
+v4-only hosts still report. Any other
+answer withholds the report, and netd logs why: a worker an older netd (or a
+previous netd process) already wired, picked up again by a reconcile replay after an
+upgrade or restart, had egress before these filters existed, so it gets no report. The report
+is written through directory fds opened without following symlinks, into a `<job>/netd/` the
+dispatcher created (0755, its own) before the worker started: netd never creates or chowns a
+directory, so it needs no `CAP_CHOWN` (see DEPLOYMENT.md). netd and the dispatcher must share
+`--job-root` / `BLASTBOX_JOB_ROOT`. Upgrade netd with (or before) the dispatcher.
 
 | Var | Default | Notes |
 |---|---|---|

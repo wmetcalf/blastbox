@@ -31,6 +31,8 @@ from blastbox.host.capture import (
     tcpdump_argv,
 )
 from blastbox.host.netwire import (
+    FILTER_REPORT_LABEL,
+    write_filter_report,
     TUN_DEV,
     egress_filter_from_inspect,
     gateway_route_commands,
@@ -46,6 +48,11 @@ from blastbox.host.netwire import (
 
 _log = logging.getLogger("blastbox.host.netd")
 
+
+def netwire_filter_report_requested(labels: Mapping[str, object]) -> bool:
+    """Whether the dispatcher asked for a filter report (it labels only filtered workers)."""
+    return bool(labels.get(FILTER_REPORT_LABEL))
+
 # How long to wait for tcpdump to flush + exit after SIGTERM before giving up (the pcap is
 # line-buffered via -U, so even a hard miss leaves a usable capture).
 _STOP_TIMEOUT_S = 5.0
@@ -60,6 +67,8 @@ _SSLKEYS_NAME = "sslkeys.log"
 # the host is v4-only and the failure is harmless; if a v6 route DOES exist, the failure is a real
 # leak path → fail closed. (Cloudflare's public v6 resolver — only used as a routing target.)
 _V6_PROBE_ADDR = "2606:4700:4700::1111"
+#: A public v4 address for the "is there already a route out?" probe (RC4 filter report).
+_V4_PROBE_ADDR = "1.1.1.1"
 
 
 def _terminate(proc: Any) -> None:
@@ -112,6 +121,9 @@ class CaptureDaemon:
     host_run_fn: Callable[[list[str]], int] | None = None  # run argv in the host netns → rc
     nsenter_spawn_fn: Callable[[int, list[str]], Any] | None = None  # long-lived in worker netns
     nsenter_run_fn: Callable[[int, list[str]], int] | None = None    # run cmd in netns → rc
+    # run a short PROBE in the worker netns → (rc, stdout, stderr); the RC4 filter-report
+    # preconditions need the output (iptables -S, ip route get's stderr). None: never report.
+    nsenter_output_fn: Callable[[int, list[str]], "tuple[int, str, str]"] | None = None
     keylog_copy_fn: Callable[[str, str], Any] = shutil.copyfile       # src,dst keylog snapshot seam
     sleep_fn: Callable[[float], None] = time.sleep
     # Lists currently-running worker container ids (for startup/post-reconnect reconciliation). If
@@ -167,6 +179,17 @@ class CaptureDaemon:
         if lg is None:
             return
         pid, allow_udp_dns, drop_non_tcp = lg
+        config = inspect.get("Config")
+        labels = config.get("Labels") if isinstance(config, Mapping) else None
+        want_report = isinstance(labels, Mapping) and netwire_filter_report_requested(labels)
+        # RC4 (reconcile): report only for a netns THIS netd is the first to guard, before any
+        # route out exists. A reconcile replay (a fresh netd over a worker an older netd -- or
+        # this netd's previous process -- already guarded, wired, or both) must not: its filters
+        # would sit behind an older `-p tcp -j ACCEPT`, or postdate egress. Anything this cannot
+        # prove (a probe error, no probe seam) withholds the report: fail closed. The guard
+        # itself is installed either way.
+        report_blocker = self._report_blocker(pid) if want_report else ""
+        report_ok = want_report and not report_blocker
         # Optional per-personality egress-hardening knobs (web-only port allowlist + RFC1918/metadata
         # block), carried via labels. A no-op for workers that didn't opt in.
         allowed_ports, block_internal = egress_filter_from_inspect(inspect)
@@ -194,9 +217,108 @@ class CaptureDaemon:
         if not self._install_v6_guard(pid, container_id):
             self.leakguard_failed.add(container_id)
             return
+        # RC4 capability gate: the guard -- destination filters included -- is in place and the
+        # route is not wired yet. Tell the dispatcher, for THIS attempt (its nonce label), that
+        # it ran against a netd that does exactly that; only then may its receipt sign the
+        # filters. Best-effort: a missing report only makes the receipt omit them.
+        if want_report and not report_ok:
+            _log.warning("netd: no filter report for %s (%s); its receipt will not attest the "
+                         "destination filters", container_id[:12], report_blocker)
+        if report_ok and isinstance(labels, Mapping):
+            if not write_filter_report(self.job_root, labels):
+                _log.warning("netd: could not write the filter report for %s; its receipt will "
+                             "not attest the destination filters", container_id[:12])
         self.leakguarded.add(container_id)
         _log.info("netd: leak guard installed (non-TCP DROP v4+v6, udp_dns=%s) for %s",
                   allow_udp_dns, container_id[:12])
+
+    def _report_blocker(self, pid: int) -> str:
+        """Why this netd may NOT report filters for the worker netns ('' = it may).
+
+        It may only when the netns provably has
+          (a) no route out: every route in EVERY table (`ip -j -4|-6 route show table all`) is
+              local/broadcast/anycast/multicast, or link/host scope with no gateway, via or
+              nexthop (iproute2 prints no v6 scope: a gateway-less, non-default v6 unicast route on
+              lo/eth0 is the bridge's own on-link prefix);
+              any default route, any gatewayed route, any universe-scope unicast route
+              blocks it -- a specific or split route anywhere is a route out, not just one to a
+              sampled address;
+          (b) only the stock policy rules (`ip -j -4|-6 rule show`: 0 local, 32766 main, and for
+              v4 32767 default), each matching everything -- a policy rule could steer to a
+              table this netd did not read the way it thinks;
+          (c) pristine OUTPUT chains (`iptables -S OUTPUT` / `ip6tables -S OUTPUT` list only the
+              policy line): no earlier guard is ahead of the one about to be installed.
+        A host without IPv6 (the v6 listing answers "operation not supported" or "address family
+        not supported", exit 2) has no v6 egress, so its v6 rules are moot and an ip6tables with
+        no filter table counts as pristine -- the tolerance _install_v6_guard has. Unparseable
+        JSON, any non-zero exit, any exception, or no probe seam blocks the report."""
+        probe = self.nsenter_output_fn
+        if probe is None:
+            return "no netns probe seam"
+        try:
+            # Only the container's own interfaces. A tun/wg/any other device at guard time
+            # means something already wired this netns: fail closed.
+            rc, out, _err = probe(pid, ["ip", "-j", "link", "show"])
+            links = _json_list(rc, out)
+            if links is None:
+                return f"ip link listing failed or did not parse (rc {rc})"
+            extra = sorted(str(ln["ifname"]) for ln in links if ln["ifname"] not in _NETNS_IFACES
+                           and not self._inert_fallback_tunnel(pid, ln))
+            if extra:
+                return f"the netns has interfaces beyond lo/eth0 ({', '.join(extra)[:80]})"
+            for fam in ("-4", "-6"):
+                rc, out, err = probe(pid, ["ip", "-j", fam, "route", "show", "table", "all"])
+                if fam == "-6" and _v6_unsupported(rc, err):
+                    continue                    # no IPv6 at all: no v6 route or rule to judge
+                routes = _json_list(rc, out)
+                if routes is None:
+                    return f"ip {fam} route listing failed or did not parse (rc {rc})"
+                bad = next((r for r in routes if not _route_stays_local(r, fam)), None)
+                if bad is not None:
+                    return f"ip {fam} route out exists ({_route_desc(bad)})"
+                rc, out, err = probe(pid, ["ip", "-j", fam, "rule", "show"])
+                rules = _json_list(rc, out)
+                if rules is None:
+                    return f"ip {fam} rule listing failed or did not parse (rc {rc})"
+                if not _stock_rules(rules, fam):
+                    return f"ip {fam} has non-default policy rules"
+            for tool in ("iptables", "ip6tables"):
+                rc, out, err = probe(pid, [tool, "-S", "OUTPUT"])
+                if tool == "ip6tables" and rc != 0 and _no_filter_table(err):
+                    continue                    # no v6 route out (above) and no v6 table: moot
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                if rc != 0 or len(lines) != 1 or not lines[0].startswith("-P OUTPUT "):
+                    return (f"{tool} OUTPUT is not pristine (an earlier guard?)" if rc == 0
+                            else f"{tool} OUTPUT could not be listed (rc {rc})")
+        except Exception as exc:  # noqa: BLE001 - unprovable is "not pristine": no report
+            return f"netns probe failed: {exc}"
+        return ""
+
+    def _inert_fallback_tunnel(self, pid: int, link: "Mapping[str, Any]") -> bool:
+        """Whether ``link`` is a kernel FALLBACK tunnel device that cannot carry anything:
+        net.core.fb_tunnels_only_for_init_net defaults to 0, so a host with ipip/sit/gre/
+        ip6_tunnel loaded (Calico loads ipip) puts tunl0, sit0, ... in EVERY netns. Tolerated
+        only when its name is in the fixed fallback set, it is administratively down ("UP" not
+        in flags, operstate not UP) and `ip -j addr show dev X` lists no address but an IPv6
+        link-local one. Routes are restricted to lo/eth0 regardless. Anything else (or a probe
+        that fails or does not parse) is not inert."""
+        name = link.get("ifname")
+        flags = link.get("flags")
+        if name not in _FALLBACK_TUNNELS or not isinstance(flags, list) or "UP" in flags \
+                or str(link.get("operstate", "")).upper() == "UP":
+            return False
+        probe = self.nsenter_output_fn
+        if probe is None:
+            return False
+        rc, out, _err = probe(pid, ["ip", "-j", "addr", "show", "dev", str(name)])
+        entries = _json_list(rc, out)
+        if entries is None or len(entries) != 1 or entries[0].get("ifname") != name:
+            return False
+        addrs = entries[0].get("addr_info", [])
+        if not isinstance(addrs, list):
+            return False
+        return all(isinstance(a, dict) and a.get("family") == "inet6"
+                   and a.get("scope") == "link" for a in addrs)
 
     def _install_v6_guard(self, pid: int, container_id: str) -> bool:
         """Install the ip6tables leak guard. Returns True if v6 is safely covered (rules applied, OR
@@ -662,6 +784,100 @@ def _nsenter_run(pid: int, argv: list[str]) -> int:  # pragma: no cover - I/O
     ).returncode
 
 
+#: Route types that never carry traffic off the host's own interfaces.
+_LOCAL_ROUTE_TYPES = frozenset({"local", "broadcast", "anycast", "multicast"})
+#: The kernel's stock policy rules, per family: (priority, table), each matching everything.
+_STOCK_RULES = {"-4": {(0, "local"), (32766, "main"), (32767, "default")},
+                "-6": {(0, "local"), (32766, "main"), (32767, "default")}}
+_REQUIRED_RULES = {(0, "local"), (32766, "main")}
+#: The only interfaces a worker netns on an --internal bridge has before netd wires it.
+_NETNS_IFACES = frozenset({"lo", "eth0"})
+#: The kernel's per-netns FALLBACK tunnel devices (ipip, sit, ip6_tunnel, gre, ip6_gre, vti).
+_FALLBACK_TUNNELS = frozenset({"tunl0", "sit0", "ip6tnl0", "gre0", "gretap0", "erspan0",
+                               "ip6gre0", "ip6gretap0", "ip6erspan0", "ip_vti0", "ip6_vti0"})
+
+
+def _json_list(rc: int, out: str) -> "list[dict[str, Any]] | None":
+    """An `ip -j` listing: exit 0 and a JSON list of objects, else None."""
+    if rc != 0:
+        return None
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(doc, list) or not all(isinstance(x, dict) for x in doc):
+        return None
+    return doc
+
+
+def _route_stays_local(route: "dict[str, Any]", fam: str) -> bool:
+    """Whether one listed route can only deliver on the host or on the container's own link
+    (never a route out). Every acceptable route must be on lo or eth0: a link-scope route out of
+    any other device (a tunnel) is a route out."""
+    if route.get("dev") not in _NETNS_IFACES:
+        return False
+    if route.get("type") in _LOCAL_ROUTE_TYPES:
+        return True
+    if route.get("type") not in (None, "unicast"):
+        return False                       # blackhole/unreachable/throw/...: not ours to judge
+    if any(k in route for k in ("gateway", "via", "nexthops", "nhid")):
+        return False
+    dst = route.get("dst")
+    if dst in (None, "default") or str(dst).startswith(("0.0.0.0/0", "::/0")):
+        return False
+    if route.get("scope") in ("link", "host"):
+        return True
+    # iproute2 prints no scope for v6 routes: a gateway-less, non-default unicast route on
+    # lo/eth0 (checked above) is the bridge's own on-link prefix -- fe80::/64, or the ULA/global
+    # prefix of an `--internal --ipv6` bridge (gateway_mode_ipv6=isolated) -- not a route out.
+    return fam == "-6"
+
+
+def _route_desc(route: "dict[str, Any]") -> str:
+    via = route.get("via")
+    via = route.get("gateway") or (via.get("host") if isinstance(via, dict) else via)
+    return f"dst {route.get('dst')!s:.40} via {via!s:.40} table {route.get('table', 'main')!s:.16}"
+
+
+def _stock_rules(rules: "list[dict[str, Any]]", fam: str) -> bool:
+    """Only the stock policy rules, each matching everything (no selector besides src all)."""
+    seen = set()
+    for rule in rules:
+        if set(rule) - {"priority", "src", "table"} or rule.get("src") != "all":
+            return False
+        key = (rule.get("priority"), rule.get("table"))
+        if key not in _STOCK_RULES[fam]:
+            return False
+        seen.add(key)
+    return _REQUIRED_RULES <= seen
+
+
+def _v6_unsupported(rc: int, err: str) -> bool:
+    """`ip -6 route get` on a host without IPv6 -- for the v6 probe ONLY. With ipv6.disable=1,
+    inet6_init bails before registering the v6 rtnetlink handlers, so iproute2 exits 2 with
+    "RTNETLINK answers: Operation not supported" (EOPNOTSUPP); "Address family not supported by
+    protocol" (EAFNOSUPPORT) is kept for kernels that answer that way."""
+    low = err.lower()
+    return rc == 2 and ("operation not supported" in low
+                        or "address family not supported by protocol" in low)
+
+
+def _no_filter_table(err: str) -> bool:
+    """ip6tables with no filter table / module: "can't initialize ip6tables table `filter':
+    Table does not exist"."""
+    low = err.lower()
+    return "table does not exist" in low or "can't initialize" in low
+
+
+def _nsenter_output(pid: int, argv: list[str]) -> "tuple[int, str, str]":  # pragma: no cover
+    # Run a short PROBE in the worker's netns; return (rc, stdout, stderr), bounded.
+    proc = subprocess.run(
+        ["nsenter", "-t", str(pid), "-n", *argv],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+    )
+    return proc.returncode, proc.stdout[:65536], proc.stderr[:65536]
+
+
 def _host_run(argv: list[str]) -> int:  # pragma: no cover - I/O
     # Run a short command (iptables) in the HOST netns — netd already runs there as root.
     return subprocess.run(
@@ -748,6 +964,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - entry poin
         # --socks-proxy) AND the leak guard (which only needs nsenter, not any global exit).
         nsenter_spawn_fn=_nsenter_spawn,
         nsenter_run_fn=_nsenter_run,
+        nsenter_output_fn=_nsenter_output,
         list_running_fn=_docker_list_workers,
     )
     _log.info(

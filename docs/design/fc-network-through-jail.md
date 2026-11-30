@@ -155,7 +155,12 @@ feature-flagged:
   and `up0` up, and returns
   `{"uplink", "exit", "netns_id", "uplink_addr", "state_digest"}` as evidence for the Safety
   Label (`netns_id` is the same generation hello reports; `exit` the root-declared exit). A
-  refusal carries `error` and, for `uplink_replaced`, the current generation.
+  refusal carries `error` and, for `uplink_replaced`, the current generation. The reply also carries the receipt's `net_up` evidence (M9):
+  `blackholes_sha256` (sha256 of `canonical(sorted(set(prefixes)))` over every prefix
+  blackholed in the jail's netns, spawn's and net_up's) and `allow` (the allow routes this
+  net_up actually added, ascending). The dispatcher signs `net_up: {uplink, gen = netns_id,
+  blackholes_sha256, allow}` beside the posture; an older helper's reply lacks the two new keys
+  and its receipts omit `net_up` (see CONFIGURATION.md, execution receipts).
 - **status** gains `"net": null | {"uplink", "up": bool}`.
 
 Validation rules, all checked before any privileged step:

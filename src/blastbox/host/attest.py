@@ -20,6 +20,15 @@ with the DSN) can write:
     net_downgraded   true when the applied args failed the run closed to --network=none
                      (net_exit is then "none"); absent otherwise
     net_inspect      true when the run was routed through the TLS-MITM inspect gateway
+    net_filters      {egress_ports, block_internal}: the destination filters this dispatcher
+                     ENFORCED, present with net_policy_effective. Cold: the egress_ports /
+                     block_internal it handed netd (whose leak guard is a precondition of any
+                     egress); empty for a run with no network. Warm: always the empty record
+                     -- a personality with a destination filter never routes warm.
+    net_up           {uplink, gen, blackholes_sha256, allow}: a networked warm Firecracker
+                     restore's jail-helper net_up evidence (the gateway generation, a digest of
+                     the installed blackhole set, the allow routes actually added); present
+                     with net_policy_effective only when the helper reported all of it.
     started_at_ms / finished_at_ms / issued_at_ms   integer epoch ms, its own clock
 
 The receipt is written as ``attestation.json`` beside ``metadata.json`` in the sealed output
@@ -62,7 +71,7 @@ import socket
 import stat
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -338,6 +347,46 @@ class RunObservation:
     # uploaded, stamps these). None everywhere else, so an ordinary receipt carries neither key.
     node_id: str | None = None
     node_cert_sha256: str | None = None
+    # Signed only beside net_policy_effective (see net_filters_record / net_up_record).
+    net_filters: "Mapping[str, object] | None" = None
+    net_up: "Mapping[str, object] | None" = None
+
+
+def net_filters_record(egress_ports: "Iterable[int] | None",
+                       block_internal: bool) -> "dict[str, object]":
+    """The signed ``net_filters`` record: ports ascending and de-duplicated (one spelling per
+    set), ``block_internal`` a real boolean. ``(None|(), False)`` is the signed "no filter"."""
+    return {"egress_ports": sorted({int(p) for p in (egress_ports or ())}),
+            "block_internal": bool(block_internal)}
+
+
+def blackholes_sha256(prefixes: "Iterable[str]") -> str:
+    """sha256 (lowercase hex) of canonical(sorted(set(prefixes))) -- the receipt's net_up
+    blackhole digest. The jail helper (stdlib-only, root) computes the same bytes itself."""
+    return hashlib.sha256(canonical(sorted(set(prefixes)))).hexdigest()
+
+
+def net_up_record(evidence: "Mapping[str, object] | None") -> "dict[str, object] | None":
+    """The signed ``net_up`` record from the jail helper's net_up evidence, or None when the
+    evidence lacks a piece (an older helper sends no digest/allow) or any piece is malformed:
+    a receipt then omits net_up rather than sign a guess. Checked by the CLIENT VERIFIER'S own
+    rules, so what is signed is exactly what every upgraded verifier accepts."""
+    from blastbox.client.verify import ReceiptMalformed, _check_net_up
+
+    if not isinstance(evidence, Mapping):
+        return None
+    allow = evidence.get("allow")
+    record = {"uplink": evidence.get("uplink"), "gen": evidence.get("netns_id"),
+              "blackholes_sha256": evidence.get("blackholes_sha256"),
+              "allow": sorted(set(allow)) if isinstance(allow, (list, tuple)) and all(
+                  isinstance(a, str) for a in allow) else allow}
+    try:
+        _check_net_up(record)
+    except ReceiptMalformed as exc:
+        _log.warning("attestation: net_up evidence is incomplete or malformed (%s); the "
+                     "receipt omits net_up", exc)
+        return None
+    return record
 
 
 def sha256_file(path: Path) -> str:
@@ -390,6 +439,10 @@ def build_receipt(obs: RunObservation, *, key_id: str, metadata_sha256: str,
             doc["net_downgraded"] = True
         if obs.net_inspect:
             doc["net_inspect"] = True
+        if obs.net_filters is not None:
+            doc["net_filters"] = dict(obs.net_filters)
+        if obs.net_up is not None:
+            doc["net_up"] = dict(obs.net_up)
     return doc
 
 
