@@ -1619,6 +1619,7 @@ class Dispatcher:
                     self._release_warm_reservation()
                 self._requeue_claimed(
                     job, defer=True, defer_s=self._egress_shared_defer_s,
+                    release_reason="capacity",
                     reason=f"this node's certificate does not grant this work; in a local "
                            f"cooldown for another {until - time.monotonic():.0f}s",
                 )
@@ -1660,7 +1661,7 @@ class Dispatcher:
             if warm_reserved:
                 self._release_warm_reservation()
             self._requeue_claimed(
-                job, defer=True, defer_s=shared_defer,
+                job, defer=True, defer_s=shared_defer, release_reason="capacity",
                 reason=f"engine {job.engine!r} is not available on this node; releasing "
                        "to the fleet",
             )
@@ -1696,7 +1697,7 @@ class Dispatcher:
                 if warm_reserved:
                     self._release_warm_reservation()
                 self._requeue_claimed(
-                    job, defer=True, defer_s=shared_defer,
+                    job, defer=True, defer_s=shared_defer, release_reason="capacity",
                     reason=f"this node's certificate does not grant this work ({why}); "
                            "releasing to the fleet",
                 )
@@ -3624,14 +3625,32 @@ class Dispatcher:
                 self._requeue_claimed(job, reason="claim check failed before launch",
                                       defer=True, defer_s=self._blob_retry_backoff_s,
                                       backoff=False)
-            except Exception as rexc:  # noqa: BLE001 - the ingress reclaim bounds it
-                _log.warning("job %s: release after a failed claim check raised %s",
-                             job.job_id, type(rexc).__name__)
+            except Exception as rexc:  # noqa: BLE001 - retried as an orphan
+                _log.warning("job %s: release after a failed claim check raised %s; leaving "
+                             "it to the orphan retry", job.job_id, type(rexc).__name__)
+                self._pull_orphan_release(job, generation)
             return False
         if cur is None or cur.status != JobStatus.RUNNING or cur.claim_id != job.claim_id:
             store.forget_claim(job.job_id, generation)
             return False
         return True
+
+    def _pull_orphan_release(self, job: Job, generation: "tuple[str, str] | None") -> None:
+        """An UNSANDBOXED claim whose release did not land: stop leasing it (the ingress's
+        reclaim bounds it otherwise) and hand it to the orphan retry (maintenance /
+        `pull_node.retry_orphaned_claims`), which releases it on its own generation. The
+        claim file stays (``sandboxed: false``) so a restart settles it too."""
+        from blastbox.host import pull_node
+        from blastbox.host.jobs.http_store import PersistedClaim
+
+        store = self._pull_store
+        assert store is not None
+        store.abandon(job.job_id, generation)
+        if generation is None:
+            return
+        pull_node.queue_orphan(self, PersistedClaim(
+            job_id=job.job_id, claim_id=generation[0], receipt=generation[1],
+            claimed_at=time.time(), sandboxed=False))
 
     def _pull_finish(self, job: Job, output_dir: Path, *, sandbox: str, worker_runtime: str,
                      input_sha256: str, started_at_ms: int, finished_at_ms: int,
@@ -3721,10 +3740,13 @@ class Dispatcher:
                 # Settled from this node's side: the finalizer (or the new owner) has it.
                 store.abandon(job.job_id, generation)
                 store.forget_claim(job.job_id, generation)
-            if status == "lost":
-                self._purge_job_dir_if_owned(job)
-            else:
+            if status in ("accepted", "done"):
+                # The ingress holds our result under OUR claim: nobody else can own the tree.
                 purge_job_dir(self._job_root, job.job_id, _log)
+            else:
+                # lost, failed, retry: our fail write may itself have found the job reclaimed,
+                # and on a shared job_root the new owner's staged files live in this dir.
+                self._purge_job_dir_if_owned(job)
 
     def finalise_output(
         self,

@@ -300,8 +300,19 @@ def _settle(dispatcher: "Dispatcher", store: "HttpJobStore",
                 failed += 1
             elif outcome == "pending":
                 pending[pc.job_id] = pc
-        dispatcher._pull_orphans = pending
+        # Keep orphans queued since the caller's snapshot (`queue_orphan`): only the claims
+        # settled here leave the set.
+        done = {pc.job_id for pc in claims}
+        kept = {k: v for k, v in getattr(dispatcher, "_pull_orphans", {}).items()
+                if k not in done}
+        dispatcher._pull_orphans = {**kept, **pending}
     return released, failed
+
+
+def queue_orphan(dispatcher: "Dispatcher", pc: "PersistedClaim") -> None:
+    """Hand a live claim whose settle write did not land to the orphan retry."""
+    with _ORPHAN_LOCK:
+        dispatcher._pull_orphans[pc.job_id] = pc
 
 
 def release_orphaned_claims(dispatcher: "Dispatcher", store: "HttpJobStore"

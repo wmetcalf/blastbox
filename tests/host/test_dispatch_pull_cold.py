@@ -799,3 +799,86 @@ def test_db_mode_release_carries_no_reason(tmp_path):
     assert d.dispatch_once() is True
     assert store.get(job.job_id).status == JobStatus.QUEUED
     assert seen and all("release_reason" not in kw for kw in seen)
+
+
+# ------------------------------------------------- codex P-findings (PR #256)
+
+def test_retry_upload_on_a_reclaimed_claim_keeps_the_new_owners_dir(tmp_path, fleet,
+                                                                    monkeypatch):
+    """P1: an exhausted upload whose fail write then finds the job reclaimed must not purge
+    the (shared) job dir: the new owner's staged files live there."""
+    def reclaimed(backing, job):
+        backing.update(job.job_id, claim_id="node:new-owner")
+        peer = rig_holder["rig"].node_root / job.job_id / "input" / "peer-staged.bin"
+        peer.parent.mkdir(parents=True, exist_ok=True)
+        peer.write_bytes(b"new owner's sample")
+
+    rig_holder: dict = {}
+    rig = _rig(tmp_path, fleet, monkeypatch, put_status=503, after_run=reclaimed)
+    rig_holder["rig"] = rig
+    assert rig.dispatcher.dispatch_once() is True
+    assert (rig.node_root / rig.job.job_id / "input" / "peer-staged.bin").read_bytes() \
+        == b"new owner's sample"
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.RUNNING and row.claim_id == "node:new-owner"
+
+
+def test_six_engine_not_here_bounces_do_not_fail_the_job(tmp_path, fleet, monkeypatch):
+    """P2: routing bounces are capacity releases; the ingress cap never sees them."""
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    d = rig.dispatcher
+    d._engines = {}                                         # granted, but not on this node
+    monkeypatch.setattr(d._grants_gate, "grants", lambda: object())   # an armed node
+    monkeypatch.setattr(d, "_warm_requeue_backoff_s", 0.0)
+    for _ in range(7):
+        d._grants_cooldown.clear()
+        rig.backing.update(rig.job.job_id, claimable_after=None)
+        assert d.dispatch_once() is True
+        row = rig.backing.get(rig.job.job_id)
+        assert row.status == JobStatus.QUEUED, row.error
+    assert rig.backing.get(rig.job.job_id).node_releases == 0
+    assert rig.runs == []
+
+
+def test_engine_not_here_cooldown_bounce_is_capacity(tmp_path, fleet, monkeypatch):
+    rig = _rig(tmp_path, fleet, monkeypatch)
+    d = rig.dispatcher
+    monkeypatch.setattr(d, "_warm_requeue_backoff_s", 0.0)
+    for _ in range(7):
+        d._grants_cooldown[rig.job.job_id] = time.monotonic() + 3600
+        rig.backing.update(rig.job.job_id, claimable_after=None)
+        assert d.dispatch_once() is True
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED and row.node_releases == 0
+
+
+def test_failed_pre_launch_release_is_abandoned_and_retried(tmp_path, fleet, monkeypatch):
+    """P3: GET fails and the release fails too: stop leasing, keep the file, retry later."""
+    from blastbox.host import pull_node
+
+    broken = {"on": True}
+
+    def hook(method, path, body):
+        if not broken["on"]:
+            return None
+        if method == "GET" and path == "/v1/nodes/jobs/job-pull-1":
+            return 500, None
+        if (method == "POST" and path == "/v1/nodes/jobs/job-pull-1" and body
+                and body.get("fields", {}).get("status") == "queued"):
+            return 503, None
+        return None
+
+    rig = _rig(tmp_path, fleet, monkeypatch, hook=hook)
+    d = rig.dispatcher
+    assert d.dispatch_once() is True
+    assert rig.runs == []
+    assert rig.job.job_id not in rig.store.leased_job_ids()
+    assert [doc["sandboxed"] for doc in _claim_files(tmp_path)] == [False]
+    assert rig.job.job_id in d._pull_orphans
+    broken["on"] = False
+    released, failed = pull_node.retry_orphaned_claims(d, rig.store)
+    assert (released, failed) == (1, 0)
+    row = rig.backing.get(rig.job.job_id)
+    assert row.status == JobStatus.QUEUED and row.claim_id is None
+    assert _claim_files(tmp_path) == []
+    assert d._pull_orphans == {}
