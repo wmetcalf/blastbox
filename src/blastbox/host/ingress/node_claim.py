@@ -848,9 +848,9 @@ def register_node_claim_routes(
         return _signing_key
 
     def _node_from_token(token: str | None) -> str:
-        """The node id this caller has already proved, or 403.
+        """The node id this caller has already proved, or 401/403.
 
-        The token names the node and nothing more; what it MAY DO is resolved below from
+        The token names the node and its org, nothing more; what it MAY DO is resolved below from
         this server's own certificate store, per request. See `node_auth.issue_session`.
         """
         # 401, NOT 403, and the difference is a traffic control. 403 means "you may not have
@@ -861,10 +861,24 @@ def register_node_claim_routes(
         if not token or not token.strip():
             raise HTTPException(status_code=401, detail="node session required")
         try:
-            return node_auth.verify_session(token.strip(), secret=_secret())
+            node_id, org = node_auth.verify_session_org(token.strip(), secret=_secret())
         except node_auth.ClaimRefused as exc:
             _log.warning("node_claim: session rejected: %s", exc)
             raise HTTPException(status_code=401, detail="node session required") from None
+        # The token's org must still be the org the node is enrolled under HERE. Grants are
+        # resolved by node id, so a token for acme/n1 must not act for an n1 since
+        # re-enrolled under another org. A node no longer in the fleet at all is refused
+        # (403: it may not have anything); an org mismatch is a stale session (401: the
+        # re-handshake either yields a token for the current org or is itself refused).
+        fleet_org = _org_now(node_id)
+        if fleet_org is None:
+            _log.warning("node_claim: refused node=%s: not in the fleet", node_id)
+            raise HTTPException(status_code=403, detail=_REFUSED)
+        if fleet_org != org:
+            _log.warning("node_claim: session for node=%s is bound to org %s, enrolled "
+                         "under %s now", node_id, org, fleet_org)
+            raise HTTPException(status_code=401, detail="node session required")
+        return node_id
 
     def _grants_now(node_id: str):
         """What this node may do, read fresh from the certificates on THIS host.
@@ -998,7 +1012,8 @@ def register_node_claim_routes(
         _log.info("node_claim: session opened for node=%s org=%s", ident.node_id,
                   anchored.org)
         return {
-            "token": node_auth.issue_session(ident.node_id, secret=_secret()),
+            "token": node_auth.issue_session(ident.node_id, org=anchored.org,
+                                             secret=_secret()),
             "expires_in": node_auth.SESSION_TTL_S,
             "node_id": ident.node_id,
         }

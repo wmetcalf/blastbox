@@ -444,11 +444,12 @@ def evaluate(*, now: float, enrolled: "Mapping[str, NodeIdentity]", live: dict[s
 
 
 def enrolled_nodes(pki_dir: "Path | str", *, now: float | None = None) -> "dict[str, NodeIdentity]":
-    """Node id -> ``NodeIdentity`` for every verifying, unexpired ``*.crt`` in ``pki_dir``
-    (same scan as ``placement.fleet_grants``). Two certs for one id (a re-issue overlap) merge
+    """Node id -> ``NodeIdentity`` for every verifying, unexpired ``*.crt`` in ``pki_dir``,
+    under ANY org's trust anchor (same scan as ``placement.fleet_identities``; a node id
+    under two orgs is left out). Two certs for one id (a re-issue overlap) merge
     to the intersection of grants and the LATER expiry, so an overlap never false-alarms.
     Certs that expired within :data:`CERT_EXPIRED_GRACE_S` are kept (see :func:`evaluate`)."""
-    from blastbox.host.pki import load_trust_anchor, node_identity
+    from blastbox.host.pki import load_anchors
     from blastbox.host.placement import _read_cert_file
 
     d = Path(pki_dir)
@@ -456,17 +457,28 @@ def enrolled_nodes(pki_dir: "Path | str", *, now: float | None = None) -> "dict[
     cutoff = now_ - CERT_EXPIRED_GRACE_S
     out: dict[str, Any] = {}
     try:
-        ca = load_trust_anchor(d)
+        anchors = load_anchors(d)    # every org's anchor, so every org's nodes are watched
     except Exception:  # noqa: BLE001 - nothing verifies, nothing is expected
         return out
+    org_of: dict[str, str] = {}
+    dropped: set[str] = set()
     for crt in sorted(d.glob("*.crt")):
         try:
             # never read_bytes(): a FIFO named *.crt would block under the monitor lock
-            ident = node_identity(ca, _read_cert_file(crt), allow_expired=True)
+            a = anchors.identify(_read_cert_file(crt), allow_expired=True)
         except Exception:  # noqa: BLE001 - one bad file is not a fleet outage
+            continue
+        ident = a.ident
+        if ident.node_id in dropped:
             continue
         if ident.not_after.timestamp() <= cutoff:
             continue                         # long gone: decommissioned, not an incident
+        if org_of.setdefault(ident.node_id, a.org) != a.org:
+            # One node id under two orgs is not a fleet member (placement.fleet_identities
+            # drops it), so it is not expected to serve anything either.
+            dropped.add(ident.node_id)
+            out.pop(ident.node_id, None)
+            continue
         prior = out.get(ident.node_id)
         if prior is not None and (prior.not_after.timestamp() <= now_) != (
                 ident.not_after.timestamp() <= now_):
@@ -535,8 +547,9 @@ class LivenessMonitor:
 
     def _pki_signature(self) -> tuple:
         try:
-            return tuple(sorted((c.name, c.stat().st_mtime_ns, c.stat().st_size)
-                                for c in Path(self._pki).glob("*.crt")))
+            d = Path(self._pki)
+            return tuple(sorted((str(c.relative_to(d)), c.stat().st_mtime_ns, c.stat().st_size)
+                                for c in [*d.glob("*.crt"), *(d / "anchors").glob("*.crt")]))
         except OSError:
             return ("unreadable", self._clock())
 

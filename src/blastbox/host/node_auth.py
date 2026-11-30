@@ -269,12 +269,19 @@ class ClaimRefused(Exception):
 #: challenge-response handshake a per-request cost.
 SESSION_TTL_S = 600.0
 
-_SESSION_DOMAIN = b"blastbox/node-session/v1"
+#: v2 binds the ORG whose trust anchor admitted the node. A v1 token (no org) is refused:
+#: the MAC domain differs and so does the field count, so every node re-handshakes once.
+_SESSION_DOMAIN = b"blastbox/node-session/v2"
 
 
-def issue_session(node_id: str, *, secret: bytes, now: float | None = None,
-                  ttl_s: float = SESSION_TTL_S) -> str:
-    """A bearer token naming an ALREADY-AUTHENTICATED node. ``<node_id>:<expiry>:<mac>``.
+def issue_session(node_id: str, *, secret: bytes, org: str = "loadout",
+                  now: float | None = None, ttl_s: float = SESSION_TTL_S) -> str:
+    """A bearer token naming an ALREADY-AUTHENTICATED node and the org that admitted it.
+    ``<org>:<node_id>:<expiry>:<mac>``.
+
+    THE ORG IS BOUND because grants are resolved by node id from this host's certs: a
+    token minted when ``n1`` was acme's must not act for a ``n1`` later enrolled under
+    another org. The ingress refuses a token whose org is not the node's current one.
 
     WHY A TOKEN AT ALL, given the challenge-response works. Because binding a signature to
     each operation would mean a challenge round trip plus a signature per call -- three
@@ -282,7 +289,7 @@ def issue_session(node_id: str, *, secret: bytes, now: float | None = None,
     handshake happens once per :data:`SESSION_TTL_S` instead, which is the shape every
     comparable agent protocol settles on (kubelet, Nomad, Buildkite).
 
-    WHAT THE TOKEN DOES NOT CARRY: the grants. It names the node and nothing else, so the
+    WHAT THE TOKEN DOES NOT CARRY: the grants. It names the node and its org, nothing else, so the
     server re-resolves what that node may do FROM ITS OWN CERTIFICATE STORE on every
     request. Freezing grants into the token would make it a capability that outlives the
     certificate it came from -- revocation here is "stop renewing the certificate", and a
@@ -292,14 +299,27 @@ def issue_session(node_id: str, *, secret: bytes, now: float | None = None,
     STATELESS, for the same reason the challenge is: ingress forks, and a session table in
     one worker's memory would reject tokens it issued in another.
     """
+    if not org or ":" in org or not node_id or ":" in node_id:
+        raise ValueError("session org and node id must be non-empty and contain no ':'")
     expires_at = (time.time() if now is None else now) + ttl_s
-    payload = b"\x00".join((_SESSION_DOMAIN, node_id.encode(), repr(expires_at).encode()))
-    mac = hmac.new(secret, payload, hashlib.sha256).hexdigest()
-    return f"{node_id}:{expires_at!r}:{mac}"
+    mac = hmac.new(secret, _session_payload(org, node_id, expires_at),
+                   hashlib.sha256).hexdigest()
+    return f"{org}:{node_id}:{expires_at!r}:{mac}"
+
+
+def _session_payload(org: str, node_id: str, expires_at: float) -> bytes:
+    return b"\x00".join((_SESSION_DOMAIN, org.encode(), node_id.encode(),
+                         repr(expires_at).encode()))
 
 
 def verify_session(token: str, *, secret: bytes, now: float | None = None) -> str:
     """The node id this token names, or raise :class:`ClaimRefused`."""
+    return verify_session_org(token, secret=secret, now=now)[0]
+
+
+def verify_session_org(token: str, *, secret: bytes,
+                       now: float | None = None) -> tuple[str, str]:
+    """(node id, org) this token names, or raise :class:`ClaimRefused`."""
     # Cut from the RIGHT. Equivalent to cutting from the left TODAY -- mutation-checked,
     # and no test distinguishes them -- because `pki._NODE_ID_RE` forbids ":" in a node id
     # and a float's repr has none either, so both parses agree on every issuable token. It
@@ -308,20 +328,21 @@ def verify_session(token: str, *, secret: bytes, now: float | None = None) -> st
     # whereas anchoring on the first ":" would silently mis-split. Not a live defence, and
     # said so rather than implying one.
     head, _, mac = token.rpartition(":")
-    node_id, _, raw = head.rpartition(":")
-    if not node_id or not raw or not mac:
+    head, _, raw = head.rpartition(":")
+    org, _, node_id = head.rpartition(":")
+    if not org or not node_id or not raw or not mac or ":" in org:
         raise ClaimRefused("malformed session token")
     try:
         expires_at = float(raw)
     except ValueError:
         raise ClaimRefused("malformed session token") from None
-    payload = b"\x00".join((_SESSION_DOMAIN, node_id.encode(), repr(expires_at).encode()))
-    expected = hmac.new(secret, payload, hashlib.sha256).hexdigest()
+    expected = hmac.new(secret, _session_payload(org, node_id, expires_at),
+                        hashlib.sha256).hexdigest()
     if not _same(mac, expected):
         raise ClaimRefused("session token was not issued by this server")
     if (time.time() if now is None else now) > expires_at:
         raise ClaimRefused("session token has expired")
-    return node_id
+    return node_id, org
 
 
 _RECEIPT_DOMAIN = b"blastbox/claim-receipt/v1"

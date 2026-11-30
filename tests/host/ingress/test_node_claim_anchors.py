@@ -96,3 +96,56 @@ def test_dual_org_node_id_is_refused(tmp_path, store):
                    headers=auth(r.json()["token"]))
     assert r.status_code == 403, r.text
     assert store.get("job-1").claim_id is None
+
+
+def test_session_token_is_bound_to_org_and_refused_after_reenrolment(tmp_path, store):
+    """A session minted for acme/n1 must not survive n1 being re-enrolled under loadout."""
+    d, loadout, acme = _rig(tmp_path)
+    acme.issue_node("n1", grants=G).write(d, "node-n1")
+    c = client(store, d)
+    tok = token_for(c, d, "n1")
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(tok)).status_code == 204
+    # re-enrol n1 under loadout (replace the acme cert)
+    (d / "node-n1.crt").unlink()
+    loadout.issue_node("n1", grants=G).write(d, "node-n1-loadout")
+    queued(store)
+    r = c.post("/v1/nodes/claim", json={"engine": "clamav"}, headers=auth(tok))
+    assert r.status_code == 401, r.text          # stale session: re-handshake
+    assert store.get("job-1").claim_id is None
+    assert c.post("/v1/nodes/heartbeat", json={}, headers=auth(tok)).status_code == 401
+
+
+def test_token_for_a_node_no_longer_in_the_fleet_is_refused(tmp_path, store):
+    d, _, _ = _rig(tmp_path)
+    c = client(store, d)
+    tok = token_for(c, d, "a1")
+    (d / "node-a1.crt").unlink()
+    r = c.get("/v1/nodes/cert", headers=auth(tok))
+    assert r.status_code == 403, r.text
+
+
+def test_old_format_session_token_refused(tmp_path, store):
+    """A pre-org token (``<node>:<expiry>:<mac>`` under the v1 domain) no longer verifies."""
+    import hashlib
+    import hmac
+
+    d, _, _ = _rig(tmp_path)
+    c = client(store, d)
+    token_for(c, d, "alpha")                         # proves the routes work
+    secret = node_auth.resolve_claim_secret(store, d)
+    exp = repr(time.time() + 300)
+    payload = b"\x00".join((b"blastbox/node-session/v1", b"alpha", exp.encode()))
+    old = f"alpha:{exp}:{hmac.new(secret, payload, hashlib.sha256).hexdigest()}"
+    assert c.post("/v1/nodes/claim", json={}, headers=auth(old)).status_code == 401
+    with pytest.raises(node_auth.ClaimRefused):
+        node_auth.verify_session_org(old, secret=secret)
+
+
+def test_session_token_round_trips_org():
+    s = b"k" * 32
+    tok = node_auth.issue_session("n1", org="acme", secret=s)
+    assert node_auth.verify_session_org(tok, secret=s) == ("n1", "acme")
+    assert node_auth.verify_session(tok, secret=s) == "n1"
+    head, _, rest = tok.partition(":")
+    with pytest.raises(node_auth.ClaimRefused):
+        node_auth.verify_session_org("loadout:" + rest, secret=s)

@@ -2274,6 +2274,9 @@ def _egress_cmd_inner(args: argparse.Namespace) -> int:
             # mints every node identity to sit on the exit host, the machine that
             # carries every peer's traffic. CertAuthority's own docstring says to hold
             # that key only on the dispatcher.
+            # ca.crt ALONE, deliberately (not load_anchors): overlay membership on this
+            # exit host is the default org's decision; another org's CA must not be able to
+            # grant its own nodes an overlay tier here.
             from blastbox.host.pki import load_trust_anchor, node_identity
             try:
                 ident = node_identity(load_trust_anchor(Path(args.pki_dir)),
@@ -2332,6 +2335,7 @@ def _egress_cmd_inner(args: argparse.Namespace) -> int:
         # node published: the whole point is an answer the peer cannot influence.
         # The public half only: attestation VERIFIES, and this runs on the exit host,
         # which is the last machine that should hold the key that mints node identities.
+        # ca.crt alone, like peer-add: only default-org nodes may be overlay peers.
         from blastbox.host.pki import load_trust_anchor, node_identity
         pki_dir = Path(args.pki_dir)
         try:

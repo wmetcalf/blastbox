@@ -236,3 +236,45 @@ def test_cli_add_anchor_and_list(tmp_path, capsys):
     assert main(["pki", "--dir", str(tmp_path / "acme"), "renew-pending", "--org", "acme",
                  "--node-dir", str(d)]) == 0
     assert capsys.readouterr().out.strip() == "a1: renewed"
+
+
+def test_liveness_enrolled_nodes_include_other_orgs(tmp_path):
+    from blastbox.host.node_liveness import enrolled_nodes
+    d, loadout, acme = _rig(tmp_path)
+    loadout.issue_node("n1", grants=G).write(d, "node-n1")
+    acme.issue_node("a1", grants=G).write(d, "node-a1")
+    acme.issue_node("n2", grants=G).write(d, "node-n2")
+    loadout.issue_node("n2", grants=G).write(d, "node-n2-l")
+    got = enrolled_nodes(d)
+    assert set(got) == {"n1", "a1"}          # n2 is under two orgs: not a fleet member
+    assert got["a1"].grants == G
+
+
+def test_liveness_monitor_sees_anchor_changes(tmp_path):
+    from blastbox.host.jobs.memory import InMemoryJobStore
+    from blastbox.host.node_liveness import InMemoryLivenessStore, LivenessMonitor
+    d, loadout, acme = _rig(tmp_path)
+    acme.issue_node("a1", grants=G).write(d, "node-a1")
+    m = LivenessMonitor(liveness=InMemoryLivenessStore(), job_store=InMemoryJobStore(),
+                        pki_dir=d, clock=lambda: 1000.0)
+    sig = m._pki_signature()
+    (d / "anchors" / "acme.crt").unlink()
+    assert m._pki_signature() != sig
+
+
+def test_conflicts_logged_once_per_distinct_conflict(tmp_path):
+    d, loadout, acme = _rig(tmp_path)
+    loadout.issue_node("n1", grants=G).write(d, "node-n1")
+    acme.issue_node("n1", grants=G).write(d, "acme-n1")
+    loadout.issue_node("n3", grants=pki.NodeGrants(engines=("a",))).write(d, "n3-x")
+    loadout.issue_node("n3", grants=pki.NodeGrants(engines=("b",))).write(d, "n3-y")
+    logged: list[tuple] = []
+    for _ in range(3):
+        fleet_identities(d, log=lambda *a: logged.append(a))
+    assert sum("n1" in a for a in logged) == 1, logged
+    assert sum("n3" in a for a in logged) == 1, logged
+    # a NEW conflict is still logged
+    acme.issue_node("n2", grants=G).write(d, "acme-n2")
+    loadout.issue_node("n2", grants=G).write(d, "node-n2")
+    fleet_identities(d, log=lambda *a: logged.append(a))
+    assert sum("n2" in a for a in logged) == 1, logged

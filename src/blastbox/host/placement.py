@@ -177,6 +177,21 @@ class FleetEntry:
     anchor_sha256: str
 
 
+#: Conflicts already logged by this process (pki dir, kind, node id, detail): the fleet is
+#: re-read every few seconds, and the same unresolved conflict must not fill the log.
+_LOGGED_CONFLICTS: set[tuple[str, ...]] = set()
+
+
+def _log_once(log: Callable[..., None] | None, key: tuple[str, ...], msg: str,
+              *args: object) -> None:
+    if log is None or key in _LOGGED_CONFLICTS:
+        return
+    if len(_LOGGED_CONFLICTS) >= 4096:      # bounded; worst case a conflict is re-logged
+        _LOGGED_CONFLICTS.clear()
+    _LOGGED_CONFLICTS.add(key)
+    log(msg, *args)
+
+
 def fleet_identities(
     pki_dir: Path | str,
     *,
@@ -187,7 +202,8 @@ def fleet_identities(
     Certs are verified against EVERY anchor of the dir (``pki.load_anchors``); one that
     verifies under none, or under more than one, is absent. Two certs for one node id under
     the SAME org merge to the intersection of their grants, as before. A node id seen under
-    two DIFFERENT orgs is DROPPED -- absent, logged once -- never merged: two authorities
+    two DIFFERENT orgs is DROPPED -- absent, logged once per distinct conflict per process
+    -- never merged: two authorities
     disagreeing about who a node is is not resolved by intersecting what each allows.
     A broken anchor set verifies nobody (the result is empty).
     """
@@ -217,18 +233,19 @@ def fleet_identities(
         if prior is not None and prior.org != a.org:
             del out[node_id]
             dropped.add(node_id)
-            if log:
-                log("placement_fleet_org_conflict node_id=%s orgs=%s,%s note=one node id "
-                    "under two orgs; dropped from the fleet", node_id,
-                    *sorted((prior.org, a.org)))
+            orgs = sorted((prior.org, a.org))
+            _log_once(log, (str(d), "org", node_id, *orgs),
+                      "placement_fleet_org_conflict node_id=%s orgs=%s,%s note=one node id "
+                      "under two orgs; dropped from the fleet", node_id, *orgs)
             continue
         if prior is not None and prior.grants != a.ident.grants:
             # TWO verifiable certificates for one node id, disagreeing about what it may do.
             # Take the INTERSECTION rather than the first or the last: the filesystem order of
             # two files is not an authorisation decision, and during a re-issue both exist.
-            if log:
-                log("placement_fleet_grants_conflict node_id=%s note=two verifiable certs "
-                    "disagree; taking the intersection", node_id)
+            _log_once(log, (str(d), "grants", node_id, a.org,
+                            repr(sorted((repr(prior.grants), repr(a.ident.grants))))),
+                      "placement_fleet_grants_conflict node_id=%s note=two verifiable certs "
+                      "disagree; taking the intersection", node_id)
             out[node_id] = FleetEntry(prior.grants.intersect(a.ident.grants), a.org,
                                       a.anchor_sha256)
             continue
@@ -578,9 +595,10 @@ class SelfGrants:
                 return None
             return NO_GATE
         try:
-            from blastbox.host.pki import load_trust_anchor, node_identity
+            from blastbox.host.pki import load_anchors
             pki_dir = Path(os.environ.get(self.PKI_ENV, "/var/lib/blastbox/pki"))
-            ident = node_identity(load_trust_anchor(pki_dir), path.read_bytes())
+            # Any org's anchor: a node enrolled by another org verifies its own cert too.
+            ident = load_anchors(pki_dir).identify(path.read_bytes()).ident
         except Exception as exc:      # noqa: BLE001 - every failure is a refusal
             self._warn_once(
                 "verify-failed",
