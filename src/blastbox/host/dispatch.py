@@ -5069,6 +5069,7 @@ class Dispatcher:
         """
         with self._retained_lock:
             retained = {jid for jid, _claim in self._retained_cold_orphans.values()}
+        pull_store = getattr(self, "_pull_store", None)
         return reap_stale_scratch(
             self._job_root, self._scratch_max_age_s, self._job_store, _log,
             skip_job_ids=retained, blob_store=self._blobs,
@@ -5078,6 +5079,9 @@ class Dispatcher:
             # Skip the sweep entirely while every dispatch slot is busy: the machine has better
             # things to do with its disk and its object store than housekeeping.
             yield_to_work=self._dispatch_saturated,
+            # PULL MODE: reapable once this node holds no claim for the job; the local blob
+            # store (unused here) and the ingress's row are never consulted. DB mode: None.
+            claim_held=pull_store.claim_held if pull_store is not None else None,
         )
 
     def _reconcile_cold_orphans(self) -> None:

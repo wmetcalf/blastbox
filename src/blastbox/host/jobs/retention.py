@@ -1018,8 +1018,15 @@ def reap_stale_scratch(
     live_job_ids: "Callable[[], set[str] | None] | None" = None,
     recovery_enabled: bool = True,
     yield_to_work: "Callable[[], bool] | None" = None,
+    claim_held: "Callable[[str], bool] | None" = None,
 ) -> int:
     """Reclaim per-job scratch dirs older than ``BLASTBOX_SCRATCH_MAX_AGE_S``.
+
+    ``claim_held`` switches on PULL MODE: the node's durable results live on the INGRESS, never
+    in its own (unused) blob store, so the store-and-last-copy rules below do not apply. A dir
+    is reapable once ``claim_held(job_id)`` is False -- this node holds no claim file and no
+    live claim for it -- on the same age rule; while it is True (a live, sandboxed or orphaned
+    claim) the dir is never touched. The blob store and the job store are not consulted.
 
     The terminal purge handles the normal case. This bounds the ones it deliberately
     SKIPS -- a tree whose worker container was never confirmed dead, and a result whose
@@ -1237,6 +1244,17 @@ def reap_stale_scratch(
         if live:
             continue
         if d.name in retained:
+            continue
+        if claim_held is not None:
+            # PULL MODE: the claim file is the fact. Any doubt reads as held.
+            try:
+                held = claim_held(d.name)
+            except Exception:  # noqa: BLE001 -- never turn a probe failure into a deletion
+                held = True
+            if held:
+                continue
+            if purge_job_dir(job_root, d.name, log):
+                n += 1
             continue
         # Belt and braces: age is a heuristic, job state is a fact. Never reclaim a tree whose
         # job is still live. A job unknown to the store is a genuine orphan and IS reclaimable.

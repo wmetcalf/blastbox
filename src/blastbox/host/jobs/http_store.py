@@ -1478,6 +1478,30 @@ class HttpJobStore:
         # go first, oldest first, so the read-back window after a terminal write is kept.
         self._evict_tracked()
 
+    def claim_held(self, job_id: str) -> bool:
+        """Does this node still hold a claim on *job_id* -- a claim FILE (live, sandboxed or a
+        restart orphan) or a live in-memory claim (its persist may have failed)? Any doubt is
+        True: the scratch reaper deletes on False. No claims dir (nothing persisted) is True:
+        then this node cannot prove it holds nothing."""
+        with self._lock:
+            if job_id in self._claims and job_id not in self._settled:
+                return True
+        if self._claims_root is None:
+            return True
+        try:
+            path = self._claim_file(job_id)
+        except Exception:  # noqa: BLE001 -- the dir is named by the cert; unreadable = held
+            return True
+        if path is None:
+            return True
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
+
     def leased_job_ids(self) -> "list[str]":
         """Job ids whose claims this node still holds and has not settled or abandoned."""
         with self._lock:
