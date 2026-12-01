@@ -1711,7 +1711,13 @@ def gen_transcript_lease_and_observation() -> list[dict[str, Any]]:
                content=tar_ok, headers={
                    **h, "x-blastbox-worker-runtime": "nsjail", "x-blastbox-started-at-ms": "1",
                    "x-blastbox-finished-at-ms": "2",
-                   node_observation.OBSERVATION_HEADER: obs})
+                   node_observation.OBSERVATION_HEADER: obs,
+                   # which enrolled cert's key signed the observation (a selector among the
+                   # node's verified certs; it cannot introduce one)
+                   "x-blastbox-node-cert-sha256": hashlib.sha256(
+                       x509.load_pem_x509_certificate(
+                           (rig.pki / "node-alpha.crt").read_bytes()).public_bytes(
+                           serialization.Encoding.DER)).hexdigest()})
         return t.steps
 
 

@@ -111,6 +111,8 @@ _RETRY_AFTER_CAP_S = 30.0
 _RETRY_AFTER_DEFAULT_S = 2.0
 #: A JSON answer on a streamed route is a few dozen bytes; refuse to buffer more than this.
 _MAX_STREAM_JSON = 64 * 1024
+#: Names the cert (sha256 hex of its DER) whose key signed the node observation.
+NODE_CERT_SHA256_HEADER = "x-blastbox-node-cert-sha256"
 #: The largest JSON answer the control-plane transport reads (a claim carries a run block).
 _MAX_JSON_BODY = 16 * 1024 * 1024
 #: A persisted claim file is a few hundred bytes; anything bigger is not one of ours.
@@ -366,7 +368,8 @@ class HttpJobStore:
     # -- transport ---------------------------------------------------------------
     def _urllib_transport(self, method: str, path: str, *, json: dict | None = None,
                           params: dict | None = None,
-                          headers: dict | None = None) -> Response:
+                          headers: dict | None = None,
+                          deadline: float | None = None) -> Response:
         """One JSON request, under a WALL-CLOCK deadline of the store's timeout.
 
         On `http.client` (via `_http_stream`), like the data plane: it never follows a
@@ -378,7 +381,10 @@ class HttpJobStore:
         target = path + ("?" + urllib.parse.urlencode(params) if params else "")
         body = None if json is None else _json.dumps(json).encode()
         h = {"content-type": "application/json", **(headers or {})}
-        deadline = self._clock() + self._timeout
+        # The store's timeout, or the CALLER's deadline when that is sooner (a handshake
+        # inside an upload must not outlive the upload).
+        own = self._clock() + self._timeout
+        deadline = own if deadline is None else min(own, deadline)
         raw = bytearray()
         try:
             with self._http_stream(method, target, headers=h,
@@ -494,8 +500,24 @@ class HttpJobStore:
             return
 
     # -- session -----------------------------------------------------------------
-    def _handshake(self) -> str:
-        status, body = self._transport("GET", "/v1/nodes/challenge")
+    def _json(self, method: str, path: str, *, deadline: float | None = None,
+              **kw: Any) -> Response:
+        """One JSON request inside *deadline* (monotonic, from `_clock`). The built-in
+        transport is handed the deadline (its timeout becomes ``min(timeout, remaining)``); an
+        injected one is checked before and after."""
+        if deadline is None:
+            return self._transport(method, path, **kw)
+        if deadline - self._clock() <= 0:
+            raise TimeoutError("deadline exceeded")
+        if self._transport == self._urllib_transport:
+            return self._urllib_transport(method, path, deadline=deadline, **kw)
+        out = self._transport(method, path, **kw)
+        if self._clock() > deadline:
+            raise TimeoutError("deadline exceeded")
+        return out
+
+    def _handshake(self, deadline: float | None = None) -> str:
+        status, body = self._json("GET", "/v1/nodes/challenge", deadline=deadline)
         if status != 200 or not body:
             raise RuntimeError(
                 f"control plane did not issue a challenge (HTTP {status}). If this is a 404 "
@@ -510,8 +532,8 @@ class HttpJobStore:
         node_id = _node_id_from_cert(cert_pem)
         signature = node_auth.sign_claim(self._key_path.read_bytes(), challenge, scope,
                                          node_id)
-        status, body = self._transport(
-            "POST", "/v1/nodes/session",
+        status, body = self._json(
+            "POST", "/v1/nodes/session", deadline=deadline,
             json={"cert_pem": cert_pem.decode(), "challenge": challenge,
                   "signature": base64.b64encode(signature).decode()})
         if status in (401, 403):
@@ -529,17 +551,28 @@ class HttpJobStore:
         _log.info("http_store: session opened as node=%s", body.get("node_id"))
         return self._token
 
-    def _auth(self) -> dict[str, str]:
+    def _auth(self, deadline: float | None = None) -> dict[str, str]:
+        """The session header, handshaking first if needed. With *deadline* (monotonic), the
+        wait for the session lock (another thread may be mid-handshake) and both handshake
+        requests are bounded by it: TimeoutError, which every caller retries."""
         from blastbox.host.ingress.node_claim import SESSION_HEADER
 
-        with self._lock:
+        if deadline is None:
+            self._lock.acquire()
+        else:
+            left = deadline - self._clock()
+            if left <= 0 or not self._lock.acquire(timeout=left):
+                raise TimeoutError("deadline exceeded waiting for the node session")
+        try:
             if self._token is None or time.time() >= self._token_expires_at - _RENEW_MARGIN_S:
-                self._handshake()
+                self._handshake(deadline)
             # A DEDICATED header, not Authorization: an API-keyed control plane needs
             # `Authorization: Bearer <api key>` and rejects anything else with 401 before the
             # request reaches the node routes at all. One header cannot carry both
             # credentials, so they get one each and coexist.
             return {SESSION_HEADER: self._token or ""}
+        finally:
+            self._lock.release()
 
     def _call(self, method: str, path: str, **kw) -> Response:
         """One retry, and only when the SESSION is the problem.
@@ -866,6 +899,29 @@ class HttpJobStore:
         """This node's id, parsed from its own certificate (see `_node_id_from_cert`)."""
         return _node_id_from_cert(self._cert_path.read_bytes())
 
+    def signing_identity(self) -> "tuple[bytes, str | None]":
+        """(this node's private key, sha256 hex of the DER of the cert whose key it is), read
+        together UNDER THE SESSION LOCK so a renewal swap (`identity_swap`) cannot pair one
+        generation's key with the other's cert. The sha is None when the files on disk do not
+        pair (a torn swap): the ingress then falls back to its latest cert, as with no header.
+        Key material is never logged."""
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+
+        with self._lock:
+            key_pem = self._key_path.read_bytes()
+            cert_pem = self._cert_path.read_bytes()
+        try:
+            cert = x509.load_pem_x509_certificate(cert_pem)
+            key = serialization.load_pem_private_key(key_pem, password=None)
+            spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            if cert.public_key().public_bytes(*spki) != key.public_key().public_bytes(*spki):
+                return key_pem, None
+            return key_pem, hashlib.sha256(
+                cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+        except (ValueError, TypeError):
+            return key_pem, None
+
     def node_key_pem(self) -> bytes:
         """This node's private key, for signing observations. Never logged."""
         return self._key_path.read_bytes()
@@ -1039,7 +1095,7 @@ class HttpJobStore:
         """
         for attempt in (0, 1):
             h = dict(headers)
-            h.update(self._auth())
+            h.update(self._auth(deadline))
             with contextlib.ExitStack() as stack:
                 body: "BinaryIO | None" = None
                 length: int | None = None
@@ -1164,7 +1220,8 @@ class HttpJobStore:
 
     def put_result(self, job_id: str, tar_path: Path, *, observation: str | None,
                    worker_runtime: str, started_at_ms: int, finished_at_ms: int,
-                   deadline_s: float = DEFAULT_DATA_DEADLINE_S) -> PutResult:
+                   deadline_s: float = DEFAULT_DATA_DEADLINE_S,
+                   observation_cert_sha256: str | None = None) -> PutResult:
         """Upload the raw result tar for the finalizer to judge, and say what became of it.
 
         * 200/202/422 are the stored answer: ``done`` / ``accepted`` / ``failed`` (a 422 is
@@ -1202,6 +1259,11 @@ class HttpJobStore:
                    "x-blastbox-finished-at-ms": str(int(finished_at_ms))}
         if observation is not None:
             headers["x-blastbox-node-observation"] = observation
+            if observation_cert_sha256:
+                # WHICH of this node's enrolled certs signed it: during a renewal overlap the
+                # signing key may be the old one while the ingress's latest cert is the new.
+                # A selector among certs the ingress already trusts, never a new cert.
+                headers[NODE_CERT_SHA256_HEADER] = observation_cert_sha256
         path = f"/v1/nodes/jobs/{job_id}/result"
         deadline = self._clock() + deadline_s
         reason = "no attempt made"

@@ -751,7 +751,7 @@ def test_put_result_handshake_errors(tmp_path, fleet):
     assert p.store.claim_next(engine="clamav") is not None
     calls = {"n": 0}
 
-    def flaky_handshake():
+    def flaky_handshake(deadline=None):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("control plane did not issue a challenge (HTTP 502)")
@@ -772,11 +772,11 @@ def test_put_result_retries_a_local_permission_error(tmp_path, fleet):
     real = p.store._handshake
     calls = {"n": 0}
 
-    def eacces_once():
+    def eacces_once(deadline=None):
         calls["n"] += 1
         if calls["n"] == 1:
             raise PermissionError(13, "Permission denied", str(p.store.key_path))
-        return real()
+        return real(deadline)
 
     p.store._token = None
     p.store._handshake = eacces_once

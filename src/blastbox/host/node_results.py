@@ -384,10 +384,17 @@ class NodeCertInfo:
     grants: "NodeGrants | None" = None
 
 
-def node_cert_info(pki_dir: Path, node_id: str) -> NodeCertInfo | None:
+def node_cert_info(pki_dir: Path, node_id: str, *,
+                   prefer_sha256: str | None = None) -> NodeCertInfo | None:
     """The verifying cert for ``node_id`` with the latest not_after, across every org's
     anchor, or None. None too when the node id verifies under two different orgs: the same
-    rule as ``placement.fleet_identities``, which drops such a node from the fleet."""
+    rule as ``placement.fleet_identities``, which drops such a node from the fleet.
+
+    ``prefer_sha256`` (the node's ``x-blastbox-node-cert-sha256``) SELECTS among the certs
+    that already qualify -- this node id, verified unexpired against an anchor, the node's one
+    org -- e.g. the pre-renewal cert whose key signed an observation during the overlap. It
+    can never introduce a cert: a sha naming anything else (another node, a foreign anchor,
+    an expired or unknown cert, a malformed value) falls back to the latest."""
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
 
@@ -399,6 +406,10 @@ def node_cert_info(pki_dir: Path, node_id: str) -> NodeCertInfo | None:
     except Exception:                                   # noqa: BLE001 - no CA verifies nothing
         return None
     best: tuple[AnchoredIdentity, bytes] | None = None
+    chosen: tuple[AnchoredIdentity, bytes] | None = None
+    want = (prefer_sha256 or "").lower()
+    if not (len(want) == 64 and all(c in "0123456789abcdef" for c in want)):
+        want = ""
     orgs: set[str] = set()
     for crt in sorted(Path(pki_dir).glob("*.crt")):
         try:
@@ -411,12 +422,22 @@ def node_cert_info(pki_dir: Path, node_id: str) -> NodeCertInfo | None:
         orgs.add(a.org)
         if best is None or a.ident.not_after > best[0].ident.not_after:
             best = (a, pem)
+        if want and chosen is None and _der_sha256(pem) == want:
+            chosen = (a, pem)
     if best is None or len(orgs) != 1:
         return None
-    a, pem = best
+    a, pem = chosen or best
     der = x509.load_pem_x509_certificate(pem).public_bytes(serialization.Encoding.DER)
     return NodeCertInfo(sha256=hashlib.sha256(der).hexdigest(), pem=pem, org=a.org,
                         anchor_sha256=a.anchor_sha256, grants=a.ident.grants)
+
+
+def _der_sha256(pem: bytes) -> str:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    der = x509.load_pem_x509_certificate(pem).public_bytes(serialization.Encoding.DER)
+    return hashlib.sha256(der).hexdigest()
 
 
 def node_cert_sha256(pki_dir: Path, node_id: str) -> str | None:

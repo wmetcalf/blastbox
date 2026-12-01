@@ -2248,7 +2248,8 @@ def register_node_claim_routes(
                          x_blastbox_worker_runtime: str | None = Header(None),
                          x_blastbox_started_at_ms: str | None = Header(None),
                          x_blastbox_finished_at_ms: str | None = Header(None),
-                         x_blastbox_node_observation: str | None = Header(None)):
+                         x_blastbox_node_observation: str | None = Header(None),
+                         x_blastbox_node_cert_sha256: str | None = Header(None)):
         import hashlib
         import shutil
         import tarfile
@@ -2323,6 +2324,18 @@ def register_node_claim_routes(
         if observation is not None and len(observation.encode("utf-8", "replace")) > _OBS_MAX:
             observation = None
         has_observation = x_blastbox_node_observation is not None
+        # WHICH enrolled cert signed the observation: during a renewal overlap the node may
+        # still sign with the old key while `cert_info` is the newest cert. The header only
+        # SELECTS among this node's certs that already verify under its one org's anchor
+        # (`node_cert_info`); anything else falls back to the latest, as before. Grants and
+        # authorisation above stay on the latest cert.
+        obs_cert = cert_info
+        if has_observation and x_blastbox_node_cert_sha256:
+            picked = await run_in_threadpool(nr.node_cert_info, resolved, node_id,
+                                             prefer_sha256=x_blastbox_node_cert_sha256)
+            if picked is not None and picked.org == cert_info.org \
+                    and picked.anchor_sha256 == cert_info.anchor_sha256:
+                obs_cert = picked
         jobdir = root / job_id
         jobdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         async def _receive_and_extract():
@@ -2372,7 +2385,7 @@ def register_node_claim_routes(
                     if has_observation:
                         try:
                             await run_in_threadpool(nr.write_observation, partial, observation,
-                                                    cert_info.pem)
+                                                    obs_cert.pem)
                         except OSError as exc:
                             # OUR disk failed, not the node's data: publishing without the file
                             # would record "no observation sent". Nothing published; retry.
@@ -2383,7 +2396,7 @@ def register_node_claim_routes(
                                                 headers={"Retry-After": "30"})
                     await run_in_threadpool(nr.write_marker, partial, nr.UploadMarker(
                         job_id=job_id, claim_id=claim_id, node_id=node_id,
-                        node_cert_sha256=cert_info.sha256, worker_runtime=runtime,
+                        node_cert_sha256=obs_cert.sha256, worker_runtime=runtime,
                         received_at=time.time(), started_at_ms=started,
                         finished_at_ms=finished, tar_sha256=tar_hash.hexdigest(),
                         node_org=cert_info.org, node_anchor_sha256=cert_info.anchor_sha256))

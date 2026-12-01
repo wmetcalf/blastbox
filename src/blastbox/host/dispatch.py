@@ -3797,8 +3797,13 @@ class Dispatcher:
                 self._pull_fail(job, "could not write the result tar", generation)
                 return PullOutcome(status, "ours")
             observation: str | None = None
+            signer_sha256: str | None = None
             try:
-                observation = sign_observation(store.node_key_pem(), observation_doc(
+                # The key AND the cert it pairs with, read together: the ingress records the
+                # cert this names (one of its enrolled set), so an observation signed by the
+                # old key during a renewal overlap still verifies.
+                signing_key, signer_sha256 = store.signing_identity()
+                observation = sign_observation(signing_key, observation_doc(
                     job_id=job.job_id, claim_id=job.claim_id or "", node_id=store.node_id,
                     input_sha256=input_sha256, output_tar_sha256=tar_sha256, sandbox=sandbox,
                     worker_runtime=worker_runtime, started_at_ms=started_at_ms,
@@ -3810,7 +3815,8 @@ class Dispatcher:
                            "without one", job.job_id, type(exc).__name__)
             res = store.put_result(job.job_id, tar_path, observation=observation,
                                    worker_runtime=worker_runtime, started_at_ms=started_at_ms,
-                                   finished_at_ms=finished_at_ms)
+                                   finished_at_ms=finished_at_ms,
+                                   observation_cert_sha256=signer_sha256)
             status = res.status
             if status == "retry":
                 self._pull_fail(job, "result upload failed", generation)

@@ -44,6 +44,10 @@ MIN_HEARTBEAT_S = 10.0
 MAX_HEARTBEAT_S = 300.0
 #: How often the certificate renewal step runs (it is cheap when the cert is not due).
 RENEW_EVERY_S = 3600.0
+#: ...and this often while a renewal is PENDING (a CSR queued, or the issued cert not yet
+#: installed): the node should start signing with the new key soon after the CA host signs,
+#: not up to an hour later, so the old/new overlap stays short.
+RENEW_PENDING_EVERY_S = 300.0
 #: The reason a restarted node fails a claim whose sample reached a sandbox.
 RESTART_FAIL_REASON = "node restarted mid-run"
 #: The heartbeat back-off is ``base * 2**min(n, this)``, capped again at the interval.
@@ -194,6 +198,8 @@ class PullNodeLoop(threading.Thread):
                 _log.error("pull_node: certificate renewal step failed (%s); retrying in "
                            "%.0fs", type(exc).__name__, RENEW_EVERY_S)
             return
+        if state in ("queued", "waiting"):
+            self._next_renew = now + RENEW_PENDING_EVERY_S
         if state != "fresh":
             _log.info("pull_node: certificate renewal: %s", state)
 
