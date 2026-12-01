@@ -48,9 +48,9 @@ RENEW_EVERY_S = 3600.0
 RESTART_FAIL_REASON = "node restarted mid-run"
 #: The heartbeat back-off is ``base * 2**min(n, this)``, capped again at the interval.
 MAX_BACKOFF_EXPONENT = 16
-#: The loop retries pending restart orphans every this many beats, so they settle even on a
-#: dispatcher whose maintenance is disabled.
-ORPHAN_RETRY_EVERY_BEATS = 10
+#: The upkeep thread retries pending restart orphans this often (seconds), so they settle
+#: even on a dispatcher whose maintenance is disabled.
+ORPHAN_RETRY_EVERY_S = 60.0
 #: The node's ORG anchor, used to verify its own cert for renewal. Defaults to
 #: BLASTBOX_NODE_CA, then to the store's CA.
 ORG_CA_ENV = "BLASTBOX_NODE_ORG_CA"
@@ -75,13 +75,21 @@ def _rfc3339(ts: float) -> str:
 
 
 class PullNodeLoop(threading.Thread):
-    """Heartbeats this node's leases and renews its certificate. A daemon; never raises."""
+    """Heartbeats this node's leases; a sibling UPKEEP thread renews its certificate and
+    retries restart orphans. Daemons; never raise.
+
+    TWO THREADS ON PURPOSE. Orphan settlement and renewal make control-plane writes that can
+    each block up to their own timeout (31 orphans at 30 s is 15 minutes), and on the heartbeat
+    thread that starved lease refresh: the ingress then reclaims live jobs. The heartbeat thread
+    does nothing but heartbeat, so its cadence holds whatever upkeep is doing.
+    """
 
     def __init__(self, dispatcher: "Dispatcher", store: "HttpJobStore",
                  renewer: "NodeRenewer", *,
                  wait: "Callable[[float], bool] | None" = None,
                  clock: Callable[[], float] = time.monotonic,
-                 backoff_base_s: float = 1.0) -> None:
+                 backoff_base_s: float = 1.0,
+                 orphan_every_s: float = ORPHAN_RETRY_EVERY_S) -> None:
         super().__init__(name="blastbox-pull-node", daemon=True)
         self._dispatcher = dispatcher
         self._store = store
@@ -94,7 +102,8 @@ class PullNodeLoop(threading.Thread):
         self._interval_s = DEFAULT_HEARTBEAT_S
         self._attempt = 0
         self._rotation = 0
-        self._beats = 0
+        self._orphan_every_s = orphan_every_s
+        self._upkeep: threading.Thread | None = None
         self._next_renew: float | None = None
         self._started_at = _rfc3339(time.time())
         #: The last successful heartbeat response (lease receipts are never in it).
@@ -104,6 +113,38 @@ class PullNodeLoop(threading.Thread):
         self._stop_evt.set()
 
     def run(self) -> None:
+        self._upkeep = threading.Thread(target=self._upkeep_loop, name="blastbox-pull-upkeep",
+                                        daemon=True)
+        self._upkeep.start()
+        try:
+            self._heartbeat_loop()
+        finally:
+            self._stop_evt.set()
+            # Short: an upkeep write mid-flight is bounded by its own timeout and the thread is
+            # a daemon; the heartbeat thread's exit must not wait on it.
+            self._upkeep.join(timeout=1.0)
+
+    def _upkeep_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                self.upkeep_once()
+            except Exception as exc:  # noqa: BLE001 - this thread must never die
+                _log.error("pull_node: upkeep step raised %s; continuing", type(exc).__name__)
+            if self._stop_evt.wait(self._orphan_every_s):
+                return
+
+    def upkeep_once(self) -> None:
+        """Renew if due (hourly), then retry pending restart orphans. Off the heartbeat."""
+        self._maybe_renew()
+        self.orphan_pass()
+
+    def orphan_pass(self) -> None:
+        try:
+            retry_orphaned_claims(self._dispatcher, self._store)
+        except Exception as exc:  # noqa: BLE001 - maintenance retries too
+            _log.error("pull_node: restart-orphan retry raised %s", type(exc).__name__)
+
+    def _heartbeat_loop(self) -> None:
         while not self._stop_evt.is_set():
             try:
                 wait = self.beat_once()
@@ -116,14 +157,8 @@ class PullNodeLoop(threading.Thread):
 
     # -- one step --------------------------------------------------------------------------
     def beat_once(self) -> float:
-        """Renew if due, send one heartbeat; returns how long to wait before the next."""
-        self._maybe_renew()
-        self._beats += 1
-        if self._beats % ORPHAN_RETRY_EVERY_BEATS == 0:
-            try:
-                retry_orphaned_claims(self._dispatcher, self._store)
-            except Exception as exc:  # noqa: BLE001 - maintenance retries too
-                _log.error("pull_node: restart-orphan retry raised %s", type(exc).__name__)
+        """Send one heartbeat; returns how long to wait before the next. Nothing else: see
+        the class docstring."""
         body = self._body()
         try:
             resp = self._store.heartbeat(body)

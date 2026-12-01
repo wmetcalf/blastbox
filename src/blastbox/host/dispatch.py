@@ -1179,8 +1179,13 @@ class Dispatcher:
             # started happily and produced DONE jobs whose results no other machine can read -- the single
             # worst deployment bug this fleet has had, re-enabled by an unrelated opt-out. Second thing
             # found behind this toggle that did not belong to it; the blob-store log was the first.
-            check_store_coherence(self._job_store, self._blobs, self._job_root,
-                                  require_shared=self._require_shared_blob_store)
+            # PULL MODE never reads or writes the blob store (inputs come from the ingress,
+            # results go to it), so "a shared queue needs a shared blob store" says nothing
+            # about it -- and BLASTBOX_REQUIRE_SHARED_BLOB_STORE must not refuse a node that has
+            # no BLASTBOX_BLOB_URL because it needs none. Skipped like the blob probes below.
+            if pull_store is None:
+                check_store_coherence(self._job_store, self._blobs, self._job_root,
+                                      require_shared=self._require_shared_blob_store)
             if canary:
                 self.self_test(gate=True)
                 # results/ is writable; inputs are a different prefix and often a different grant.

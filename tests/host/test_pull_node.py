@@ -205,14 +205,17 @@ def test_renewal_runs_at_start_and_then_hourly(tmp_path):
         calls.append(now[0])
         return "fresh"
 
+    # Renewal runs on the UPKEEP thread (never the heartbeat): driven by upkeep_once.
     loop = _loop(_FakeStore(1), SimpleNamespace(renew_if_due=renew), clock=lambda: now[0])
-    loop.beat_once()
+    loop.upkeep_once()
     now[0] += 1800
-    loop.beat_once()
+    loop.upkeep_once()
     assert calls == [1000.0]
     now[0] += 1800
-    loop.beat_once()
+    loop.upkeep_once()
     assert calls == [1000.0, 4600.0]
+    loop.beat_once()
+    assert calls == [1000.0, 4600.0], "a heartbeat never renews"
 
 
 def test_a_failed_renewal_does_not_stop_heartbeats(tmp_path, caplog):
@@ -223,6 +226,7 @@ def test_a_failed_renewal_does_not_stop_heartbeats(tmp_path, caplog):
 
     store = _FakeStore(1)
     loop = _loop(store, SimpleNamespace(renew_if_due=renew))
+    loop.upkeep_once()                      # logged, never raised
     loop.beat_once()
     assert len(store.bodies) == 1
     assert any(r.levelno >= logging.ERROR for r in caplog.records)
@@ -520,7 +524,6 @@ def test_a_superseded_orphan_is_dropped_without_a_write(tmp_path, fleet, caplog)
 
 
 def test_the_loop_retries_pending_orphans_without_maintenance(tmp_path, fleet):  # noqa: F811
-    from blastbox.host import pull_node
     from blastbox.host.pull_node import PullNodeLoop, release_orphaned_claims
 
     p = _claimed(tmp_path, fleet)
@@ -538,8 +541,7 @@ def test_the_loop_retries_pending_orphans_without_maintenance(tmp_path, fleet): 
     release_orphaned_claims(d, store)
     down[0] = False
     loop = PullNodeLoop(d, store, SimpleNamespace(renew_if_due=lambda: "fresh"))
-    for _ in range(pull_node.ORPHAN_RETRY_EVERY_BEATS):
-        loop.beat_once()
+    loop.upkeep_once()                      # the upkeep thread's step, not a heartbeat
     assert p.backing.get("job-1").status == JobStatus.QUEUED
     assert d._pull_orphans == {}
 
