@@ -311,8 +311,11 @@ def test_forget_never_removes_a_newer_claims_file(tmp_path, fleet):  # noqa: F81
 
 # -- 5. every pull-reachable release is protected --------------------------------------------
 def _is_queued(node: ast.AST) -> bool:
-    return (isinstance(node, ast.Attribute) and node.attr == "QUEUED"
-            and isinstance(node.value, ast.Name) and node.value.id == "JobStatus")
+    """``JobStatus.QUEUED`` or the string ``"queued"``."""
+    if (isinstance(node, ast.Attribute) and node.attr == "QUEUED"
+            and isinstance(node.value, ast.Name) and node.value.id == "JobStatus"):
+        return True
+    return isinstance(node, ast.Constant) and node.value == "queued"
 
 
 def _carries_queued_status(call: ast.Call) -> bool:
@@ -326,19 +329,43 @@ def _carries_queued_status(call: ast.Call) -> bool:
     return False
 
 
-def test_every_pull_reachable_release_goes_through_the_guard():
-    """`_requeue_claimed` is called only by `_pull_safe_release`, and every other write that
-    releases a claim (status -> QUEUED) is either the release primitive itself, the DB-only
-    list() sweep, or runs inside `_pull_guarded`. A new release site that bypasses the guard
-    fails here."""
-    tree = ast.parse((ROOT / "src/blastbox/host/dispatch.py").read_text())
-    dispatcher = next(n for n in tree.body if isinstance(n, ast.ClassDef)
-                      and n.name == "Dispatcher")
-    allowed_release_writers = {"_requeue_claimed", "requeue_orphaned_jobs"}
+#: Receivers whose ``.update(...)`` is a job-store write (``dict.update`` etc. are not).
+_STORE_RECEIVERS = {"_job_store", "job_store", "store", "_store", "_pull_store"}
+
+
+def _is_store_write(call: ast.Call) -> bool:
+    f = call.func
+    if not isinstance(f, ast.Attribute):
+        return False
+    if f.attr == "update_if_status":
+        return True
+    if f.attr != "update":
+        return False
+    recv = f.value
+    name = (recv.attr if isinstance(recv, ast.Attribute)
+            else recv.id if isinstance(recv, ast.Name) else None)
+    return name in _STORE_RECEIVERS
+
+
+def _scopes(tree: ast.Module):
+    """Every function in the module: methods of every class AND module-level helpers."""
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield node.name, node
+        elif isinstance(node, ast.ClassDef):
+            for fn in node.body:
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    yield f"{node.name}.{fn.name}", fn
+
+
+#: The release primitive, and the DB-only list() sweep that pull mode replaces.
+_ALLOWED_RELEASE_WRITERS = {"Dispatcher._requeue_claimed", "Dispatcher.requeue_orphaned_jobs"}
+
+
+def _unguarded_releases(source: str) -> list[str]:
+    tree = ast.parse(source)
     bad: list[str] = []
-    for fn in dispatcher.body:
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for scope, fn in _scopes(tree):
         guarded: set[int] = set()
         for call in ast.walk(fn):
             if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
@@ -348,12 +375,51 @@ def test_every_pull_reachable_release_goes_through_the_guard():
         for call in ast.walk(fn):
             if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
                 continue
-            if call.func.attr == "_requeue_claimed" and fn.name != "_pull_safe_release":
-                bad.append(f"{fn.name}:{call.lineno} calls _requeue_claimed directly")
-            if (call.func.attr == "update_if_status" and _carries_queued_status(call)
-                    and fn.name not in allowed_release_writers and id(call) not in guarded):
-                bad.append(f"{fn.name}:{call.lineno} releases outside _pull_guarded")
+            if (call.func.attr == "_requeue_claimed"
+                    and scope != "Dispatcher._pull_safe_release"):
+                bad.append(f"{scope}:{call.lineno} calls _requeue_claimed directly")
+            if (_is_store_write(call) and _carries_queued_status(call)
+                    and scope not in _ALLOWED_RELEASE_WRITERS and id(call) not in guarded):
+                bad.append(f"{scope}:{call.lineno} releases outside _pull_guarded")
+    return bad
+
+
+def test_every_pull_reachable_release_goes_through_the_guard():
+    """`_requeue_claimed` is called only by `_pull_safe_release`, and every other job-store
+    write that releases a claim (``update_if_status`` or ``store.update`` setting status to
+    ``JobStatus.QUEUED`` or ``"queued"``) -- in any class or module-level helper of
+    dispatch.py -- is the release primitive itself, the DB-only list() sweep, or runs inside
+    `_pull_guarded`. A new release site that bypasses the guard fails here."""
+    bad = _unguarded_releases((ROOT / "src/blastbox/host/dispatch.py").read_text())
     assert not bad, bad
+
+
+def test_the_release_guard_flags_every_bypass_shape():
+    """The guard itself: each shape it must catch is caught, and the guarded and the
+    non-store shapes are not."""
+    src = '''
+def helper(store, job):
+    store.update_if_status(job.job_id, JobStatus.RUNNING, status="queued")
+
+class Dispatcher:
+    def a(self, job):
+        self._job_store.update(job.job_id, status=JobStatus.QUEUED)
+    def b(self, job):
+        self._job_store.update_if_status(job.job_id, JobStatus.RUNNING,
+                                         **self._node_write({"status": "queued"}))
+    def c(self, job):
+        self._requeue_claimed(job, reason="x")
+    def ok_guarded(self, job):
+        self._pull_guarded(job, lambda: self._job_store.update_if_status(
+            job.job_id, JobStatus.RUNNING, status=JobStatus.QUEUED), "x")
+    def ok_not_a_store(self, fields):
+        fields.update(status=JobStatus.QUEUED)
+    def ok_fail(self, job):
+        self._job_store.update_if_status(job.job_id, JobStatus.QUEUED, status="failed")
+'''
+    bad = _unguarded_releases(src)
+    assert sorted(b.split(":")[0] for b in bad) == [
+        "Dispatcher.a", "Dispatcher.b", "Dispatcher.c", "helper"], bad
 
 
 def test_the_warm_only_release_that_raises_becomes_an_orphan(tmp_path, monkeypatch):

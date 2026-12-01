@@ -64,9 +64,7 @@ import tempfile
 import threading
 import time
 import http.client
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterator, Literal, Protocol
@@ -215,18 +213,6 @@ class PersistedClaim:
     sandboxed: bool = False
     #: The node that wrote the file (absent in files from before per-node claims dirs).
     node_id: str | None = None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse every redirect: the 3xx surfaces as an HTTPError carrying its status.
-
-    Following one would re-send the session token and the claim receipt headers to whatever
-    the Location names, and on the input route would accept bytes from somewhere other than
-    the control plane. The Go agent refuses redirects the same way (`CheckRedirect`).
-    """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
 
 
 class _HttpClientStream:
@@ -413,18 +399,6 @@ class HttpJobStore:
             return status, (_json.loads(bytes(raw)) if raw else None)
         except ValueError:
             return status, None
-
-    def _opener(self, url: str) -> urllib.request.OpenerDirector:
-        """An opener that NEVER follows a redirect, for both the JSON and the streamed routes.
-
-        `urlopen` follows 301/302/303/307 for a GET and copies every header onto the next
-        request -- the session token and the claim receipt included -- so a redirect from
-        anything between the node and its control plane would hand both to the Location host.
-        """
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
-        if url.lower().startswith("https://"):
-            handlers.append(urllib.request.HTTPSHandler(context=self._ssl_context()))
-        return urllib.request.build_opener(*handlers)
 
     def _ssl_context(self):  # noqa: ANN202 - ssl.SSLContext
         """A fresh context per request, from the private CA only.
