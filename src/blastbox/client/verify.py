@@ -517,8 +517,9 @@ class VerifiedReceipt:
     signed: Mapping[str, object] = field(repr=False, compare=False, hash=False)
     #: Host-LSM confinement record; ``None`` when the receipt carries none.
     confinement: AttestedConfinement | None = None
-    #: The credential-less pull node that ran the job (the node-finalizer signs these for a
-    #: ``worker_tier: node-agent`` result); ``None`` on every other receipt.
+    #: The node that ran the job: a credential-less pull node (the node-finalizer signs it for
+    #: a ``worker_tier: node-agent`` result), or a DB-backed dispatcher that ran a job whose
+    #: ``placement.nodes`` admitted it under this id. ``None`` on every other receipt.
     node_id: str | None = None
     #: sha256 (lowercase hex) of that node's verifying certificate (DER) at upload time.
     node_cert_sha256: str | None = None
@@ -684,7 +685,8 @@ _NET_FILTERS_KEYS = frozenset({"egress_ports", "block_internal"})
 _NET_UP_KEYS = frozenset({"uplink", "gen", "blackholes_sha256", "allow"})
 #: The uplink generation is a kernel netns id or cookie: an unsigned 64-bit integer.
 _MAX_GEN = (1 << 64) - 1
-#: Optional: the node-finalizer signs them on a node-agent receipt, each only when it has it.
+#: Optional: the node-finalizer signs them on a node-agent receipt, each only when it has it
+#: (node_id alone also on a DB-backed dispatcher's receipt for a node-fenced job).
 _NODE_FIELDS = ("node_id", "node_cert_sha256", "node_org", "node_anchor_sha256",
                 "node_observed")
 #: Optional: the signer's certificate, base64 DER (shape only here), capped in length.

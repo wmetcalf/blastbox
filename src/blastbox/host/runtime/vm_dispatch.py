@@ -41,7 +41,7 @@ from blastbox.host.jobs.base import (
     JobStore,
     PlacementRefusedSet,
     is_node_claim,
-    local_placement_refusal,
+    local_placement_check,
 )
 from blastbox.host.jobs.http_store import NodeStoreUnsupported
 from blastbox.host.jobs.retention import (
@@ -255,6 +255,9 @@ class VmJobDispatcher:
         self._blob_retry_backoff_s = max(0.0, float(blob_retry_backoff_s))
         # Jobs this pool refused on placement: excluded from its claims (see Dispatcher).
         self._placement_refused = PlacementRefusedSet()
+        # (job_id, claim_id) -> the node id a node-fenced job was admitted under at claim
+        # (`local_placement_check`); its receipt signs it as node_id. Absent = no node_id.
+        self._placement_node_ids: dict[tuple[str, str | None], str] = {}
         # Bounded inline retry policy for a result upload (Finding D1) -- see the
         # module-level constants for why this is bounded and has no "retry later"
         # fallback: put_output_max_attempts tries, put_output_retry_backoff_s apart.
@@ -455,8 +458,11 @@ class VmJobDispatcher:
         # from the store directly too, so it is a hand-over the ingress never sees. Before
         # `_process`, so before the input is materialised. Deferred, so the store offers it to
         # a peer instead of straight back to us.
-        why = local_placement_refusal(job)
+        why, placed_node_id = local_placement_check(job)
         if why is None:
+            if placed_node_id is not None:
+                # Admitted under this id by the job's `nodes` fence: its receipt signs it.
+                self._placement_node_ids[(job.job_id, job.claim_id)] = placed_node_id
             return True
         logger.info("vm_dispatch: job_id=%s not run here: %s", job.job_id, why)
         self._placement_refused.add(job.job_id)
@@ -767,6 +773,7 @@ class VmJobDispatcher:
                 # network or a permissive EC2 security group all run with internet regardless. A
                 # receipt signs only a posture its signer enforced itself.
                 net_policy_effective=None, net_exit=None,
+                node_id=self._placement_node_ids.get((job.job_id, job.claim_id)),
                 started_at_ms=started_at_ms, finished_at_ms=finished_at_ms)
             summary = self._bounded_summary(summary)   # cap untrusted summary before store/metadata
             err: str | None = None
@@ -1136,6 +1143,8 @@ class VmJobDispatcher:
                 self._process(job)
             except Exception:  # noqa: BLE001 — a crash in _process must not kill the claim thread
                 logger.warning("vm_dispatch: _process crashed for %s", job.job_id, exc_info=True)
+            finally:
+                self._placement_node_ids.pop((job.job_id, job.claim_id), None)
 
     def _sweep_unsupported(self, what: str) -> bool:
         """Say ONCE that a sweep does not run on this store, and stay quiet after that.
