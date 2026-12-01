@@ -1005,6 +1005,40 @@ def remark_stored_receipts(
     return (remarked, already, unverified, failed, replaced)
 
 
+#: Where pull nodes persist their claims, by default: ``<job_root>/.node-claims/<node_id>/``.
+NODE_CLAIMS_DIRNAME = ".node-claims"
+
+
+def any_node_claim(job_root: Path, job_id: str) -> bool:
+    """Does ANY pull node sharing *job_root* hold a claim file for *job_id* -- under any
+    ``.node-claims/<node_id>/`` namespace, or un-namespaced in ``.node-claims/`` itself?
+
+    Fail safe: anything but a clean "no" (an unlistable dir, an unexpected error) is True.
+    A dispatcher with an explicit BLASTBOX_NODE_CLAIMS_DIR outside job_root is not visible
+    here; that is why the default lives under job_root.
+    """
+    base = Path(job_root) / NODE_CLAIMS_DIRNAME
+    name = f"{job_id}.json"
+
+    def _exists(p: Path) -> bool:
+        try:
+            os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True                      # exists, or could not tell: held
+
+    try:
+        if _exists(base / name):
+            return True
+        with os.scandir(base) as it:
+            namespaces = [e.name for e in it if not e.name.startswith(".")]
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return any(_exists(base / ns / name) for ns in namespaces)
+
+
 def reap_stale_scratch(
     job_root: Path,
     max_age_s: float,
@@ -1246,9 +1280,13 @@ def reap_stale_scratch(
         if d.name in retained:
             continue
         if claim_held is not None:
-            # PULL MODE: the claim file is the fact. Any doubt reads as held.
+            # PULL MODE: the claim file is the fact -- THIS node's, or ANY node's sharing this
+            # job_root (a cold and a warm dispatcher on one root each have their own
+            # `.node-claims/<node_id>/`), or a pre-namespacing one. A DB-mode peer's pending
+            # upload (its last copy) is held too. Any doubt reads as held.
             try:
-                held = claim_held(d.name)
+                held = (claim_held(d.name) or any_node_claim(job_root, d.name)
+                        or os.path.lexists(d / PENDING_UPLOAD_SENTINEL))
             except Exception:  # noqa: BLE001 -- never turn a probe failure into a deletion
                 held = True
             if held:

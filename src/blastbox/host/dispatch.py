@@ -658,6 +658,11 @@ class Dispatcher:
         #: (job_id, claim_id) of pull claims marked sandboxed by THIS process and still in
         #: flight: decides fail (it ran) vs release (it did not) when a dispatch raises.
         self._pull_sandboxed: set[tuple[str, str | None]] = set()
+        #: PULL MODE: (job_id, claim_id) -> the dispatch outcome of a result the ingress TOOK
+        #: (`_pull_finish`): ``handed_off`` (accepted; the finalizer has not judged it yet) or
+        #: ``done`` (a replayed verdict). `_record_outcome` uses it instead of reading the row
+        #: back -- which is still RUNNING after a hand-off, and was counted as ``failed``.
+        self._pull_handoffs: dict[tuple[str, str | None], str] = {}
         #: PULL MODE: restart orphans (job_id -> PersistedClaim) whose settle write did not
         #: land at startup; maintenance retries them (`pull_node.retry_orphaned_claims`).
         self._pull_orphans: dict[str, Any] = {}
@@ -2264,6 +2269,14 @@ class Dispatcher:
             return
 
     def _record_outcome_inner(self, job: Job, *, path: str, started: float) -> None:
+        handoffs = getattr(self, "_pull_handoffs", None)
+        handed = handoffs.pop((job.job_id, job.claim_id), None) if handoffs is not None else None
+        if handed is not None:
+            # PULL MODE: the ingress took the result. Its row stays RUNNING until the finalizer
+            # judges it, so reading it back would count a delivered result as "failed".
+            record_job_dispatched(path=path, outcome=handed)
+            observe_job_duration(path=path, seconds=time.monotonic() - started)
+            return
         final = self._job_store.get(job.job_id)
         outcome = "done" if final is not None and final.status == JobStatus.DONE else "failed"
         record_job_dispatched(path=path, outcome=outcome)
@@ -3676,6 +3689,10 @@ class Dispatcher:
         try:
             cur = store.get(job.job_id)
         except ClaimNotHeld:
+            # Not ours: out of the lease set AND its file gone, so `claim_held` is False and
+            # the staged input is reclaimable. Forgetting the file alone left it leased (and
+            # heartbeated) for ever.
+            store.abandon(job.job_id, generation)
             store.forget_claim(job.job_id, generation)
             return False
         except Exception as exc:  # noqa: BLE001 - transient: release the unsandboxed claim
@@ -3691,6 +3708,7 @@ class Dispatcher:
                 self._pull_orphan_release(job, generation)
             return False
         if cur is None or cur.status != JobStatus.RUNNING or cur.claim_id != job.claim_id:
+            store.abandon(job.job_id, generation)
             store.forget_claim(job.job_id, generation)
             return False
         return True
@@ -3835,6 +3853,9 @@ class Dispatcher:
                 return PullOutcome(status, "lost")
             return PullOutcome(status, "ok")
         finally:
+            if status in ("accepted", "done"):
+                self._pull_handoffs[(job.job_id, job.claim_id)] = (
+                    "handed_off" if status == "accepted" else "done")
             if status in ("accepted", "done", "lost"):
                 # Settled from this node's side: the finalizer (or the new owner) has it.
                 store.abandon(job.job_id, generation)

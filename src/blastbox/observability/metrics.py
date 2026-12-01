@@ -122,7 +122,10 @@ def record_slot_reaped() -> None:
 JOBS_DISPATCHED_TOTAL = Counter(
     "blastbox_jobs_dispatched_total",
     "Jobs dispatched, by path and outcome",
-    ["path", "outcome"],  # path=warm|cold, outcome=done|failed
+    # path=warm|cold, outcome=done|failed|handed_off. handed_off: a PULL node's result the
+    # ingress accepted, which its finalizer has yet to judge (done/failed is then the
+    # ingress's own count); never counted as failed.
+    ["path", "outcome"],
 )
 
 WARM_CLAIMS_TOTAL = Counter(
