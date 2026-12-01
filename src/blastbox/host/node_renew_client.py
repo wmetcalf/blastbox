@@ -309,7 +309,11 @@ class NodeRenewer:
         except NodeRenewError:
             raise
         except PermissionError as exc:
-            if exc.errno is None:        # the handshake's refusal, not a file's EACCES
+            from blastbox.host.jobs.http_store import NodeIdentityRefused
+
+            # ONLY a 401/403 on the session is a refusal. A 5xx/429 from the session route is
+            # a RuntimeError below (retried next hour), an EACCES on a file is transient too.
+            if isinstance(exc, NodeIdentityRefused):
                 raise RenewRefusedError(f"control plane refused this node: {exc}") from None
             raise NodeRenewError(f"{method} {path}: {exc}") from None
         except (OSError, RuntimeError, ValueError, KeyError, TypeError,

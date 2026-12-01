@@ -1088,11 +1088,21 @@ class Dispatcher:
             _log.error("canary.FAILED (already serving; not gating) — %s", exc)
             return False
 
-    @staticmethod
-    def _pull_data_plane_check(store: "HttpJobStore", *, fresh: bool = False) -> str:
+    #: The pull canary's handshake: attempts and back-off for a TRANSIENT session failure (a
+    #: 5xx/429 or a dropped link). A 401/403 refusal is never retried.
+    PULL_CANARY_ATTEMPTS = 3
+    _pull_canary_backoff_s = 1.0
+
+    def _pull_data_plane_check(self, store: "HttpJobStore", *, fresh: bool = False) -> str:
         """PULL MODE canary: the ingress answers ``/v1/nodes/challenge`` and accepts this node's
         handshake. ``fresh`` (the periodic canary): a NEW handshake, not the cached session.
-        Raises `CanaryFailure` naming the remedy; never logs a token."""
+
+        Only a REAL refusal (`NodeIdentityRefused`: 401/403) fails at once. A transient
+        session failure is retried briefly and only then reported. Raises `CanaryFailure`
+        naming the remedy; never logs a token.
+        """
+        from blastbox.host.jobs.http_store import NodeIdentityRefused
+
         status = store.challenge_status()
         if status != 200:
             raise CanaryFailure(
@@ -1100,14 +1110,27 @@ class Dispatcher:
                 + (f" (HTTP {status})" if status else ""),
                 "check BLASTBOX_DATABASE_URL (the ingress URL), BLASTBOX_NODE_CA and that this "
                 "host has a route to the ingress")
-        try:
-            store.open_session(fresh=fresh)
-        except Exception as exc:  # noqa: BLE001 - reported with its remedy
-            raise CanaryFailure(
-                "the ingress refused this node's handshake",
-                "check BLASTBOX_NODE_CERT / BLASTBOX_NODE_KEY verify against the ingress's CA "
-                "and have not expired (`blastbox pki node-status`)", exc) from None
-        return "pull data plane: ingress challenge reachable, session opened"
+        for attempt in range(1, self.PULL_CANARY_ATTEMPTS + 1):
+            try:
+                store.open_session(fresh=fresh)
+                return "pull data plane: ingress challenge reachable, session opened"
+            except NodeIdentityRefused as exc:
+                raise CanaryFailure(
+                    "the ingress refused this node's identity",
+                    "check BLASTBOX_NODE_CERT / BLASTBOX_NODE_KEY verify against the ingress's "
+                    "CA and have not expired (`blastbox pki node-status`)", exc) from None
+            except Exception as exc:  # noqa: BLE001 - transient: retried, then reported
+                if attempt == self.PULL_CANARY_ATTEMPTS:
+                    raise CanaryFailure(
+                        "the ingress did not open a session "
+                        f"({self.PULL_CANARY_ATTEMPTS} attempts)",
+                        "the ingress answered the challenge but its session route failed; "
+                        "check the ingress's health and logs", exc) from None
+                _log.warning("canary: pull session attempt %d/%d failed (%s); retrying",
+                             attempt, self.PULL_CANARY_ATTEMPTS, type(exc).__name__)
+                if self._pull_canary_backoff_s:
+                    time.sleep(self._pull_canary_backoff_s)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def run_forever(
         self,
@@ -1607,7 +1630,7 @@ class Dispatcher:
             # Remembered and excluded from this host's claims from now on, so there is nothing
             # to back off from: no sleep, the next claim goes straight past it.
             self._placement_refused.add(job.job_id)
-            self._requeue_claimed(job, reason="placement", defer=True, backoff=False,
+            self._pull_safe_release(job, reason="placement", defer=True, backoff=False,
                                   release_reason="capacity")
             return
 
@@ -1649,7 +1672,7 @@ class Dispatcher:
                 # ANY job, granted or not, and never recovered without a restart.
                 if warm_reserved:
                     self._release_warm_reservation()
-                self._requeue_claimed(
+                self._pull_safe_release(
                     job, defer=True, defer_s=self._egress_shared_defer_s,
                     release_reason="capacity",
                     reason=f"this node's certificate does not grant this work; in a local "
@@ -1692,7 +1715,7 @@ class Dispatcher:
                              "(attempt %d)", job.engine, job.job_id, n)
             if warm_reserved:
                 self._release_warm_reservation()
-            self._requeue_claimed(
+            self._pull_safe_release(
                 job, defer=True, defer_s=shared_defer, release_reason="capacity",
                 reason=f"engine {job.engine!r} is not available on this node; releasing "
                        "to the fleet",
@@ -1728,7 +1751,7 @@ class Dispatcher:
                         job.job_id, job.engine, personality.exit_driver, why, n)
                 if warm_reserved:
                     self._release_warm_reservation()
-                self._requeue_claimed(
+                self._pull_safe_release(
                     job, defer=True, defer_s=shared_defer, release_reason="capacity",
                     reason=f"this node's certificate does not grant this work ({why}); "
                            "releasing to the fleet",
@@ -1823,7 +1846,7 @@ class Dispatcher:
                 # Warm-only sidecar: do NOT cold-fall-back (no docker socket here — the cold
                 # path would fail closed and FAIL the job). Release the claim back to QUEUED so
                 # the cold dispatcher (or another warm tier) claims it.
-                self._requeue_claimed(job, reason="warm_only requeue (no cold fallback)",
+                self._pull_safe_release(job, reason="warm_only requeue (no cold fallback)",
                                       release_reason="capacity")
                 return
             else:
@@ -2398,7 +2421,7 @@ class Dispatcher:
                                  "%s", job.job_id, attempt, backoff, exc)
                     # A stale slot is a routine bounce (another slot will do), not an error
                     # the ingress's release cap should count.
-                    self._requeue_claimed(job, reason=f"warm network setup failed: {exc}",
+                    self._pull_safe_release(job, reason=f"warm network setup failed: {exc}",
                                           defer=backoff > 0, defer_s=backoff,
                                           release_reason="capacity" if stale else "error",
                                           net_setup_attempts=attempt,
@@ -3047,7 +3070,7 @@ class Dispatcher:
             # with the short shared defer and do NOT probe health again. Re-probing was
             # the cost the escalation existed to bound.
             if (until := self._egress_cooldown.get(job.job_id)) and time.time() < until:
-                self._requeue_claimed(
+                self._pull_safe_release(
                     job, defer=True, defer_s=self._egress_shared_defer_s,
                     release_reason="capacity",
                     reason=f"this node is in a local egress cooldown for another "
@@ -3082,7 +3105,7 @@ class Dispatcher:
                     now_t = time.time()
                     for k in [k for k, v in self._egress_cooldown.items() if v <= now_t]:
                         self._egress_cooldown.pop(k, None)
-                self._requeue_claimed(
+                self._pull_safe_release(
                     job, defer=True, defer_s=shared_defer, release_reason="capacity",
                     reason=f"node egress is degraded ({health.reason}); releasing "
                            f"netpolicy {personality.name!r} to the fleet "
@@ -3120,7 +3143,7 @@ class Dispatcher:
             # Inside this node's own cooldown for this job after an inspect error: hand it straight
             # back with the short shared defer, without re-inspecting (a peer may run it now).
             if (until := self._bridge_cooldown.get(job.job_id)) and time.time() < until:
-                self._requeue_claimed(
+                self._pull_safe_release(
                     job, defer=True, defer_s=self._egress_shared_defer_s,
                     release_reason="capacity",
                     reason=f"this node is in a bridge-inspect cooldown for another "
@@ -3163,7 +3186,7 @@ class Dispatcher:
                         "this node; releasing it to the fleet, this node backs off %.0fs. Check "
                         "`docker network inspect %s` on this node.", named_bridge,
                         personality.name, detail, job.job_id, n, delay, named_bridge)
-                self._requeue_claimed(
+                self._pull_safe_release(
                     job, defer=True, defer_s=shared_defer, release_reason="capacity",
                     reason=f"could not inspect bridge {named_bridge!r} ({detail}); releasing "
                            f"netpolicy {personality.name!r} to the fleet",
@@ -3534,7 +3557,7 @@ class Dispatcher:
         _log.error("job %s: %s pull dispatch raised %s before launch; releasing the claim",
                    job.job_id, path, type(exc).__name__)
         try:
-            self._requeue_claimed(job, reason="node error before launch",
+            self._pull_safe_release(job, reason="node error before launch",
                                   defer=True, backoff=False)
         except Exception as rexc:  # noqa: BLE001 - retried as an orphan
             _log.error("job %s: release after a pre-launch error raised %s; leaving it to the "
@@ -3654,7 +3677,7 @@ class Dispatcher:
             _log.warning("job %s: could not confirm the claim before launch (%s); releasing "
                          "it", job.job_id, type(exc).__name__)
             try:
-                self._requeue_claimed(job, reason="claim check failed before launch",
+                self._pull_safe_release(job, reason="claim check failed before launch",
                                       defer=True, defer_s=self._blob_retry_backoff_s,
                                       backoff=False)
             except Exception as rexc:  # noqa: BLE001 - retried as an orphan
@@ -3668,19 +3691,26 @@ class Dispatcher:
         return True
 
     def _pull_safe_release(self, job: Job, **kw: Any) -> None:
-        """`_requeue_claimed` for a claim that never reached a sandbox. DB mode: unchanged (an
-        error propagates). PULL MODE: a release that raises goes to the orphan retry
-        (`_pull_orphan_release`), like every other pull release path."""
+        """THE release (`_requeue_claimed`), for a claim that never reached a sandbox. Every
+        release in this class goes through here (a guard test enforces it). DB mode: unchanged
+        (an error propagates). PULL MODE: a release that raises goes to the orphan retry."""
+        self._pull_guarded(job, lambda: self._requeue_claimed(job, **kw),
+                           str(kw.get("reason", "")))
+
+    def _pull_guarded(self, job: Job, write: "Callable[[], object]", what: str) -> None:
+        """Run one release *write*. PULL MODE: if it raises, the claim is not leased any more
+        and goes to the orphan retry (`_pull_orphan_release`), which releases it on its own
+        generation; a restart settles its file too. DB mode: the write, unchanged."""
         store = self._pull_store
         if store is None:
-            self._requeue_claimed(job, **kw)
+            write()
             return
         generation = store.claim_generation(job.job_id)
         try:
-            self._requeue_claimed(job, **kw)
+            write()
         except Exception as exc:  # noqa: BLE001 - retried as an orphan
             _log.error("job %s: release (%s) raised %s; leaving it to the orphan retry",
-                       job.job_id, kw.get("reason", ""), type(exc).__name__)
+                       job.job_id, what, type(exc).__name__)
             self._pull_orphan_release(job, generation)
 
     def _pull_orphan_release(self, job: Job, generation: "tuple[str, str] | None") -> None:
@@ -4075,7 +4105,9 @@ class Dispatcher:
             # off briefly so THIS dispatcher doesn't instantly re-claim + spin on a
             # sample its own connectivity can't reach; created_at is left untouched
             # (public ordering + max_queued_age must still see the real submission time).
-            self._job_store.update_if_status(
+            # Guarded like every release: in PULL MODE a write that raises goes to the orphan
+            # retry instead of escaping the dispatch (DB mode: the write, unchanged).
+            self._pull_guarded(job, lambda: self._job_store.update_if_status(
                 job.job_id,
                 JobStatus.RUNNING,
                 expect_claim_id=job.claim_id,
@@ -4087,7 +4119,7 @@ class Dispatcher:
                     claimable_after=time.time() + self._blob_retry_backoff_s,
                     materialise_attempts=attempts,
                 )),
-            )
+            ), "input materialise release")
         # This attempt never materialised anything -- clean up whatever this worker's
         # job dir accumulated (e.g. an empty input/ dir a failed get_sample's atomic-copy
         # helper may have created via its parent mkdir) so nothing lingers on this node.

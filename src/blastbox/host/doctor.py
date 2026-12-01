@@ -743,6 +743,8 @@ def check_pull_node(store: object, *, now: float | None = None) -> PullNodeRepor
     t = time.time() if now is None else now
     days_left: float | None = None
     cert_path = Path(getattr(store, "cert_path"))
+    # EVERY step that touches the identity is contained: `doctor` (and `--json`, which
+    # monitoring parses) must report a bad cert as a problem, never a traceback.
     try:
         cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
         nb = cert.not_valid_before_utc.timestamp()
@@ -757,17 +759,27 @@ def check_pull_node(store: object, *, now: float | None = None) -> PullNodeRepor
         problem = _org_ca_problem(store, cert)
         if problem:
             problems.append(problem)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
         problems.append(f"node certificate {cert_path} is unreadable ({type(exc).__name__})")
-    status = store.challenge_status()  # type: ignore[attr-defined]
+    try:
+        status = store.challenge_status()  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - "could not reach it"
+        status = 0
     challenge_ok = status == 200
     if not challenge_ok:
         problems.append("the ingress /v1/nodes/challenge is not reachable"
                         + (f" (HTTP {status})" if status else ""))
-    claims_dir = getattr(store, "claims_dir", None)
-    writable = claims_dir is None or _claims_dir_writable(Path(claims_dir))
-    if not writable:
-        problems.append(f"the claims dir {claims_dir} is not writable: a restart could not "
-                        "settle this node's claims")
+    try:
+        # A per-node claims dir is named by the cert's node id, so resolving it reads the cert.
+        claims_dir = getattr(store, "claims_dir", None)
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        writable = False
+        problems.append(f"the claims dir cannot be resolved ({type(exc).__name__}): it is "
+                        "named by the node certificate, which could not be read")
+    else:
+        writable = claims_dir is None or _claims_dir_writable(Path(claims_dir))
+        if not writable:
+            problems.append(f"the claims dir {claims_dir} is not writable: a restart could "
+                            "not settle this node's claims")
     return PullNodeReport(cert_days_left=days_left, challenge_ok=challenge_ok,
                           claims_dir_writable=writable, problems=problems)

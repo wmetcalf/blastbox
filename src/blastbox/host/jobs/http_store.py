@@ -51,11 +51,13 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import io
 import json as _json
 import logging
 import math
 import os
 import re
+import socket
 import ssl
 import stat
 import tempfile
@@ -111,6 +113,8 @@ _RETRY_AFTER_CAP_S = 30.0
 _RETRY_AFTER_DEFAULT_S = 2.0
 #: A JSON answer on a streamed route is a few dozen bytes; refuse to buffer more than this.
 _MAX_STREAM_JSON = 64 * 1024
+#: The largest JSON answer the control-plane transport reads (a claim carries a run block).
+_MAX_JSON_BODY = 16 * 1024 * 1024
 #: A persisted claim file is a few hundred bytes; anything bigger is not one of ours.
 _MAX_CLAIM_FILE = 64 * 1024
 _CLAIM_TMP_PREFIX = ".claim-"
@@ -127,6 +131,15 @@ _MAX_TRACKED_CLAIMS = 512
 #: expiry it was authorised under. A clock skew between node and control plane inside this
 #: margin costs one extra handshake; outside it, a 403 triggers a renew-and-retry anyway.
 _RENEW_MARGIN_S = 30.0
+
+
+class NodeIdentityRefused(PermissionError):
+    """The control plane REFUSED this node's identity (401/403 from ``/v1/nodes/session``).
+
+    The only terminal handshake outcome. Everything else -- a 5xx, a 429, a dropped link --
+    is transient and raised as RuntimeError/OSError so callers retry. A bare PermissionError
+    (an EACCES reading a local file) is NOT this.
+    """
 
 
 class ClaimNotHeld(RuntimeError):
@@ -233,18 +246,55 @@ class _HttpClientStream:
             _bound_socket(self._sock, self._deadline, self._clock)
             chunk = self._resp.read1(_STREAM_CHUNK)
             if not chunk:
+                # An end cut by the deadline watchdog is a timeout, never a complete answer.
+                if self._deadline is not None and self._clock() >= self._deadline:
+                    raise TimeoutError("deadline exceeded")
                 return
             yield chunk
 
 
+class _DeadlineWatchdog:
+    """Shut the socket down at the wall-clock deadline, whatever is blocked on it.
+
+    Per-operation timeouts cannot bound a peer that trickles: every recv returns in time and
+    the total is unbounded -- inside `getresponse()` (status line and headers) as much as in
+    the body. A shutdown wakes any blocked read or write with EOF or an error.
+    """
+
+    def __init__(self, sock: Any, deadline: float | None, clock: Callable[[], float]) -> None:
+        self._timer: threading.Timer | None = None
+        if deadline is None or sock is None:
+            return
+        left = max(0.0, deadline - clock())
+
+        def _fire() -> None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        self._timer = threading.Timer(left, _fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def cancel(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+
 def _bound_socket(sock: Any, deadline: float | None, clock: Callable[[], float]) -> None:
-    """Clamp the next blocking socket operation to what is left of the deadline."""
-    if deadline is None or sock is None:
+    """Clamp the next blocking socket operation to what is left of the deadline.
+
+    The deadline is checked even with no socket to clamp: `getresponse()` drops ``conn.sock``
+    on an HTTP/1.0 or ``Connection: close`` answer, and skipping the check then let a trickled
+    body run past the deadline.
+    """
+    if deadline is None:
         return
     left = deadline - clock()
     if left <= 0:
         raise TimeoutError("deadline exceeded")
-    sock.settimeout(min(left, STREAM_TIMEOUT_S))
+    if sock is not None:
+        with contextlib.suppress(OSError):
+            sock.settimeout(min(left, STREAM_TIMEOUT_S))
 
 
 class HttpJobStore:
@@ -331,24 +381,38 @@ class HttpJobStore:
     def _urllib_transport(self, method: str, path: str, *, json: dict | None = None,
                           params: dict | None = None,
                           headers: dict | None = None) -> Response:
-        url = self._base + path
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
+        """One JSON request, under a WALL-CLOCK deadline of the store's timeout.
+
+        On `http.client` (via `_http_stream`), like the data plane: it never follows a
+        redirect, and a peer trickling the status line, headers or body is cut off at the
+        deadline (TimeoutError) instead of holding the call open for ever, which per-operation
+        socket timeouts allowed. The answer is capped at `_MAX_JSON_BODY`. Link failures
+        surface as OSError (http.client's own errors are wrapped), as they did on urllib.
+        """
+        target = path + ("?" + urllib.parse.urlencode(params) if params else "")
         body = None if json is None else _json.dumps(json).encode()
-        req = urllib.request.Request(url, data=body, method=method)
-        req.add_header("content-type", "application/json")
-        for k, v in (headers or {}).items():
-            req.add_header(k, v)
+        h = {"content-type": "application/json", **(headers or {})}
+        deadline = self._clock() + self._timeout
+        raw = bytearray()
         try:
-            with self._opener(url).open(req, timeout=self._timeout) as resp:
-                raw = resp.read()
-                return resp.status, (_json.loads(raw) if raw else None)
-        except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            try:
-                return exc.code, (_json.loads(raw) if raw else None)
-            except ValueError:
-                return exc.code, None
+            with self._http_stream(method, target, headers=h,
+                                   body=None if body is None else io.BytesIO(body),
+                                   content_length=None if body is None else len(body),
+                                   deadline=deadline) as resp:
+                status = resp.status
+                for chunk in resp.chunks():
+                    raw += chunk
+                    if len(raw) > _MAX_JSON_BODY:
+                        raise RuntimeError(
+                            f"control plane answer to {method} {path} exceeds "
+                            f"{_MAX_JSON_BODY} bytes")
+        except http.client.HTTPException as exc:
+            raise ConnectionError(
+                f"control plane link failed ({type(exc).__name__})") from None
+        try:
+            return status, (_json.loads(bytes(raw)) if raw else None)
+        except ValueError:
+            return status, None
 
     def _opener(self, url: str) -> urllib.request.OpenerDirector:
         """An opener that NEVER follows a redirect, for both the JSON and the streamed routes.
@@ -409,7 +473,13 @@ class HttpJobStore:
             conn = http.client.HTTPConnection(u.hostname or "", u.port, timeout=timeout)
         else:
             raise ValueError(f"unsupported control-plane scheme {u.scheme!r}")
+        watchdog: "_DeadlineWatchdog | None" = None
         try:
+            conn.connect()
+            # The socket is CAPTURED here: getresponse() clears conn.sock on a closing answer
+            # (HTTP/1.0, Connection: close), and every later read must still be bounded.
+            sock = conn.sock
+            watchdog = _DeadlineWatchdog(sock, deadline, self._clock)
             target = u.path + (f"?{u.query}" if u.query else "")
             conn.putrequest(method, target, skip_accept_encoding=True)
             for k, v in (headers or {}).items():
@@ -419,10 +489,17 @@ class HttpJobStore:
             conn.endheaders()
             if body is not None:
                 self._send_body(conn, body, deadline)
-            _bound_socket(conn.sock, deadline, self._clock)
-            resp = conn.getresponse()
-            yield _HttpClientStream(resp, conn.sock, deadline, self._clock)
+            _bound_socket(sock, deadline, self._clock)
+            try:
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException):
+                if deadline is not None and self._clock() >= deadline:
+                    raise TimeoutError("deadline exceeded") from None
+                raise
+            yield _HttpClientStream(resp, sock, deadline, self._clock)
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             conn.close()
 
     def _send_body(self, conn: http.client.HTTPConnection, body: BinaryIO,
@@ -463,11 +540,15 @@ class HttpJobStore:
             "POST", "/v1/nodes/session",
             json={"cert_pem": cert_pem.decode(), "challenge": challenge,
                   "signature": base64.b64encode(signature).decode()})
-        if status != 200 or not body:
-            raise PermissionError(
+        if status in (401, 403):
+            raise NodeIdentityRefused(
                 f"control plane refused this node's identity (HTTP {status}). Check the "
                 f"certificate {self._cert_path} verifies against the control plane's CA and "
                 "has not expired -- `blastbox pki node-status` says which.")
+        if status != 200 or not isinstance(body, dict) or not body.get("token"):
+            # A 5xx, 429, a proxy's page: the identity was not judged. Retryable.
+            raise RuntimeError(
+                f"control plane did not open a session (HTTP {status}); retrying")
         self._token = body["token"]
         self._token_expires_at = time.time() + float(
             body.get("expires_in", node_auth.SESSION_TTL_S))
@@ -1158,8 +1239,10 @@ class HttpJobStore:
                     code = resp.status
                     retry_after = resp.headers.get("retry-after")
                     body = _read_small_json(resp)
-            except PermissionError as exc:
-                # The control plane REFUSED this node's identity: no retry will change that.
+            except NodeIdentityRefused as exc:
+                # The control plane REFUSED this node's identity (401/403 on the session):
+                # no retry will change that. Only that -- a 503 from the session route, or an
+                # EACCES on a local file, is transient and retried below.
                 return PutResult("failed", str(exc)[:200] or "identity refused")
             except (OSError, RuntimeError, KeyError, http.client.HTTPException) as exc:
                 # the link or a transient handshake failure, not an answer: retryable. Including
@@ -1381,8 +1464,26 @@ class HttpJobStore:
         if path is None:
             return
         with self._claims_io_lock:
-            if generation is not None and self._claims.get(job_id) != generation:
-                return
+            if generation is not None:
+                cur = self._claims.get(job_id)
+                if cur is not None and cur != generation:
+                    return                  # a newer claim is live: its file stays
+                if cur is None:
+                    # EVICTED from the bounded map (settled claims go first) before this ran.
+                    # Removal must not depend on the map: fence on the claim id recorded IN
+                    # THE FILE instead. Left behind, a sandboxed claim's file would make a
+                    # restart FAIL a job whose result was already delivered.
+                    try:
+                        on_disk = _read_claim_file(path)
+                    except FileNotFoundError:
+                        return
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        _log.warning("http_store: cannot read the claim file for job=%s to "
+                                     "fence its removal (%s); left", job_id,
+                                     type(exc).__name__)
+                        return
+                    if on_disk.claim_id != generation[0]:
+                        return
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:

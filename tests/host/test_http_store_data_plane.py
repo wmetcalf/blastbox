@@ -741,6 +741,12 @@ def test_put_result_lost_forgets_the_claim_file(tmp_path, fleet):
 
 
 def test_put_result_handshake_errors(tmp_path, fleet):
+    """A transient handshake error (502) is retried; a REAL refusal is terminal. A real 403
+    from the session route is `NodeIdentityRefused` (Codex round 4: only 401/403 are a
+    refusal) -- a bare PermissionError is an EACCES on a local file, which is transient and
+    covered below, so it no longer stands in for a refusal here."""
+    from blastbox.host.jobs.http_store import NodeIdentityRefused
+
     p = _plane(tmp_path, fleet)
     assert p.store.claim_next(engine="clamav") is not None
     calls = {"n": 0}
@@ -749,13 +755,33 @@ def test_put_result_handshake_errors(tmp_path, fleet):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("control plane did not issue a challenge (HTTP 502)")
-        raise PermissionError("control plane refused this node's identity (HTTP 403)")
+        raise NodeIdentityRefused("control plane refused this node's identity (HTTP 403)")
 
     p.store._token = None
     p.store._handshake = flaky_handshake
     out = _put(p.store, "job-1", _tar(tmp_path))
     assert calls["n"] == 2, "a RuntimeError from the handshake must be retried"
     assert out.status == "failed" and "refused" in (out.reason or "")
+
+
+def test_put_result_retries_a_local_permission_error(tmp_path, fleet):
+    """EACCES reading the key during the handshake is not the control plane's refusal: it is
+    retried, then the upload succeeds."""
+    p = _plane(tmp_path, fleet)
+    assert p.store.claim_next(engine="clamav") is not None
+    real = p.store._handshake
+    calls = {"n": 0}
+
+    def eacces_once():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError(13, "Permission denied", str(p.store.key_path))
+        return real()
+
+    p.store._token = None
+    p.store._handshake = eacces_once
+    out = _put(p.store, "job-1", _tar(tmp_path))
+    assert calls["n"] == 2 and out.status == "accepted"
 
 
 def test_dot_leading_job_ids_are_never_claim_files(tmp_path, fleet):
