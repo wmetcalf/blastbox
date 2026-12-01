@@ -15,6 +15,11 @@ import (
 // ObservationHeader carries the node's signed observation of its run on PUT .../result.
 const ObservationHeader = "x-blastbox-node-observation"
 
+// NodeCertSHA256Header names the certificate whose key signed the observation: the lowercase
+// hex SHA-256 of its DER (http_store.NODE_CERT_SHA256_HEADER). The ingress only uses it to pick
+// among the node's own enrolled, CA-valid certs during a renewal overlap.
+const NodeCertSHA256Header = "x-blastbox-node-cert-sha256"
+
 const (
 	observationDomain    = "blastbox/node-observation/v2" // node_observation.DOMAIN
 	observationVersion   = 2

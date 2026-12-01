@@ -110,6 +110,7 @@ type ingress struct {
 	jobStatus   map[string]int             // job id -> status code override for updates
 	puts        map[string]int             // job id -> result PUTs
 	putObs      map[string]string          // job id -> last PUT's x-blastbox-node-observation
+	putCert     map[string]string          // job id -> last PUT's x-blastbox-node-cert-sha256
 	putStatus   map[string]int             // job id -> result PUT status (default 200 done)
 	putDelay    time.Duration              // how long every result PUT takes to answer
 	onUpdate    func(id string, n int) int // optional: status for the n-th update of id (may block)
@@ -124,7 +125,7 @@ type ingress struct {
 
 func newIngress(t *testing.T, ca *pki) *ingress {
 	in := &ingress{t: t, ca: ca, updates: map[string]map[string]any{}, jobStatus: map[string]int{},
-		puts: map[string]int{}, putObs: map[string]string{}, putStatus: map[string]int{}, updCount: map[string]int{},
+		puts: map[string]int{}, putObs: map[string]string{}, putCert: map[string]string{}, putStatus: map[string]int{}, updCount: map[string]int{},
 		dispStatus: map[string]string{}, dispCount: map[string]int{},
 		hbResp: map[string]any{"heartbeat_s": 30}}
 	in.srv = httptest.NewUnstartedServer(http.HandlerFunc(in.serve))
@@ -270,6 +271,7 @@ func (in *ingress) serve(w http.ResponseWriter, r *http.Request) {
 		in.mu.Lock()
 		in.puts[id]++
 		in.putObs[id] = r.Header.Get("x-blastbox-node-observation")
+		in.putCert[id] = r.Header.Get("x-blastbox-node-cert-sha256")
 		code := in.putStatus[id]
 		delay := in.putDelay
 		in.mu.Unlock()
