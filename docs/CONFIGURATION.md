@@ -244,6 +244,12 @@ and `node_cert_sha256` (64 lowercase hex: the sha256 of the uploading node's ver
 verifiers accept and expose them as `VerifiedReceipt.node_id` / `.node_cert_sha256`. Verifiers before this
 release refused them as unknown fields, so they could not verify any node-agent receipt.
 
+A DB-backed dispatcher (cold, warm or VM tier) that claims a job whose `placement.nodes` lists
+it signs `node_id` too: the id it was admitted under at claim (`BLASTBOX_PLACEMENT_NODE_ID`, or
+the CN of `BLASTBOX_NODE_CERT`), and never `node_cert_sha256`. An unfenced job's receipt, or any
+receipt from a host with no placement identity, is unchanged. Not emit-gated: `node_id` is a v1
+field every verifier since the node-agent release accepts.
+
 Verifiers accept, and `VerifiedReceipt.confinement` exposes, an optional
 `confinement: {mode, available, applied}` record (`BLASTBOX_CONFINEMENT`, the host LSM the
 sandbox's host processes are confined with, the one applied). Dispatchers do not sign it yet;

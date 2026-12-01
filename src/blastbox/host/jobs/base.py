@@ -283,21 +283,34 @@ def local_placement_refusal(job: "Job") -> str | None:
     """`placement_refusal` for a dispatcher that claimed ``job`` from the store DIRECTLY.
 
     Such a host never passes the ingress /claim check, so it judges itself: its org is
-    ``BLASTBOX_NODE_ORG`` (default :data:`pki.DEFAULT_ORG`), its id ``BLASTBOX_NODE_ID`` (unset
+    ``BLASTBOX_NODE_ORG`` (default :data:`pki.DEFAULT_ORG`), its id `placement_node_id` (unset
     = listed in no ``nodes``). A NODE claim (``node:`` prefix) is exempt: the ingress already
     judged it against the org the node's certificate was verified under, which outranks this
     host's env -- and an acme node that never set BLASTBOX_NODE_ORG would bounce its own work.
     """
+    return local_placement_check(job)[0]
+
+
+def local_placement_check(job: "Job") -> tuple[str | None, str | None]:
+    """``(refusal, node_id)``: `local_placement_refusal`'s verdict, plus the node id this host
+    was ADMITTED under -- set only when ``job`` lists ``nodes`` and this host's id passed that
+    fence. That id, captured here at claim, is what the run's receipt signs as ``node_id``;
+    nothing else may be (an unfenced job never resolved an id, and a node claim was judged by
+    the ingress against the node's certificate, not by this host)."""
     import os
 
     from blastbox.host.pki import DEFAULT_ORG
 
     if is_node_claim(job.claim_id):
-        return None
+        return None, None
     org = os.environ.get("BLASTBOX_NODE_ORG", "").strip() or DEFAULT_ORG
     # The identity only matters when the job lists nodes: don't resolve it (a cert read) otherwise.
-    node_id = placement_node_id() if placement_nodes(job) else ""
-    return placement_refusal(job, org=org, node_id=node_id)
+    fenced = bool(placement_nodes(job))
+    node_id = placement_node_id() if fenced else ""
+    why = placement_refusal(job, org=org, node_id=node_id)
+    if why is not None:
+        return why, None
+    return None, (node_id if fenced and node_id else None)
 
 
 #: This host's placement identity when it has no node certificate. Deliberately NOT

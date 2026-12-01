@@ -85,7 +85,7 @@ from blastbox.host.jobs.base import (
     JobStore,
     PlacementRefusedSet,
     is_node_claim,
-    local_placement_refusal,
+    local_placement_check,
 )
 from blastbox.host.runtime.docker import (
     RuntimeSelection,
@@ -658,6 +658,9 @@ class Dispatcher:
         #: (job_id, claim_id) of pull claims marked sandboxed by THIS process and still in
         #: flight: decides fail (it ran) vs release (it did not) when a dispatch raises.
         self._pull_sandboxed: set[tuple[str, str | None]] = set()
+        # (job_id, claim_id) -> the node id a node-fenced job was admitted under at claim
+        # (`local_placement_check`); its receipt signs it as node_id. Absent = no node_id.
+        self._placement_node_ids: dict[tuple[str, str | None], str] = {}
         #: PULL MODE: (job_id, claim_id) -> the dispatch outcome of a result the ingress TOOK
         #: (`_pull_finish`): ``handed_off`` (accepted; the finalizer has not judged it yet) or
         #: ``done`` (a replayed verdict). `_record_outcome` uses it instead of reading the row
@@ -1036,6 +1039,7 @@ class Dispatcher:
         finally:
             with self._inflight_lock:
                 self._inflight.pop(held, None)
+            self._placement_node_ids.pop(held, None)
         return True
 
     def _inflight_progress(self, job: Job) -> None:
@@ -1633,7 +1637,8 @@ class Dispatcher:
         # FIRST, before the warm/cold branch and before the input is materialised, so a job
         # placed elsewhere never has its sample fetched onto this host. Released deferred --
         # a peer in an allowed org may be the right taker; this host cannot see the fleet.
-        if (why := local_placement_refusal(job)) is not None:
+        why, placed_node_id = local_placement_check(job)
+        if why is not None:
             if warm_reserved:
                 self._release_warm_reservation()
             _log.info("job_id=%s not run here: %s", job.job_id, why)
@@ -1643,6 +1648,11 @@ class Dispatcher:
             self._pull_safe_release(job, reason="placement", defer=True, backoff=False,
                                   release_reason="capacity")
             return
+        if placed_node_id is not None:
+            # The fenced job ran HERE only because this id passed its `nodes` fence: the receipt
+            # signs that id (like a pull node's), captured now -- never re-read at the seal.
+            # Dropped with the claim by dispatch_once.
+            self._placement_node_ids[(job.job_id, job.claim_id)] = placed_node_id
 
         # ------------------------------------------------------------------
         # MAY THIS NODE RUN THIS AT ALL? Grants decide; claims never widen.
@@ -2636,6 +2646,7 @@ class Dispatcher:
                     job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                     worker_runtime="warm", worker_tier=signed_tier,
                     started_at_ms=started_at_ms, finished_at_ms=finished_at_ms,
+                    node_id=self._placement_node_ids.get((job.job_id, job.claim_id)),
                     **self._net_claim_for(job, path="warm", personality=warm_personality,
                                           net_evidence=net_evidence))
 
@@ -3522,7 +3533,8 @@ class Dispatcher:
             observation = _attest.RunObservation(
                 job_id=job.job_id, engine=job.engine, input_sha256=receipt_input_sha256,
                 worker_runtime=runtime.runtime, worker_tier=None,
-                started_at_ms=started_at_ms, finished_at_ms=finished_at_ms, **net_claim)
+                started_at_ms=started_at_ms, finished_at_ms=finished_at_ms,
+                node_id=self._placement_node_ids.get((job.job_id, job.claim_id)), **net_claim)
 
         # The worker's exit code is NOT the authority (the trust gate below is), but a non-zero
         # `docker run` (e.g. a malformed flag → RC 125 "invalid argument for --memory", or an
