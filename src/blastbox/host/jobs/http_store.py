@@ -844,8 +844,11 @@ class HttpJobStore:
             # The control plane's definitive answer: no longer ours to write (403), or the
             # CAS on (status, our claim) failed (409) -- the job left the state our claim was
             # running it in. Either way a restart has nothing to release, so the claim file
-            # of THIS generation goes (fenced, as on every forget).
-            self._forget_generation(job_id, generation)
+            # of THIS generation goes (fenced, as on every forget) -- AND the generation is
+            # settled with it, here in the store so every caller (a capacity release, a fail
+            # write) is covered: left live, its stale receipt was heartbeated for ever and
+            # `claim_held` pinned the job's scratch.
+            self._lose_generation(job_id, generation)
             return False                # "did not apply": the caller's normal branch
         if status != 200:
             raise RuntimeError(f"control plane conditional update failed (HTTP {status})")
@@ -1317,7 +1320,7 @@ class HttpJobStore:
         if code in (403, 409):
             _log.warning("http_store: result for job=%s refused with HTTP %d: the claim is "
                          "lost", job_id, code)
-            self._forget_generation(job_id, generation)
+            self._lose_generation(job_id, generation)
             return PutResult("lost", f"HTTP {code}")
         if 300 <= code < 400:
             return PutResult("failed", f"HTTP {code}: redirect refused")
@@ -1511,6 +1514,14 @@ class HttpJobStore:
                      generation: "tuple[str, str] | None" = None) -> None:
         """Remove this job's claim file. Quiet when there is none. With *generation*, only if
         that claim is still the current one (a re-claim's file is never removed)."""
+        self._forget_generation(job_id, generation)
+        self._evict_tracked()
+
+    def _lose_generation(self, job_id: str, generation: "tuple[str, str] | None") -> None:
+        """OWNERSHIP LOST (a 403/409 from the control plane): settle the generation -- out of
+        the lease set, `claim_held` False -- and remove its claim file, in one place. Both
+        are fenced on *generation*, so a newer claim on the job is untouched."""
+        self._mark_settled(job_id, generation)
         self._forget_generation(job_id, generation)
         self._evict_tracked()
 
