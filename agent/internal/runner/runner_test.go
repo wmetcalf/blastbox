@@ -62,6 +62,7 @@ type ingress struct {
 	puts      int
 	putTar    []byte
 	putObs    string           // the last PUT's x-blastbox-node-observation
+	putCert   string           // the last PUT's x-blastbox-node-cert-sha256
 	updates   []map[string]any // POST /v1/nodes/jobs/<id> bodies
 	disps     int
 }
@@ -133,6 +134,7 @@ func (in *ingress) serve(w http.ResponseWriter, r *http.Request) {
 		in.puts++
 		in.putTar = body
 		in.putObs = r.Header.Get("x-blastbox-node-observation")
+		in.putCert = r.Header.Get("x-blastbox-node-cert-sha256")
 		in.putTimes = append(in.putTimes, time.Now())
 		time.Sleep(in.putDelay)
 		status := in.putStatus
@@ -389,6 +391,12 @@ func TestUploadCarriesNodeObservation(t *testing.T) {
 	res := f.run()
 	if !res.Keep || f.in.putObs == "" {
 		t.Fatalf("%+v: no observation header", res)
+	}
+	certPEM, _ := os.ReadFile(conformance.Path("node_certs", "v2_without_wg.crt"))
+	cblk, _ := pem.Decode(certPEM)
+	csum := sha256.Sum256(cblk.Bytes)
+	if f.in.putCert != hex.EncodeToString(csum[:]) {
+		t.Errorf("cert selector %q, want sha256(DER) of the signing cert", f.in.putCert)
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(f.in.putObs, ".")[0])
 	if err != nil {

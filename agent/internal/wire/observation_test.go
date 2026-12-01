@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"flag"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +25,7 @@ import (
 	"time"
 
 	"github.com/wmetcalf/blastbox/agent/internal/canon"
+	"github.com/wmetcalf/blastbox/agent/internal/config"
 	"github.com/wmetcalf/blastbox/agent/internal/conformance"
 )
 
@@ -323,6 +328,9 @@ func TestUploadSendsObservationHeader(t *testing.T) {
 		if !ok {
 			t.Fatalf("put %d: observation does not verify under the node cert", i)
 		}
+		if got, want := h.Get(NodeCertSHA256Header), certFileDigest(t, f); got != want {
+			t.Fatalf("put %d: %s = %q, want sha256(DER) %q", i, NodeCertSHA256Header, got, want)
+		}
 		doc := obsDocOf(t, payload)
 		if got := sortedKeys(doc); strings.Join(got, ",") != strings.Join(obsKeys, ",") {
 			t.Fatalf("keys %v", got)
@@ -375,5 +383,74 @@ func TestUploadOmitsObservationItCannotBind(t *testing.T) {
 		if got == nil || got.Get(ObservationHeader) != "" {
 			t.Errorf("%s: header %q", name, got.Get(ObservationHeader))
 		}
+		if _, present := got[http.CanonicalHeaderKey(NodeCertSHA256Header)]; present {
+			t.Errorf("%s: cert selector sent without an observation", name)
+		}
+	}
+}
+
+// certFileDigest is sha256(DER) of the fixture node cert, computed independently of the client.
+func certFileDigest(t *testing.T, _ *fake) string {
+	t.Helper()
+	blk, _ := pem.Decode(readFile(t, conformance.Path("node_certs", "v2_without_wg.crt")))
+	sum := sha256.Sum256(blk.Bytes)
+	return hex.EncodeToString(sum[:])
+}
+
+// A renewal overlap: the client holds the pre-renewal key and cert. When the files on disk are
+// swapped to a renewed pair mid-job, the observation is still signed by the old key and the
+// header still names the OLD cert (snapshotted together), never the one on disk now.
+func TestCertSelectorFollowsTheSigningKeyAcrossRenewalSwap(t *testing.T) {
+	ca := newCA(t, "test ingress CA")
+	f := newFake(t, ca)
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "ca.pem")
+	os.WriteFile(caFile, ca.pem, 0o600)
+	cfg := &config.Config{Ingress: f.srv.URL, CAFile: caFile,
+		CertFile: filepath.Join(dir, "node.crt"), KeyFile: filepath.Join(dir, "node.key")}
+	os.WriteFile(cfg.CertFile, readFile(t, conformance.Path("node_certs", "v2_without_wg.crt")), 0o600)
+	os.WriteFile(cfg.KeyFile, readFile(t, conformance.Path("node_certs", "v2_without_wg.key")), 0o600)
+	c, err := New(cfg, "blastbox-agent/0.0.0 (test/test)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, _ := pem.Decode(readFile(t, cfg.CertFile))
+	oldCert, _ := x509.ParseCertificate(blk.Bytes)
+	f.pub = oldCert.PublicKey.(*ecdsa.PublicKey)
+	oldDigest := certFileDigest(t, f)
+
+	// Renewal lands: new key + new cert replace the files on disk.
+	nk, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(77), Subject: pkix.Name{CommonName: "node-v2"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	nder, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &nk.PublicKey, nk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(cfg.CertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: nder}), 0o600)
+	newSum := sha256.Sum256(nder)
+
+	var got http.Header
+	f.handler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "PUT" {
+			got = r.Header.Clone()
+			w.WriteHeader(202)
+			w.Write([]byte(`{"status":"accepted"}`))
+			return true
+		}
+		return false
+	}
+	tar := filepath.Join(t.TempDir(), "r.tar")
+	os.WriteFile(tar, []byte("T"), 0o600)
+	if _, err := c.PutResult(context.Background(), &Claim{JobID: "j1", ClaimID: "c1", Receipt: "r1"}, tar,
+		ResultMeta{WorkerRuntime: "seatbelt", StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(),
+			InputSHA256: sum(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := splitObs(t, f.pub, got.Get(ObservationHeader)); !ok {
+		t.Fatal("observation not signed by the pre-renewal key")
+	}
+	if h := got.Get(NodeCertSHA256Header); h != oldDigest || h == hex.EncodeToString(newSum[:]) {
+		t.Fatalf("selector %q, want the signing (old) cert %q", h, oldDigest)
 	}
 }

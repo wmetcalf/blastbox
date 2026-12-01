@@ -192,9 +192,15 @@ func TestRecoveryReplaySignsTheObservation(t *testing.T) {
 	eventually(t, "replayed uploads", func() bool { return e.in.putCount("jo") == 1 && e.in.putCount("jl") == 1 })
 	e.in.mu.Lock()
 	obs, legacy := e.in.putObs["jo"], e.in.putObs["jl"]
+	certHdr, legacyCert := e.in.putCert["jo"], e.in.putCert["jl"]
 	e.in.mu.Unlock()
-	if legacy != "" {
-		t.Fatal("a result.json without the input hash replayed with an observation")
+	if legacy != "" || legacyCert != "" {
+		t.Fatal("a result.json without the input hash replayed with an observation or cert selector")
+	}
+	if blk, _ := pem.Decode(e.cert); blk == nil {
+		t.Fatal("no node cert")
+	} else if sum := sha256.Sum256(blk.Bytes); certHdr != hex.EncodeToString(sum[:]) {
+		t.Fatalf("cert selector %q, want sha256(DER) of the signing cert", certHdr)
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(obs, ".")[0])
 	if err != nil || obs == "" {

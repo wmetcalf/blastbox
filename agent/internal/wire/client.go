@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -170,6 +172,9 @@ type Client struct {
 	nodeID string
 	cert   string // PEM, sent in the session request
 	key    *ecdsa.PrivateKey
+	// certSHA256 is the hex SHA-256 of cert's DER. cert, key and certSHA256 are set together in
+	// New and never change, so the digest always names the cert matching the signing key.
+	certSHA256 string
 
 	now    func() time.Time
 	skew   atomic.Int64 // server clock minus local clock, ns
@@ -256,7 +261,7 @@ func New(cfg *config.Config, ua string) (*Client, error) {
 	long.ResponseHeaderTimeout = resultHdrWait
 	c := &Client{
 		base: base, origin: origin, ua: ua, nodeID: cert.Subject.CommonName,
-		cert: string(certPEM), key: key, now: time.Now,
+		cert: string(certPEM), key: key, certSHA256: certDigest(cert.Raw), now: time.Now,
 		hc: &http.Client{
 			Transport: originOnly{origin: origin, next: tr, long: long},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -859,6 +864,7 @@ func (c *Client) PutResult(ctx context.Context, cl *Claim, tarPath string, meta 
 			StartedAtMs: startMs, FinishedAtMs: finMs,
 		}); err == nil {
 			h[ObservationHeader] = obs
+			h[NodeCertSHA256Header] = c.certSHA256
 		}
 	}
 	open := func() (io.ReadCloser, int64, error) {
@@ -1062,4 +1068,9 @@ func (c *Client) Disposition(ctx context.Context, jobID string) (string, error) 
 		return DispositionAbsent, nil
 	}
 	return out.Job.Status, nil
+}
+
+func certDigest(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
 }
