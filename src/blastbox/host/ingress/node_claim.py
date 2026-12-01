@@ -427,7 +427,28 @@ TERMINAL_WRITES_DIRECT = "direct"
 #: Under finalizer-only, the union of the two write shapes a node may send (spec 6.5):
 #: release {status: queued, claim_id: null}; fail {status: failed, error?, finished_at}.
 #: The fail write's expires_at is the control plane's (BLASTBOX_JOB_RETENTION_SECONDS).
-_RELEASE_FIELDS = frozenset({"status", "claim_id"})
+#: claimable_after: optional on a node release (Task 15 ruling), clamped to
+#: [now, now + NODE_RELEASE_MAX_DEFER_S] so a node can back itself off but never bury a job.
+_RELEASE_FIELDS = frozenset({"status", "claim_id", "claimable_after"})
+NODE_RELEASE_MAX_DEFER_S = 900.0
+#: How many node releases a job survives; the next one FAILs it. Counted server-side in
+#: ``Job.node_releases``, which no node can write.
+NODE_MAX_RELEASES_ENV = "BLASTBOX_NODE_MAX_RELEASES"
+NODE_MAX_RELEASES_DEFAULT = 5
+NODE_RELEASES_EXHAUSTED = "released too many times by nodes"
+
+
+def node_max_releases(env: "dict[str, str] | None" = None) -> int:
+    raw = ((env if env is not None else os.environ).get(NODE_MAX_RELEASES_ENV) or "").strip()
+    if not raw:
+        return NODE_MAX_RELEASES_DEFAULT
+    try:
+        v = int(raw)
+    except ValueError:
+        _log.error("%s=%r is not an integer; using %d", NODE_MAX_RELEASES_ENV, raw,
+                   NODE_MAX_RELEASES_DEFAULT)
+        return NODE_MAX_RELEASES_DEFAULT
+    return max(0, v)
 _FAIL_FIELDS = frozenset({"status", "error", "finished_at"})   # expires_at: server-set
 _FINALIZER_ONLY_FIELDS = _RELEASE_FIELDS | _FAIL_FIELDS
 
@@ -654,6 +675,15 @@ class UpdateRequest(BaseModel):
                          description="the claim receipt this server returned at hand-over")
     fields: dict[str, Any] = Field(default_factory=dict)
     expect_status: str | None = Field(None, max_length=32)
+    #: Only on a release: why the node let go. ``capacity`` (a routine bounce: no headroom,
+    #: placement, an egress/bridge cooldown) is not counted toward the release cap; ``error``
+    #: (the default when absent, so an older or careless node fails safe) is. Validated as a
+    #: closed set by the route (400), not here (a 422 would read as a body-shape error).
+    reason: Any = None
+
+
+#: The closed set of node release reasons (`UpdateRequest.reason`).
+NODE_RELEASE_REASONS = frozenset({"capacity", "error"})
 
 
 def resolve_pki_dir(pki_dir: "Path | str | None" = None) -> Path | None:
@@ -1931,6 +1961,12 @@ def register_node_claim_routes(
         node_id, node_org = _node_from_token(x_blastbox_node_session)
         current = _owned_job(job_id, node_id, req.claim_id, req.receipt, org=node_org)
         fields = _vetted_fields(req.fields)
+        if req.reason is not None:
+            if not isinstance(req.reason, str) or req.reason not in NODE_RELEASE_REASONS:
+                raise HTTPException(status_code=400,
+                                    detail="reason must be \"capacity\" or \"error\"")
+            if not (fields.get("status") == JobStatus.QUEUED and "claim_id" in fields):
+                raise HTTPException(status_code=400, detail="reason is only for a release")
         # The pre-GO network budget never DECREASES through a node write: a node could
         # otherwise write 0 to dodge the cap, or clear net_refused to escape a base conviction.
         # Store-agnostic (every JobStore takes these values as given), so clamped here.
@@ -1986,6 +2022,29 @@ def register_node_claim_routes(
                 _log.warning("node_claim: refused node=%s job=%s write (%s) under %s=%s",
                              node_id, job_id, why, TERMINAL_WRITES_ENV, terminal_mode)
                 raise HTTPException(status_code=403, detail=_REFUSED)
+        if terminal_mode == TERMINAL_WRITES_FINALIZER_ONLY \
+                and fields.get("status") == JobStatus.QUEUED and "claimable_after" in req.fields:
+            # A node's own back-off, bounded both ways: never in the past (a value the
+            # generic validator accepts), never more than NODE_RELEASE_MAX_DEFER_S ahead.
+            now_s = time.time()
+            fields["claimable_after"] = min(max(float(fields["claimable_after"] or now_s), now_s),
+                                            now_s + NODE_RELEASE_MAX_DEFER_S)
+        if fields.get("status") == JobStatus.QUEUED and "claim_id" in fields \
+                and (req.reason or "error") == "error":
+            # Every NODE error release is counted here, server-side, in a field no node can
+            # write (a ``capacity`` bounce is routine and is not).
+            # The one past the cap is turned into a fail: a job no node can run (an input no
+            # node can fetch, a capacity bounce) must not circle the fleet forever.
+            released = int(current.node_releases or 0) + 1
+            if released > node_max_releases():
+                _log.warning("node_claim: job=%s released %d times by nodes; failing it",
+                             job_id, released)
+                fields = {"status": JobStatus.FAILED, "error": NODE_RELEASES_EXHAUSTED,
+                          "finished_at": time.time(),
+                          "expires_at": (time.time() + node_fail_retention_s
+                                         if node_fail_retention_s > 0 else None)}
+            else:
+                fields["node_releases"] = released
         if terminal_mode == TERMINAL_WRITES_FINALIZER_ONLY:
             if fields.get("status") == JobStatus.FAILED:
                 from blastbox.errors import sanitize_public_error
@@ -2189,9 +2248,11 @@ def register_node_claim_routes(
                          x_blastbox_worker_runtime: str | None = Header(None),
                          x_blastbox_started_at_ms: str | None = Header(None),
                          x_blastbox_finished_at_ms: str | None = Header(None),
-                         x_blastbox_node_observation: str | None = Header(None)):
+                         x_blastbox_node_observation: str | None = Header(None),
+                         x_blastbox_node_cert_sha256: str | None = Header(None)):
         import hashlib
         import shutil
+        import tarfile
         import tempfile
 
         from fastapi.responses import JSONResponse
@@ -2263,6 +2324,18 @@ def register_node_claim_routes(
         if observation is not None and len(observation.encode("utf-8", "replace")) > _OBS_MAX:
             observation = None
         has_observation = x_blastbox_node_observation is not None
+        # WHICH enrolled cert signed the observation: during a renewal overlap the node may
+        # still sign with the old key while `cert_info` is the newest cert. The header only
+        # SELECTS among this node's certs that already verify under its one org's anchor
+        # (`node_cert_info`); anything else falls back to the latest, as before. Grants and
+        # authorisation above stay on the latest cert.
+        obs_cert = cert_info
+        if has_observation and x_blastbox_node_cert_sha256:
+            picked = await run_in_threadpool(nr.node_cert_info, resolved, node_id,
+                                             prefer_sha256=x_blastbox_node_cert_sha256)
+            if picked is not None and picked.org == cert_info.org \
+                    and picked.anchor_sha256 == cert_info.anchor_sha256:
+                obs_cert = picked
         jobdir = root / job_id
         jobdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         async def _receive_and_extract():
@@ -2312,7 +2385,7 @@ def register_node_claim_routes(
                     if has_observation:
                         try:
                             await run_in_threadpool(nr.write_observation, partial, observation,
-                                                    cert_info.pem)
+                                                    obs_cert.pem)
                         except OSError as exc:
                             # OUR disk failed, not the node's data: publishing without the file
                             # would record "no observation sent". Nothing published; retry.
@@ -2323,7 +2396,7 @@ def register_node_claim_routes(
                                                 headers={"Retry-After": "30"})
                     await run_in_threadpool(nr.write_marker, partial, nr.UploadMarker(
                         job_id=job_id, claim_id=claim_id, node_id=node_id,
-                        node_cert_sha256=cert_info.sha256, worker_runtime=runtime,
+                        node_cert_sha256=obs_cert.sha256, worker_runtime=runtime,
                         received_at=time.time(), started_at_ms=started,
                         finished_at_ms=finished, tar_sha256=tar_hash.hexdigest(),
                         node_org=cert_info.org, node_anchor_sha256=cert_info.anchor_sha256))
@@ -2368,11 +2441,20 @@ def register_node_claim_routes(
                                    job_id, exc)
                         return JSONResponse({"status": "retry"}, status_code=503,
                                             headers={"Retry-After": "30"})
-                    if not isinstance(exc, (nr.TarRejected, OSError, RuntimeError, ValueError)):
-                        _log.exception("node_claim: result extraction failed job=%s", job_id)
-                    else:
+                    # RESULT_REJECTED_REASON is the node's TREE refused, and pull nodes
+                    # score it against their worker -- so only a structural verdict on the tar
+                    # gets it. Anything else (an ingress bug, EACCES on our own spool, ...)
+                    # would otherwise convict slots fleet-wide for one ingress fault.
+                    if isinstance(exc, (nr.TarRejected, tarfile.TarError,
+                                        _remote_http.RemoteOutputTooLarge,
+                                        _remote_http.RemoteOutputMalformed)):
                         _log.warning("node_claim: result refused job=%s: %s", job_id, exc)
-                    return JSONResponse({"status": "failed", "reason": "result rejected"},
+                        reason = nr.RESULT_REJECTED_REASON
+                    else:
+                        _log.error("node_claim: result extraction failed job=%s (%s)", job_id,
+                                   type(exc).__name__, exc_info=True)
+                        reason = nr.RESULT_UNEXTRACTED_REASON
+                    return JSONResponse({"status": "failed", "reason": reason},
                                         status_code=422)
                 finally:
                     if partial is not None:

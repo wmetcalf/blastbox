@@ -667,3 +667,119 @@ def fleet_report(
         "ok": not verdict(containers, artifacts),
     }
 
+
+# -- pull node ---------------------------------------------------------------------------------
+#: A node cert renews at half its lifetime (`NodeRenewer`); with less than this fraction left
+#: the hourly renewal has been failing for a long time.
+PULL_CERT_LOW_FRACTION = 0.25
+
+
+@dataclass
+class PullNodeReport:
+    """`check_pull_node`: a pull node's identity, link and claim persistence."""
+
+    cert_days_left: float | None
+    challenge_ok: bool
+    claims_dir_writable: bool
+    problems: list[str]
+
+
+def _claims_dir_writable(d: Path) -> bool:
+    """Can this process create a claim file in *d*? Probes with a temp file it removes, in the
+    store's own temp namespace (the claim loader skips it). A missing dir is judged by its
+    nearest existing ancestor and is NOT created here (doctor may run as another user)."""
+    import os
+    import tempfile
+
+    from blastbox.host.jobs.http_store import _CLAIM_TMP_PREFIX
+
+    try:
+        if d.is_dir():
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=_CLAIM_TMP_PREFIX, suffix=".doctor")
+            os.close(fd)
+            os.unlink(tmp)
+            return True
+        anc = d
+        while not anc.exists():
+            if anc.parent == anc:
+                return False
+            anc = anc.parent
+        return anc.is_dir() and os.access(anc, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def _org_ca_problem(store: object, cert: object) -> str:
+    """Does the node's own cert verify (expiry aside) against its ORG anchor
+    (`pull_node.org_ca_path`)? Renewal refuses to send a CSR otherwise. Empty: it does."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    from blastbox.host import pki
+    from blastbox.host.pull_node import org_ca_path
+
+    ca = org_ca_path(store)  # type: ignore[arg-type]
+    try:
+        anchor = pki.TrustAnchor(x509.load_pem_x509_certificate(ca.read_bytes()))
+    except (OSError, ValueError) as exc:
+        return f"the org CA {ca} is unreadable ({type(exc).__name__}); set BLASTBOX_NODE_ORG_CA"
+    pem = cert.public_bytes(serialization.Encoding.PEM)  # type: ignore[attr-defined]
+    try:
+        pki.node_identity(anchor, pem, allow_expired=True)
+    except ValueError:
+        return (f"current cert does not verify against the org CA {ca}: renewal will be "
+                "refused (set BLASTBOX_NODE_ORG_CA to the node's org anchor)")
+    return ""
+
+
+def check_pull_node(store: object, *, now: float | None = None) -> PullNodeReport:
+    """The ``pull_node`` check: cert days left, the ingress challenge reachable, the claims
+    dir writable. *store* is the node's `HttpJobStore`. Never raises."""
+    import time
+
+    from cryptography import x509
+
+    problems: list[str] = []
+    t = time.time() if now is None else now
+    days_left: float | None = None
+    cert_path = Path(getattr(store, "cert_path"))
+    # EVERY step that touches the identity is contained: `doctor` (and `--json`, which
+    # monitoring parses) must report a bad cert as a problem, never a traceback.
+    try:
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        nb = cert.not_valid_before_utc.timestamp()
+        na = cert.not_valid_after_utc.timestamp()
+        days_left = (na - t) / 86400.0
+        if t >= na:
+            problems.append(f"node certificate {cert_path} has EXPIRED; re-enrol this node "
+                            "(`blastbox pki issue-node`), it cannot renew")
+        elif na > nb and (na - t) < PULL_CERT_LOW_FRACTION * (na - nb):
+            problems.append(f"node certificate {cert_path} has {days_left:.1f} day(s) left and "
+                            "has not renewed (renewal starts at half its lifetime)")
+        problem = _org_ca_problem(store, cert)
+        if problem:
+            problems.append(problem)
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        problems.append(f"node certificate {cert_path} is unreadable ({type(exc).__name__})")
+    try:
+        status = store.challenge_status()  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - "could not reach it"
+        status = 0
+    challenge_ok = status == 200
+    if not challenge_ok:
+        problems.append("the ingress /v1/nodes/challenge is not reachable"
+                        + (f" (HTTP {status})" if status else ""))
+    try:
+        # A per-node claims dir is named by the cert's node id, so resolving it reads the cert.
+        claims_dir = getattr(store, "claims_dir", None)
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        writable = False
+        problems.append(f"the claims dir cannot be resolved ({type(exc).__name__}): it is "
+                        "named by the node certificate, which could not be read")
+    else:
+        writable = claims_dir is None or _claims_dir_writable(Path(claims_dir))
+        if not writable:
+            problems.append(f"the claims dir {claims_dir} is not writable: a restart could "
+                            "not settle this node's claims")
+    return PullNodeReport(cert_days_left=days_left, challenge_ok=challenge_ok,
+                          claims_dir_writable=writable, problems=problems)

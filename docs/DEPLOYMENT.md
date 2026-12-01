@@ -916,11 +916,51 @@ Three things an operator must know:
   refusal, logged at WARNING, and DONE comes only from `blastbox node-finalizer`. An unrecognised value is treated as `finalizer-only`. While
   a PKI is present and the setting is not `finalizer-only`, the ingress logs a WARNING and the
   node-finalizer an ERROR at startup.
+* **Python `HttpJobStore` (pull) dispatcher nodes also require a `finalizer-only` ingress.**
+  They never write DONE, run the trust gate or seal: cold and warm both upload the raw output
+  for `blastbox node-finalizer`. Their warm pre-GO network budget (`net_setup_attempts` /
+  `net_refused`) is node-local, since `finalizer-only` takes no counters from a node: each
+  node fails a job on its own 4th pre-GO failure (and convicts a base once per job), and
+  fleet-wide the job is bounded by the ingress's error-release cap
+  (`BLASTBOX_NODE_MAX_RELEASES`, default 5).
 * **Set the engine param gate on the ingress too.** The claim's `run.params` is what a node
   passes its engine, and the ingress computes it with the dispatcher's own gate from
   `BLASTBOX_ENGINE_<NAME>_PARAM_KEYS` and `BLASTBOX_ENGINE_<NAME>_RESERVED_KEYS`, read from the
   *ingress* environment. Without them it falls back to the shape + reserved-floor denylist, as
   a dispatcher would. `BLASTBOX_ENGINE_<NAME>_DEFAULT_PARAMS` are never sent to a node.
+
+#### Python pull-mode dispatcher (`BLASTBOX_DATABASE_URL=https://<ingress>`)
+
+A `blastbox dispatch` whose store is the ingress URL is a **pull node**: it claims through
+`/v1/nodes/*`, uploads raw output for the node-finalizer, and never lists the queue. So:
+
+* **`BLASTBOX_NODE_CLAIM_RECLAIM_AFTER_S` on the ingress is REQUIRED.** A pull node cannot run
+  the dispatcher's list()-based orphan sweeps (`requeue_orphaned_jobs`, the stale-QUEUED and
+  retention sweeps); the ingress's reclaim is the only bound on a claim whose node died or
+  never comes back. It FAILS such jobs, never requeues them.
+* **Leases.** The node heartbeats `POST /v1/nodes/heartbeat` every `heartbeat_s` (the ingress's
+  answer, clamped to 10-300 s, default 30) with a lease for each claim it is still running
+  (64 per beat, rotated when it holds more), so a long run is not reclaimed under it. A failed
+  heartbeat is retried with back-off and never stops dispatch.
+* **Restarts.** Every claim is persisted in `BLASTBOX_NODE_CLAIMS_DIR` (default
+  `$BLASTBOX_JOB_ROOT/.node-claims/<node_id>`, 0700: one dir per node identity, so a cold and
+  a warm dispatcher sharing a job root never settle each other's claims). Give every dispatcher
+  stack its own node certificate. The dir is `flock`ed for the process lifetime; a second
+  process on the same dir refuses to start. Claim files found directly in `.node-claims/` (no
+  node id) are never settled: they are logged once at startup ("ignored legacy claim
+  file(s)"); stop all dispatchers on that job root and remove them. The ingress's reclaim
+  bounds the jobs they name. At startup the node FAILS each claim whose sample
+  had reached a sandbox (`node restarted mid-run`) and releases the rest. A corrupt claim file
+  is set aside as `.claim-corrupt-*`.
+* **Identity.** The key/cert pair is repaired before the first request; a pair that cannot be
+  repaired stops startup (re-enrol the node). Renewal runs hourly and verifies against
+  `BLASTBOX_NODE_ORG_CA` (the node's org anchor; default `BLASTBOX_NODE_CA`, then the store's
+  CA).
+* **Not for network-endpoint tiers yet.** A pull node with an aws/static/cascade pool refuses
+  to start.
+* `BLASTBOX_ATTEST_KEY` is unused on a pull node (the finalizer signs receipts); `dispatch`
+  warns if it is set. `blastbox doctor` adds a `pull_node` check: cert days left, the cert
+  verifies against the org CA, `/v1/nodes/challenge` reachable, claims dir writable.
 
 #### node-finalizer (seals what pull nodes upload)
 

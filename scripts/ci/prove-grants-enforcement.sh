@@ -31,7 +31,10 @@ MUTATIONS=(
   "the cold-path call site|src/blastbox/host/dispatch.py|s=s.replace('            if why is not None:','            if why is not None and not True:',1)"
   "the VM-path call site|src/blastbox/host/runtime/vm_dispatch.py|s=s.replace('        if why is not None:','        if why is not None and not True:',1)"
   "the VM tier resolution|src/blastbox/host/runtime/vm_dispatch.py|s=s.replace('        registry = self._net_policy_registry()','        return type(\"_P\", (), {\"exit_driver\": \"none\"})()   # MUTANT',1)"
-  "release-not-fail (cold)|src/blastbox/host/dispatch.py|s=s.replace('                self._requeue_claimed(\n                    job, defer=True, defer_s=shared_defer,','                self._fail_job(job, \"mutant\"); return\n                self._requeue_claimed(\n                    job, defer=True, defer_s=shared_defer,',1)"
+  # Anchored on the grants release AS IT NOW READS (round 4 routed every release through
+  # `_pull_safe_release`) and on its unique refusal text, so it can never drift onto another
+  # `defer=True, defer_s=shared_defer` release in the file.
+  "release-not-fail (cold)|src/blastbox/host/dispatch.py|s=s.replace('                self._pull_safe_release(\n                    job, defer=True, defer_s=shared_defer, release_reason=\"capacity\",\n                    reason=f\"this node\'s certificate does not grant this work','                self._fail_job(job, \"mutant\"); return\n                self._pull_safe_release(\n                    job, defer=True, defer_s=shared_defer, release_reason=\"capacity\",\n                    reason=f\"this node\'s certificate does not grant this work',1)"
   # Anchored on the WHOLE grants-release call, and on a line boundary: the bare status line
   # is also a substring of the (deeper-indented) placement release in `_claim_is_ours`, which
   # sorts first -- the mutant silently moved there and the matrix rightly passed.

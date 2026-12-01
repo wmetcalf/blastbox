@@ -475,18 +475,30 @@ def test_write_result_tar_refuses_dir_swapped_for_symlink_after_scan(tmp_path, m
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "f").write_bytes(b"SECRET-outside")
-    real_listdir = os.listdir
+    real_scandir = os.scandir
     calls = []
 
-    def listdir(path="."):
-        names = real_listdir(path)
-        calls.append(path)
-        if len(calls) == 2:                      # root listed, then sub: the scan is done
-            os.rename(tree / "sub", tmp_path / "sub-moved")
-            (tree / "sub").symlink_to(outside, target_is_directory=True)
-        return names
+    class _Swapping:
+        """The walk's directory listing (os.scandir); once the SECOND directory (sub) has been
+        listed, the scan is done -- swap sub for a symlink before any file is opened."""
 
-    monkeypatch.setattr(os, "listdir", listdir)
+        def __init__(self, path):
+            self._it = real_scandir(path)
+            calls.append(path)
+
+        def __enter__(self):
+            return self
+
+        def __iter__(self):
+            return iter(self._it)
+
+        def __exit__(self, *a):
+            self._it.close()
+            if len(calls) == 2:
+                os.rename(tree / "sub", tmp_path / "sub-moved")
+                (tree / "sub").symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(os, "scandir", _Swapping)
     out = io.BytesIO()
     with pytest.raises(NodeTarRefused):
         write_result_tar(tree, out)

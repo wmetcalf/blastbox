@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from urllib.parse import urlparse
 
 from blastbox.host.jobs.base import JobStore
@@ -69,6 +70,16 @@ def build_job_store_from_env(env: dict[str, str] | None = None) -> JobStore:
             # derived from the certificate beside it -- never from the ambient process, which
             # would pair an injected certificate with somebody else's key.
             env_only=env is None,
+            # Held claims are persisted here so a restarted node can release or fail them.
+            # Beside the job trees by default: the same disk, the same owner, the same mode.
+            # The DEFAULT is namespaced by node identity (``.node-claims/<node_id>``): a cold
+            # and a warm dispatcher sharing a job_root would otherwise each settle the other's
+            # LIVE claims as restart orphans. An explicit BLASTBOX_NODE_CLAIMS_DIR is used as
+            # given; either way the dir is flock'd for the process lifetime.
+            claims_dir=(e.get("BLASTBOX_NODE_CLAIMS_DIR") or "").strip() or Path(
+                (e.get("BLASTBOX_JOB_ROOT") or "").strip() or "/var/lib/blastbox/jobs")
+            / ".node-claims",
+            claims_dir_per_node=not (e.get("BLASTBOX_NODE_CLAIMS_DIR") or "").strip(),
         )
 
     if scheme in ("redis", "rediss"):

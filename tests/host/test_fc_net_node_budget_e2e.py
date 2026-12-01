@@ -1,10 +1,10 @@
 """The pre-GO network budget end to end on a CERT NODE that claims through the control plane.
 
-claim body (the server's job, with the persisted counters) -> HttpJobStore's Job -> the
-dispatcher's pre-GO increment -> the node's write-back through POST /v1/nodes/jobs/{id} ->
-the server store. The node holds no budget of its own: if the claim body dropped the
-counters, every claim would read 0 and the cap would never fire (a failing warm egress job
-requeued forever). Here it fires on the 4th failure, and the server row records it.
+A cert node is a PULL node (its store is an HttpJobStore), and a pull node sends only the two
+write shapes a finalizer-only ingress takes -- release and fail -- so the pre-GO counters
+(net_setup_attempts / net_refused) never ride its writes. The node remembers them itself
+(`Dispatcher._pull_net_budget`): the cap still fires on the 4th failure, the row's counters
+stay as the server had them, and fleet-wide the ingress's release cap bounds the job.
 """
 from __future__ import annotations
 
@@ -80,9 +80,13 @@ def test_the_cap_fires_on_a_cert_node_through_the_claim_route(tmp_path, monkeypa
     row = server.get("j")
     assert len(attempts) == 4, attempts                   # the cap fired, on the 4th failure
     assert row.status is JobStatus.FAILED and "network setup failed before GO" in (row.error or "")
-    assert seen == [0, 1, 2, 3]                           # each claim carried the persisted count
-    assert row.net_setup_attempts == 4 and row.net_refused is True
-    assert [w.get("net_setup_attempts") for w in writes if "net_setup_attempts" in w] == [1, 2, 3, 4]
+    # A pull node's writes carry no counters (finalizer-only refuses them): the row keeps its
+    # own, and the node's memory is what fired the cap.
+    assert seen == [0, 0, 0, 0]
+    assert row.net_setup_attempts == 0 and not row.net_refused
+    assert len(writes) == 4
+    assert not [w for w in writes if "net_setup_attempts" in w or "net_refused" in w], writes
+    assert disp._pull_net_budget["j"] == (4, True)
 
 
 # --------------------------------------------------------------------------- LIFETIME budget
@@ -155,10 +159,10 @@ def _cert_node(tmp_path, monkeypatch):
 
 
 def test_the_cap_counts_lifetime_failures_on_every_store(tmp_path, monkeypatch):
-    """A good configuration does NOT reset the budget: the node route clamps it (never
-    decreasing), so a reset could only ever have held on a direct store -- consecutive there,
-    lifetime on a cert node. One rule on every store: four pre-GO failures in the job's
-    lifetime FAIL it, here with a success in between."""
+    """A good configuration does NOT reset the budget. One rule on every store: four pre-GO
+    failures in the job's lifetime FAIL it, here with a success in between. A direct store
+    keeps the count on the row; a cert (pull) node keeps it in its own memory, since a
+    finalizer-only ingress takes no counters from a node."""
     monkeypatch.setenv("BLASTBOX_NETPOLICY_MAILTOR", "exit=tor,fc_uplink=mailtor")
     monkeypatch.setenv("BLASTBOX_ALLOW_NETPOLICY_OVERRIDE", "1")
     finals = {}
@@ -177,7 +181,10 @@ def test_the_cap_counts_lifetime_failures_on_every_store(tmp_path, monkeypatch):
                                           blob_store=_UnreachableBlobs())
         disp._NET_REQUEUE_BACKOFF_S = (0.0, 0.0, 0.0)
         row = _drive(server, disp)
-        finals[kind] = (row.status, row.net_setup_attempts, log)
-    for kind, (status, attempts, log) in finals.items():
+        remembered = disp._pull_net_budget.get("j", (0, False))[0]
+        finals[kind] = (row.status, max(row.net_setup_attempts, remembered), log,
+                        row.net_setup_attempts)
+    for kind, (status, attempts, log, _) in finals.items():
         assert status is JobStatus.FAILED, (kind, finals)
         assert attempts == 4 and log == ["fail", "ok", "fail", "fail", "fail"], (kind, finals)
+    assert finals["direct"][3] == 4 and finals["cert-node"][3] == 0

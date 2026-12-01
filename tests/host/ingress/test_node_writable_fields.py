@@ -39,6 +39,18 @@ def _written_fields(module) -> set[str]:
         if node.func.attr not in ("update", "update_if_status"):
             continue
         found |= {kw.arg for kw in node.keywords if kw.arg}
+        # ...and the fields of a `**helper(dict(a=..))` / `**helper({"a": ..})` splat (the pull
+        # write shaper, `Dispatcher._node_write`), so routing a write through it hides nothing.
+        for kw in node.keywords:
+            if kw.arg is not None:
+                continue
+            for sub in ast.walk(kw.value):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) \
+                        and sub.func.id == "dict":
+                    found |= {k.arg for k in sub.keywords if k.arg}
+                elif isinstance(sub, ast.Dict):
+                    found |= {k.value for k in sub.keys
+                              if isinstance(k, ast.Constant) and isinstance(k.value, str)}
     return found - _NOT_FIELDS
 
 
