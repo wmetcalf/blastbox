@@ -1209,3 +1209,133 @@ def test_uninstall_reads_the_record_under_the_lock(tmp_path: Path) -> None:
     with um.patch.object(Path, "read_text", spy):
         assert ji.uninstall("engines", sysm, io.StringIO()) == 0
     assert events[:2] == ["lock", "read"]
+
+
+# ----------------------------------------------------------------------------- review round 5b
+def test_rerun_range_recheck_sees_new_accounts(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    sysm.taken_ids = {200500}
+    rc, out = _install(sysm)
+    assert rc == 1 and "account/group id 200500" in out
+
+
+def test_rerun_range_recheck_sees_a_new_hand_unit(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    _hand_unit(tmp_path, "blastbox-fc-jail-helper.service",
+               "ExecStart=/usr/bin/python3 -I /x/fc_jail_helper.py --chroot-base /srv/h\n")
+    rc, out = _install(sysm)
+    assert rc == 1 and "now overlap 200000-200999" in out
+
+
+def test_rerun_range_recheck_sees_another_stack(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    rec = tmp_path / "etc/blastbox/jail-helpers"
+    other = json.loads((rec / "engines.json").read_text())
+    other.update(stack="ghost", chroot_base="/srv/ghost", unit_name="x", settings={})
+    (rec / "ghost.json").write_text(json.dumps(other))
+    rc, out = _install(sysm)
+    assert rc == 1 and "stack ghost" in out
+
+
+def test_settings_the_helper_would_refuse_never_stop_it(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    sysm.cmds.clear()
+    rc, out = _install(sysm, uplinks=["corp=/run/netns/gw,exit=openvpn,allow=10.0.0.0/8"],
+                       restart=True)
+    assert rc == 1 and "would refuse" in out and "overlaps" in out
+    assert not any(c[:2] == ["systemctl", "stop"] for c in sysm.cmds)
+
+
+def test_no_uplinks_drops_the_recorded_set(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, uplinks=["tor=/run/netns/bbgw-tor,exit=tor"])[0] == 0
+    rc, out = _install(sysm, no_uplinks=True, restart=True)
+    assert rc == 0, out
+    assert "--uplink" not in _unit(tmp_path)
+
+
+def test_uplink_netns_of_a_hand_built_helper_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _hand_unit(tmp_path, "g.service",
+               "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --chroot-base /srv/g "
+               "--uid-min 300000 --uid-max 300999 --uplink tor=/run/netns/bbgw-tor,exit=tor\n")
+    rc, out = _install(sysm, uplinks=["t=/run/netns/bbgw-tor,exit=tor"])
+    assert rc == 1 and "already belongs to" in out and "g.service" in out
+
+
+def _srv_link(tmp_path: Path) -> None:
+    (tmp_path / "srv").rmdir()
+    (tmp_path / "var/srv").mkdir(parents=True)
+    for d in ("var", "var/srv"):
+        os.chmod(tmp_path / d, 0o755)
+    (tmp_path / "srv").symlink_to("var/srv")
+
+
+def test_trusted_paths_are_compared_resolved(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _srv_link(tmp_path)
+    _hand_unit(tmp_path, "h.service",
+               "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --chroot-base /srv/hb "
+               "--jailer /srv/fcj/jailer --uid-min 300000 --uid-max 300999\n")
+    rc, out = _install(sysm, data_dir=Path("/var/srv/fcj"))
+    assert rc == 1 and "overlaps" in out
+
+
+def test_other_chroot_bases_are_compared_resolved(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _srv_link(tmp_path)
+    assert _install(sysm, stack="mail", data_dir=Path("/var/mail-data"),
+                    chroot_base=Path("/srv/jails-mail"))[0] == 0
+    rc, out = _install(sysm, chroot_base=Path("/var/srv/jails-mail/eng"),
+                       data_dir=Path("/var/eng-data"))
+    assert rc == 1 and "already uses" in out
+
+
+def test_socket_dir_collision_is_compared_resolved(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "run").mkdir()
+    (tmp_path / "var").mkdir(exist_ok=True)
+    for d in ("run", "var"):
+        os.chmod(tmp_path / d, 0o755)
+    (tmp_path / "var/run").symlink_to("../run")
+    _hand_unit(tmp_path, "s.service",
+               "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --chroot-base /srv/s "
+               "--socket /var/run/blastbox-fc-jail-engines/helper.sock "
+               "--uid-min 300000 --uid-max 300999\n")
+    rc, out = _install(sysm)
+    assert rc == 1 and "socket directory" in out
+
+
+def test_home_spelled_through_a_link_is_still_a_home(tmp_path: Path) -> None:
+    class Homes(FakeSystem):
+        def home_dirs(self) -> "set[str]":
+            return {"/home/alice"}
+
+    sysm = Homes(tmp_path)
+    (tmp_path / "data/home/alice").mkdir(parents=True)
+    for d in ("data", "data/home"):
+        os.chmod(tmp_path / d, 0o755)
+    (tmp_path / "home").symlink_to("data/home")
+    rc, out = _install(sysm, data_dir=Path("/data/home/alice"))
+    assert rc == 1 and "home" in out
+
+
+def test_uninstall_probe_failure_is_a_clean_error(tmp_path: Path) -> None:
+    class Wedged(FakeSystem):
+        def run(self, argv: "list[str]", *, check: bool = True,
+                pass_fds: "tuple[int, ...]" = ()) -> "subprocess.CompletedProcess[str]":
+            if argv[:2] == ["systemctl", "is-active"] and self.wedged:
+                raise subprocess.TimeoutExpired(argv, 120)
+            return super().run(argv, check=check, pass_fds=pass_fds)
+
+    sysm = Wedged(tmp_path)
+    sysm.wedged = False
+    assert _install(sysm)[0] == 0
+    (tmp_path / "etc/systemd/system/blastbox-fc-jail-helper-engines.service").unlink()
+    sysm.wedged = True
+    out = io.StringIO()
+    assert ji.uninstall("engines", sysm, out) == 1 and "error:" in out.getvalue()

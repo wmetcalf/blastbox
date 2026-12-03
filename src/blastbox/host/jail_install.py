@@ -39,6 +39,7 @@ import dataclasses
 import fcntl
 import grp
 import hashlib
+import io
 import json
 import os
 import pwd
@@ -257,6 +258,7 @@ class InstallOptions:
     max_jails: "int | None" = None
     jail_uids: "int | None" = None
     uplinks: "list[str]" = field(default_factory=list)
+    no_uplinks: bool = False
     restart: bool = False
     dry_run: bool = False
 
@@ -520,6 +522,7 @@ def _pick_range(sysm: System, lay: Layout, size: int, units: "list[dict[str, str
             [f"stack {s}" for s, m in manifests.items() if s != lay.stack and
              isinstance(m.get("uid_range"), list) and int(m["uid_range"][0]) <= hi and
              lo <= int(m["uid_range"][1])]
+        collide += [f"account/group id {n}" for n in range(lo, hi + 1) if sysm.id_taken(n)][:3]
         if collide:
             raise InstallError(f"this stack's jail uids {lo}-{hi} now overlap "
                                f"{', '.join(collide)}; move that range, or uninstall and install "
@@ -935,6 +938,40 @@ def _probe_binaries(opts: InstallOptions, lay: Layout, sysm: System, problems: "
 
 def _exec_start(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, hi: int,
                 tools: "dict[str, str]", mem_total: int = 0) -> str:
+    args = _helper_argv(opts, lay, uid, gid, lo, hi, tools, mem_total)
+    # one flag (and its value) per continuation line, for a unit a human can read
+    lines, i = [shlex.join(args[:3])], 3
+    while i < len(args):
+        lines.append(shlex.join(args[i:i + 2]))
+        i += 2
+    return " \\\n    ".join(lines)
+
+
+def _helper_accepts(argv: "list[str]") -> "str | None":
+    """Run the helper's OWN argument parser + config checks over exactly what the unit will
+    pass (duplicate uplinks, allow= prefixes overlapping its lease pools...): None if it would
+    start, else why not -- found before anything is stopped or written."""
+    from blastbox.host.runtime import fc_jail_helper
+
+    args = list(argv[3:])
+    i = args.index("--cgroup-parent")
+    args[i + 1] = "installer-check"            # "auto" would touch this process's cgroup
+    for j, a in enumerate(args):
+        if a in ("--allow-uid", "--socket-group") and not args[j + 1].isdigit():
+            args[j + 1] = "1"                  # dry run before the user exists
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            fc_jail_helper.parse_args(args)
+    except SystemExit:
+        return err.getvalue().strip().splitlines()[-1] if err.getvalue().strip() else "refused"
+    except (ValueError, KeyError) as exc:
+        return str(exc)
+    return None
+
+
+def _helper_argv(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, hi: int,
+                 tools: "dict[str, str]", mem_total: int = 0) -> "list[str]":
     args = [opts.py, "-I", f"{lay.libexec}/fc_jail_helper.py",
             "--socket", lay.socket, "--socket-group", gid, "--allow-uid", uid,
             "--firecracker", f"{lay.libexec}/firecracker", "--jailer", f"{lay.libexec}/jailer",
@@ -957,12 +994,7 @@ def _exec_start(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, 
             args += ["--jails-memory-max", str(n)]
     for spec in opts.uplinks:
         args += ["--uplink", spec]
-    # one flag (and its value) per continuation line, for a unit a human can read
-    lines, i = [shlex.join(args[:3])], 3
-    while i < len(args):
-        lines.append(shlex.join(args[i:i + 2]))
-        i += 2
-    return " \\\n    ".join(lines)
+    return args
 
 
 def install(opts: InstallOptions, sysm: System, out: TextIO) -> int:
@@ -1012,6 +1044,12 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     merged: "dict[str, Any]" = {}
     for key, default in defaults.items():
         given = getattr(opts, key)
+        if key == "uplinks" and opts.no_uplinks:
+            given = []
+            if kept.get("uplinks"):
+                r.say(f"  dropping --uplink {kept['uplinks']} (--no-uplinks)")
+            merged[key] = []
+            continue
         if given is None or given == []:
             merged[key] = kept.get(key, default)
             if key in kept and kept[key] not in (None, []):
@@ -1078,7 +1116,8 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                                f"{who}: one gateway netns per helper (each helper's startup "
                                "sweep removes the peers it does not own)")
     for u in units:
-        if Path(u["--socket"]).parent == Path(lay.socket_dir):
+        sd = str(Path(u["--socket"]).parent)
+        if {sd, _resolve(sysm, sd)} & {lay.socket_dir, _resolve(sysm, lay.socket_dir)}:
             raise InstallError(f"{lay.socket_dir}: already the socket directory of {u['unit']}")
     # The data dir is handed to the dispatcher uid: it must hold nothing root trusts.
     trusted = [u[k] for u in units
@@ -1097,7 +1136,8 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
         real_path = _resolve(sysm, given)
         if real_path is None or real_path in _SYSTEM_DIRS or \
                 _under(real_path, _SYSTEM_PREFIXES) or \
-                (label == "--data-dir" and real_path in sysm.home_dirs()):
+                (label == "--data-dir" and real_path in {
+                    x for h in sysm.home_dirs() for x in (h, _resolve(sysm, h)) if x}):
             raise InstallError(f"{label} {given} resolves to {real_path or 'outside /'}, a "
                                "system or home directory")
         if label == "--data-dir":
@@ -1211,6 +1251,10 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                                _mem_total_bytes(sysm)),
         memory_max=opts.memory_max or _memory_default(sysm))
     items.append((lay.unit, unit_text.encode(), {}))
+    why = _helper_accepts(_helper_argv(opts, lay, uid_s, gid_s, lo, hi, found["tools"],
+                                       _mem_total_bytes(sysm)))
+    if why:
+        raise InstallError(f"the helper would refuse these settings and not start: {why}")
     r.say("The helper's files and systemd units:")
     label = "replaced after the stop below" if opts.restart else "held"
     statuses = [r.ensure_file(dst, data, hold=active, hold_label=label, **kw)
@@ -1420,7 +1464,7 @@ def _uninstall(stack: str, sysm: System, out: TextIO, dry_run: bool) -> int:
 
     try:
         _uninstall_steps(m, rec, cb, sysm, r, remove, dry_run, stack)
-    except InstallError as exc:
+    except (InstallError, OSError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=out)
         return 1
     r.say("")
@@ -1475,7 +1519,8 @@ def _install_cmd(args: argparse.Namespace) -> int:
         chroot_base=Path(args.chroot_base) if args.chroot_base else None,
         chroot_tmpfs=args.chroot_tmpfs, python=args.python, apparmor=args.apparmor,
         memory_max=args.memory_max, max_jails=args.max_jails, jail_uids=args.jail_uids,
-        uplinks=list(args.uplink or []), restart=args.restart, dry_run=args.dry_run)
+        uplinks=list(args.uplink or []), no_uplinks=args.no_uplinks, restart=args.restart,
+        dry_run=args.dry_run)
     return install(opts, System(), sys.stdout)
 
 
@@ -1501,9 +1546,11 @@ def add_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> No
                                           "(default /srv/blastbox-fc-jail-<stack>)")
     pi.add_argument("--chroot-tmpfs", metavar="SIZE",
                     help="mount the chroot base as a tmpfs of SIZE (e.g. 40g): snapshots in RAM")
-    pi.add_argument("--memory-max", help="MemoryMax for every microVM of this stack together "
-                                         "(default: 75%% of RAM)")
-    pi.add_argument("--max-jails", type=int, help="helper --max-jails (default: the helper's)")
+    pi.add_argument("--memory-max", help="MemoryMax (and the helper's jails cap) for every "
+                                         "microVM of this stack together (default: the "
+                                         "recorded value, else 75%% of RAM)")
+    pi.add_argument("--max-jails", type=int, help="helper --max-jails (default: the recorded "
+                                                  "value, else the helper's)")
     pi.add_argument("--jail-uids", type=int,
                     help="size of the jail uid range to reserve (default 1000; fixed once "
                          "installed)")
@@ -1512,6 +1559,8 @@ def add_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> No
     pi.add_argument("--python", help="python3 that runs the helper (default /usr/bin/python3)")
     pi.add_argument("--uplink", action="append", metavar="SPEC",
                     help="networked uplink, passed to the helper verbatim (repeatable)")
+    pi.add_argument("--no-uplinks", action="store_true",
+                    help="drop the recorded --uplink set (a re-run otherwise keeps it)")
     pi.add_argument("--restart", action="store_true",
                     help="restart a running helper whose files changed (kills its microVMs)")
     pi.add_argument("--dry-run", action="store_true",
