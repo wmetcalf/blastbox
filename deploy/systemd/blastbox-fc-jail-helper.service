@@ -1,6 +1,9 @@
 # blastbox Firecracker jail helper -- the root launcher every Firecracker microVM runs under.
 #
-# See docs/HOST-PREP.md, "Firecracker jail helper". Install:
+# See docs/HOST-PREP.md, "Firecracker jail helper". Prefer the one-command installer, which writes
+# a per-stack unit like this one with this host's uid/gid/jail range filled in and validates it:
+#   sudo blastbox install-jail-helper --stack <name> --data-dir <dir> --firecracker F --jailer J
+# This file is the hand-install reference. Install:
 #   sudo install -d -o root -g root -m 0755 /usr/local/libexec/blastbox
 #   sudo install -o root -g root -m 0644 <site-packages>/blastbox/host/runtime/fc_jail_helper.py \
 #       /usr/local/libexec/blastbox/fc_jail_helper.py

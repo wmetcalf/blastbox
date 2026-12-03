@@ -2999,6 +2999,11 @@ def build_parser() -> argparse.ArgumentParser:
     from blastbox.worker.link import add_parser as _add_worker_link_parser
     _add_worker_link_parser(sub)
 
+    # Root setup of the Firecracker jail helper for one stack (`install-jail-helper`,
+    # `uninstall-jail-helper`): one command, idempotent, with --dry-run.
+    from blastbox.host.jail_install import add_parser as _add_jail_install_parser
+    _add_jail_install_parser(sub)
+
     return p
 
 
