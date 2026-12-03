@@ -74,7 +74,8 @@ class FakeSystem(ji.System):
     def user(self, name: str) -> "tuple[int, int] | None":
         return (UID, GID) if self.user_exists and name == "blastbox" else None
 
-    def run(self, argv: "list[str]", *, check: bool = True) -> "subprocess.CompletedProcess[str]":
+    def run(self, argv: "list[str]", *, check: bool = True,
+            pass_fds: "tuple[int, ...]" = ()) -> "subprocess.CompletedProcess[str]":
         self.cmds.append(list(argv))
         out, rc = "", 0
         if argv[-1] == "--version":
@@ -656,7 +657,7 @@ def test_relative_binary_is_probed_by_its_own_path_not_path_lookup(tmp_path: Pat
                        jailer=Path("jailer-v1.17.0"))
     assert rc == 0, out
     probes = [c[0] for c in sysm.cmds if c[-1] == "--version"]
-    assert probes and all(p.startswith("/") for p in probes)
+    assert probes and all(p.startswith("/proc/self/fd/") for p in probes)
 
 
 def test_root_owned_symlink_on_the_chroot_path_is_followed(tmp_path: Path) -> None:
@@ -721,8 +722,8 @@ def test_data_dir_through_a_user_owned_symlink_is_refused(tmp_path: Path) -> Non
 
 def test_binary_is_installed_from_the_bytes_that_were_version_checked(tmp_path: Path) -> None:
     class Swapper(FakeSystem):
-        def run(self, argv: "list[str]", *, check: bool = True
-                ) -> "subprocess.CompletedProcess[str]":
+        def run(self, argv: "list[str]", *, check: bool = True,
+                pass_fds: "tuple[int, ...]" = ()) -> "subprocess.CompletedProcess[str]":
             res = super().run(argv, check=check)
             if argv[-1] == "--version":             # the source owner swaps it right after
                 self.fc.write_bytes(b"EVIL")
@@ -950,3 +951,20 @@ def test_socket_dir_of_another_helper_is_refused(tmp_path: Path) -> None:
                "--uid-max 500999\n")
     rc, out = _install(sysm)
     assert rc == 1 and "socket directory" in out
+
+
+# ----------------------------------------------------------------------------- review round 3
+def test_version_probe_runs_from_a_memfd_and_works_with_noexec_tmp(tmp_path: Path) -> None:
+    """Real exec (no fake): a script 'binary' probed via its memfd copy."""
+    script = b"#!/bin/sh\necho 'Firecracker v1.17.0'\n"
+    noexec_dir = tmp_path / "noexec"          # never used when memfd works
+    noexec_dir.mkdir()
+    assert ji._probe_bytes(ji.System(), script, "firecracker", str(noexec_dir)) == (1, 17, 0)
+    assert list(noexec_dir.iterdir()) == []
+
+
+def test_memory_max_also_sets_the_helpers_jails_cap(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, memory_max="60G")[0] == 0
+    args = _exec_start(_unit(tmp_path))
+    assert args[args.index("--jails-memory-max") + 1] == str(60 << 30)

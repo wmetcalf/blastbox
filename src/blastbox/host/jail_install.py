@@ -136,8 +136,10 @@ class System:
     def home_dirs(self) -> "set[str]":
         return {p.pw_dir.rstrip("/") or "/" for p in pwd.getpwall() if p.pw_dir}
 
-    def run(self, argv: "list[str]", *, check: bool = True) -> "subprocess.CompletedProcess[str]":
-        return subprocess.run(argv, capture_output=True, text=True, timeout=120, check=check)
+    def run(self, argv: "list[str]", *, check: bool = True,
+            pass_fds: "tuple[int, ...]" = ()) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(argv, capture_output=True, text=True, timeout=120, check=check,
+                              pass_fds=pass_fds)
 
     def is_socket(self, path: Path) -> bool:
         try:
@@ -656,12 +658,15 @@ class _Run:
         return status
 
 
-def _version(sysm: System, binary: Path, name: str) -> "tuple[int, int, int] | None":
+def _version(sysm: System, binary: Path, name: str,
+             pass_fds: "tuple[int, ...]" = ()) -> "tuple[int, int, int] | None":
     """``<binary> --version`` -> (major, minor, patch), only if it names itself ``name``
     (``Firecracker v1.17.0`` / ``Jailer v1.17.0``): swapping the two must not pass."""
     try:
-        proc = sysm.run([str(binary.absolute()), "--version"], check=False)  # never $PATH
-    except OSError:
+        argv = [str(binary.absolute()), "--version"]          # never a $PATH lookup
+        proc = sysm.run(argv, check=False, pass_fds=pass_fds) if pass_fds else \
+            sysm.run(argv, check=False)
+    except (OSError, subprocess.SubprocessError):
         return None
     m = re.search(rf"\b{name}\s+v?(\d+)\.(\d+)\.(\d+)",
                   (proc.stdout or "") + (proc.stderr or ""), re.I)
@@ -799,6 +804,29 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
     return found
 
 
+def _probe_bytes(sysm: System, data: bytes, name: str,
+                 probe_dir: str) -> "tuple[int, int, int] | None":
+    """Run ``--version`` on exactly ``data``: from an anonymous memfd (no filesystem, so a
+    noexec /tmp does not matter), else from a private temp copy."""
+    if hasattr(os, "memfd_create"):
+        fd = -1
+        try:
+            fd = os.memfd_create(name, 0)
+            os.write(fd, data)
+            ver = _version(sysm, Path(f"/proc/self/fd/{fd}"), name, pass_fds=(fd,))
+            if ver is not None:
+                return ver
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    probe = Path(probe_dir) / name
+    probe.write_bytes(data)
+    os.chmod(probe, 0o700)
+    return _version(sysm, probe, name)
+
+
 def _probe_binaries(opts: InstallOptions, lay: Layout, sysm: System, problems: "list[str]",
                     found: "dict[str, Any]", probe_dir: str) -> None:
     for name, given in (("firecracker", opts.firecracker), ("jailer", opts.jailer)):
@@ -813,13 +841,11 @@ def _probe_binaries(opts: InstallOptions, lay: Layout, sysm: System, problems: "
         # Read ONCE; probe and install exactly those bytes, from a private root copy: whoever
         # owns the source cannot swap it between the version check and the install.
         data = src.read_bytes()
-        probe = Path(probe_dir) / name
-        probe.write_bytes(data)
-        os.chmod(probe, 0o700)
-        ver = _version(sysm, probe, name)
+        ver = _probe_bytes(sysm, data, name, probe_dir)
         if ver is None:
             problems.append(f"{src}: `--version` does not report a {name} version (is it the "
-                            f"{name} binary?)")
+                            f"{name} binary? a noexec TMPDIR with memfd exec disabled also "
+                            "stops the probe)")
         found[name] = (src, ver, data)
 
 
@@ -834,6 +860,13 @@ def _exec_start(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, 
         args += [flag, path]
     if opts.max_jails is not None:
         args += ["--max-jails", str(opts.max_jails)]
+    if opts.memory_max and opts.memory_max != "infinity":
+        # the helper caps its jails subtree at 75% of RAM unless told: make it the same number
+        # as MemoryMax, so --memory-max means what it says
+        mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+        unit = opts.memory_max[-1]
+        n = int(opts.memory_max[:-1]) * mult[unit] if unit in mult else int(opts.memory_max)
+        args += ["--jails-memory-max", str(n)]
     for spec in opts.uplinks:
         args += ["--uplink", spec]
     # one flag (and its value) per continuation line, for a unit a human can read
