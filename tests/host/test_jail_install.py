@@ -1366,3 +1366,26 @@ def test_no_uplinks_with_uplink_is_refused(tmp_path: Path) -> None:
     rc, out = _install(FakeSystem(tmp_path), no_uplinks=True,
                        uplinks=["t=/run/netns/bbgw-tor,exit=tor"])
     assert rc == 2 and "contradict" in out
+
+
+# ----------------------------------------------------------------------------- PR bot review
+def test_python_through_a_link_in_a_user_owned_directory_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "opt/vendor").mkdir(parents=True)
+    os.chmod(tmp_path / "opt/vendor", 0o755)
+    sysm.chowns[str(tmp_path / "opt/vendor")] = (1000, 1000)   # the user can swap 'current'
+    (tmp_path / "opt/vendor/current").symlink_to("../../usr/bin")
+    (tmp_path / "usr/local/bin").mkdir(parents=True)
+    for d in ("usr/local", "usr/local/bin"):
+        os.chmod(tmp_path / d, 0o755)
+    (tmp_path / "usr/local/bin/python3").symlink_to("../../../opt/vendor/current/python3")
+    rc, out = _install(sysm, python="/usr/local/bin/python3")
+    assert rc == 1 and "/opt/vendor" in out
+
+
+def test_an_unmanaged_mount_unit_is_not_overwritten(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    d = _hand_unit(tmp_path, "srv-custom\\x2djails.mount", "[Mount]\nWhat=/dev/sdb1\n")
+    rc, out = _install(sysm, chroot_base=Path("/srv/custom-jails"), chroot_tmpfs="40g")
+    assert rc == 1 and "no install record owns it" in out
+    assert "sdb1" in (d / "srv-custom\\x2djails.mount").read_text()

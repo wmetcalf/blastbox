@@ -786,29 +786,45 @@ def _memory_default(sysm: System) -> str:
 
 
 def _owned_chain(sysm: System, path: str) -> "str | None":
-    """The first node on ``path`` (itself or above) that a non-root user owns or may write --
-    or None when the chain is safe. Every symlink met must be root's, and the path is then
-    ALSO checked as the kernel resolves it (realpath), so a '..' after a link is judged where it
-    really lands."""
-    def lexical(p: str) -> "str | None":
-        for anc in [Path(p), *Path(p).parents]:
-            real = sysm.p(anc)
-            if not real.exists() and not real.is_symlink():
-                continue
-            st = os.lstat(real)
-            if sysm.owner(real)[0] != 0:
-                return str(anc)
-            if not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) & 0o022:
-                return str(anc)      # sticky /tmp too: others plant names there
-        return None
-
-    bad = lexical(path)
-    if bad:
-        return bad
-    rel = _resolve(sysm, path)
-    if rel is None:
-        return f"{path} (resolves outside the root)"
-    return None if rel == path else lexical(rel)
+    """The first node the kernel would traverse to reach ``path`` that a non-root user owns or
+    may write -- or None when every one is root's alone. Symlinks are expanded component by
+    component (as path resolution does), so every directory holding an intermediate link, and
+    every directory on each link's target, is checked -- not just the spelled path and its
+    final realpath."""
+    rootst = os.lstat(sysm.p("/"))
+    if sysm.owner(sysm.p("/"))[0] != 0 or stat.S_IMODE(rootst.st_mode) & 0o022:
+        return "/"
+    todo = collections.deque(x for x in path.split("/") if x)
+    walked: "list[str]" = []
+    hops = 0
+    while todo:
+        name = todo.popleft()
+        if name == ".":
+            continue
+        if name == "..":
+            if walked:
+                walked.pop()
+            continue
+        here = "/" + "/".join([*walked, name])
+        real = sysm.p(here)
+        if not real.exists() and not real.is_symlink():
+            return None              # the rest does not exist yet: root will create it
+        st = os.lstat(real)
+        if sysm.owner(real)[0] != 0:
+            return here
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 40:
+                return f"{here} (too many symlinks)"
+            target = os.readlink(real)
+            if target.startswith("/"):
+                walked = []
+            todo.extendleft(reversed([x for x in target.split("/") if x]))
+            continue
+        if stat.S_IMODE(st.st_mode) & 0o022:      # sticky /tmp too: others plant names there
+            return here
+        walked.append(name)
+    return None
 
 
 def _resolve(sysm: System, path: str) -> "str | None":
@@ -1094,10 +1110,12 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                            f"`{uninstall_cmd}` first")
     if opts.max_jails is not None and not 1 <= opts.max_jails <= size:
         raise InstallError(f"--max-jails must be 1..{size} (one jail uid per live microVM)")
-    if not prev and (sysm.p(lay.unit).exists() or sysm.p(lay.unit).is_symlink()):
-        raise InstallError(f"{lay.unit} exists but no install record owns it (a hand-built "
-                           f"helper?). Remove it by hand, or pick another --stack; this "
-                           "installer does not overwrite a unit it did not write")
+    for unit_path in filter(None, (lay.unit, lay.mount_unit)):
+        if not prev and (sysm.p(unit_path).exists() or sysm.p(unit_path).is_symlink()):
+            raise InstallError(f"{unit_path} exists but no install record owns it (written by "
+                               "hand?). Remove it by hand, or pick another --stack / "
+                               "--chroot-base; this installer does not overwrite a unit it did "
+                               "not write")
     units = _helper_units(sysm, lay.unit_name)
     def overlaps(a: str, b: str) -> bool:
         """Containment either way, judged as spelled AND as resolved (root-owned links such as
