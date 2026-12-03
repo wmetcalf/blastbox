@@ -358,6 +358,8 @@ def _validate(opts: InstallOptions, sysm: System) -> None:
         raise UsageError(f"--memory-max {opts.memory_max!r}: a systemd size such as 48G")
     if opts.apparmor not in (None, "require", "auto", "off"):
         raise UsageError("--apparmor must be require, auto or off")
+    if opts.no_uplinks and opts.uplinks:
+        raise UsageError("--no-uplinks and --uplink contradict each other: give one")
     if opts.jail_uids is not None and not 16 <= opts.jail_uids <= 65536:
         raise UsageError("--jail-uids must be 16..65536")
     if opts.python is not None and not opts.python.startswith("/"):

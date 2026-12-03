@@ -1360,3 +1360,9 @@ def test_refused_settings_leave_no_record(tmp_path: Path) -> None:
     rc, out = _install(sysm, uplinks=["corp=/run/netns/gw,exit=openvpn,allow=10.0.0.0/8"])
     assert rc == 1 and "would refuse" in out
     assert not (tmp_path / "etc/blastbox/jail-helpers/engines.json").exists()
+
+
+def test_no_uplinks_with_uplink_is_refused(tmp_path: Path) -> None:
+    rc, out = _install(FakeSystem(tmp_path), no_uplinks=True,
+                       uplinks=["t=/run/netns/bbgw-tor,exit=tor"])
+    assert rc == 2 and "contradict" in out
