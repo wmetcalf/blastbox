@@ -1097,3 +1097,44 @@ def test_dry_run_shows_the_stale_socket_removal(tmp_path: Path) -> None:
     rc, out = _install(sysm, dry_run=True)
     assert rc == 0 and "would remove] stale socket" in out
     assert (sock_dir / "helper.sock").exists()
+
+
+# ----------------------------------------------------------------------------- review round 4
+def test_prefix_drop_ins_are_read(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    d = _hand_unit(tmp_path, "my-jail-helper.service", "[Service]\n")
+    (d / "my-.service.d").mkdir()
+    (d / "my-.service.d/x.conf").write_text(
+        "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --chroot-base /srv/m\n")
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    args = _exec_start(_unit(tmp_path))
+    assert args[args.index("--uid-min") + 1] == "201000"
+
+
+def test_memory_max_infinity_lifts_the_jails_cap_too(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, memory_max="infinity")[0] == 0
+    args = _exec_start(_unit(tmp_path))
+    assert args[args.index("--jails-memory-max") + 1] == str(65536000 * 1024)
+
+
+def test_rerun_rechecks_the_recorded_range(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    (tmp_path / "etc/subuid").write_text((tmp_path / "etc/subuid").read_text()
+                                         + "cape:200500:65536\n")
+    rc, out = _install(sysm)
+    assert rc == 1 and "now overlap cape:200500" in out
+
+
+def test_a_tool_that_cannot_run_is_a_clean_error(tmp_path: Path) -> None:
+    class Broken(FakeSystem):
+        def run(self, argv: "list[str]", *, check: bool = True,
+                pass_fds: "tuple[int, ...]" = ()) -> "subprocess.CompletedProcess[str]":
+            if argv[:2] == ["systemctl", "is-active"]:
+                raise FileNotFoundError(2, "No such file", "systemctl")
+            return super().run(argv, check=check, pass_fds=pass_fds)
+
+    rc, out = _install(Broken(tmp_path))
+    assert rc == 1 and "systemctl" in out

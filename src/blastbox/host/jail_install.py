@@ -430,12 +430,18 @@ def _helper_units(sysm: System, skip: str) -> "list[dict[str, str]]":
             seen.add(f.name)          # the first directory in systemd's search order wins
             # drop-ins: one per file NAME (the earliest directory masks the rest), applied in
             # lexicographic name order whatever directory each comes from
+            # (also the dash-prefix ones, e.g. blastbox-fc-.service.d, and service.d for all)
             dropins: "dict[str, Path]" = {}
-            for dd in _UNIT_DIRS:
-                ddir = sysm.p(dd) / f"{f.name}.d"
-                if ddir.is_dir():
-                    for conf in ddir.glob("*.conf"):
-                        dropins.setdefault(conf.name, conf)
+            stem = f.name[:-len(".service")]
+            pieces = stem.split("-")
+            names = [f"{f.name}.d"] + [f"{'-'.join(pieces[:i])}-.service.d"
+                                       for i in range(len(pieces) - 1, 0, -1)] + ["service.d"]
+            for dname in names:
+                for dd in _UNIT_DIRS:
+                    ddir = sysm.p(dd) / dname
+                    if ddir.is_dir():
+                        for conf in ddir.glob("*.conf"):
+                            dropins.setdefault(conf.name, conf)
             execs: "list[str]" = []
             for conf in [f] + [dropins[n] for n in sorted(dropins)]:
                 try:
@@ -488,12 +494,24 @@ def _unit_ranges(units: "list[dict[str, str]]") -> "list[tuple[int, int]]":
 def _pick_range(sysm: System, lay: Layout, size: int, units: "list[dict[str, str]]",
                 prev: "dict[str, Any]") -> "tuple[int, int, bool]":
     """(lo, hi, already_reserved) for this stack's jails."""
-    if isinstance(prev.get("uid_range"), list) and len(prev["uid_range"]) == 2:
-        lo, hi = (int(x) for x in prev["uid_range"])
-        return lo, hi, True
     manifests = _manifests(sysm)
     subuid = _read_ranges(sysm.p("/etc/subuid"))
     subgid = _read_ranges(sysm.p("/etc/subgid"))
+    if isinstance(prev.get("uid_range"), list) and len(prev["uid_range"]) == 2:
+        lo, hi = (int(x) for x in prev["uid_range"])
+        # the range is fixed once installed -- but something added since may now collide
+        collide = [f"{n}:{a}-{b}" for n, a, b in subuid + subgid
+                 if (n, a, b) != (USER, lo, hi) and a <= hi and lo <= b] + \
+            [f"{a}-{b} ({u['unit']})" for u in units
+             for a, b in [(int(u["--uid-min"]), int(u["--uid-max"]))] if a <= hi and lo <= b] + \
+            [f"stack {s}" for s, m in manifests.items() if s != lay.stack and
+             isinstance(m.get("uid_range"), list) and int(m["uid_range"][0]) <= hi and
+             lo <= int(m["uid_range"][1])]
+        if collide:
+            raise InstallError(f"this stack's jail uids {lo}-{hi} now overlap "
+                               f"{', '.join(collide)}; move that range, or uninstall and install "
+                               "this stack again for a fresh one")
+        return lo, hi, True
     claimed = {tuple(m["uid_range"]) for s, m in manifests.items()
                if s != lay.stack and isinstance(m.get("uid_range"), list)}
     unit_ranges = _unit_ranges(units)
@@ -718,6 +736,14 @@ def _find_tool(sysm: System, default: str, alts: "tuple[str, ...]") -> "str | No
     return None
 
 
+def _mem_total_bytes(sysm: System) -> int:
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        for line in sysm.p("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
 def _memory_default(sysm: System) -> str:
     try:
         for line in sysm.p("/proc/meminfo").read_text().splitlines():
@@ -895,7 +921,7 @@ def _probe_binaries(opts: InstallOptions, lay: Layout, sysm: System, problems: "
 
 
 def _exec_start(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, hi: int,
-                tools: "dict[str, str]") -> str:
+                tools: "dict[str, str]", mem_total: int = 0) -> str:
     args = [opts.py, "-I", f"{lay.libexec}/fc_jail_helper.py",
             "--socket", lay.socket, "--socket-group", gid, "--allow-uid", uid,
             "--firecracker", f"{lay.libexec}/firecracker", "--jailer", f"{lay.libexec}/jailer",
@@ -905,13 +931,17 @@ def _exec_start(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, 
         args += [flag, path]
     if opts.max_jails is not None:
         args += ["--max-jails", str(opts.max_jails)]
-    if opts.memory_max and opts.memory_max != "infinity":
+    if opts.memory_max:
         # the helper caps its jails subtree at 75% of RAM unless told: make it the same number
-        # as MemoryMax, so --memory-max means what it says
+        # as MemoryMax, so --memory-max means what it says ("infinity" = all of RAM)
         mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
         unit = opts.memory_max[-1]
-        n = int(opts.memory_max[:-1]) * mult[unit] if unit in mult else int(opts.memory_max)
-        args += ["--jails-memory-max", str(n)]
+        if opts.memory_max == "infinity":
+            n = mem_total
+        else:
+            n = int(opts.memory_max[:-1]) * mult[unit] if unit in mult else int(opts.memory_max)
+        if n > 0:
+            args += ["--jails-memory-max", str(n)]
     for spec in opts.uplinks:
         args += ["--uplink", spec]
     # one flag (and its value) per continuation line, for a unit a human can read
@@ -949,7 +979,7 @@ def install(opts: InstallOptions, sysm: System, out: TextIO) -> int:
                 r.ensure_dir(d, mode=0o755)
             with sysm.lock(lockdir / ".lock"):
                 rc = _install(opts, lay, sysm, r, uninstall_cmd)
-    except InstallError as exc:
+    except (InstallError, OSError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=out)
         if not opts.dry_run:
             print(f"Logs: journalctl -u {lay.unit_name} -n 50 --no-pager\n"
@@ -1140,7 +1170,8 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
         stack=lay.stack, uninstall=uninstall_cmd, user=USER, uid=uid_s, gid=gid_s,
         socket_dir=lay.socket_dir, uid_min=lo, uid_max=hi, chroot_base=lay.chroot_base,
         after_mount=f" {lay.mount_name}\nRequires={lay.mount_name}" if lay.mount_name else "",
-        exec_start=_exec_start(opts, lay, uid_s, gid_s, lo, hi, found["tools"]),
+        exec_start=_exec_start(opts, lay, uid_s, gid_s, lo, hi, found["tools"],
+                               _mem_total_bytes(sysm)),
         memory_max=opts.memory_max or _memory_default(sysm))
     items.append((lay.unit, unit_text.encode(), {}))
     r.say("The helper's files and systemd units:")
