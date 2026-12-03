@@ -1339,3 +1339,24 @@ def test_uninstall_probe_failure_is_a_clean_error(tmp_path: Path) -> None:
     sysm.wedged = True
     out = io.StringIO()
     assert ji.uninstall("engines", sysm, out) == 1 and "error:" in out.getvalue()
+
+
+# ----------------------------------------------------------------------------- review round 6
+def test_shell_wrapped_helper_unit_is_read(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _hand_unit(tmp_path, "w.service",
+               "ExecStart=/bin/sh -c 'exec /usr/bin/python3 -I /x/fc_jail_helper.py "
+               "--chroot-base /srv/w --uid-min 200000 --uid-max 200999'\n")
+    rc, out = _install(sysm, chroot_base=Path("/srv/w"))
+    assert rc == 1 and "already uses" in out
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    args = _exec_start(_unit(tmp_path))
+    assert args[args.index("--uid-min") + 1] == "201000"
+
+
+def test_refused_settings_leave_no_record(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    rc, out = _install(sysm, uplinks=["corp=/run/netns/gw,exit=openvpn,allow=10.0.0.0/8"])
+    assert rc == 1 and "would refuse" in out
+    assert not (tmp_path / "etc/blastbox/jail-helpers/engines.json").exists()

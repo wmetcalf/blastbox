@@ -475,6 +475,18 @@ def _helper_units(sysm: System, skip: str) -> "list[dict[str, str]]":
                 except ValueError:
                     toks = val.split()
                 toks = [t.lstrip("@-:+!") if i == 0 else t for i, t in enumerate(toks)]
+                # a shell wrapper (sh -c 'exec python3 .../fc_jail_helper.py --uid-min ...')
+                # carries the real command line in one token: open it up
+                flat: "list[str]" = []
+                for t in toks:
+                    if any(c.isspace() for c in t):
+                        try:
+                            flat += shlex.split(t)
+                        except ValueError:
+                            flat += t.split()
+                    else:
+                        flat.append(t)
+                toks = flat
                 vals = dict(_HELPER_DEFAULTS, **{k: "" for k in _ROOT_EXEC_FLAGS})
                 vals["interp"] = toks[0] if toks else ""
                 vals["script"] = next((t for t in toks if "fc_jail_helper" in t), "")
@@ -1187,6 +1199,12 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     chroot_created = bool(prev.get("chroot_created")) if prev else \
         not sysm.p(lay.chroot_base).exists()
 
+    # before anything is recorded, stopped or written
+    why = _helper_accepts(_helper_argv(opts, lay, uid_s, gid_s, lo, hi, found["tools"],
+                                       _mem_total_bytes(sysm)))
+    if why:
+        raise InstallError(f"the helper would refuse these settings and not start: {why}")
+
     # The record goes down BEFORE anything it lists is made, so a run that fails half way can
     # still be undone (uninstall tolerates whatever is absent).
     r.say("Recording it (for re-runs and uninstall-jail-helper):")
@@ -1251,10 +1269,6 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                                _mem_total_bytes(sysm)),
         memory_max=opts.memory_max or _memory_default(sysm))
     items.append((lay.unit, unit_text.encode(), {}))
-    why = _helper_accepts(_helper_argv(opts, lay, uid_s, gid_s, lo, hi, found["tools"],
-                                       _mem_total_bytes(sysm)))
-    if why:
-        raise InstallError(f"the helper would refuse these settings and not start: {why}")
     r.say("The helper's files and systemd units:")
     label = "replaced after the stop below" if opts.restart else "held"
     statuses = [r.ensure_file(dst, data, hold=active, hold_label=label, **kw)

@@ -328,7 +328,10 @@ nothing, without root), then checks the helper answers as the dispatcher's user.
 
 A re-run that would change the helper, a binary or the unit under a RUNNING unit only shows the
 change ("held") and applies nothing -- the running helper execs its binaries on every spawn, and
-restarting it kills every microVM of the stack -- unless you pass `--restart`. The chroot base,
+restarting it kills every microVM of the stack -- unless you pass `--restart`. A re-run keeps the
+recorded `--python`, `--apparmor`, `--memory-max`, `--max-jails` and `--uplink` set unless you
+pass a new value (`--no-uplinks` drops the uplinks); settings the helper itself would refuse are
+caught before anything is stopped. The chroot base,
 data directory, tmpfs size and jail range size are fixed once installed (uninstall, then install).
 The jail range also skips any uid/gid an account source (files, LDAP, SSSD) knows, and every
 other helper unit's range -- including the helper's default 200000-200999 for units that omit it.
