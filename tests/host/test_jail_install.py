@@ -47,6 +47,7 @@ class FakeSystem(ji.System):
         for tool in ("usr/bin/setpriv", "usr/sbin/ip", "usr/sbin/mkfs.ext4", "sbin/apparmor_parser",
                      "usr/sbin/sysctl", "usr/bin/python3"):
             (root / tool).write_text("")
+            os.chmod(root / tool, 0o755)
         self.fc = root / "opt/firecracker-v1.17.0"
         self.jailer = root / "opt/jailer-v1.17.0"
         self.fc.write_bytes(b"FC-BINARY")
@@ -617,3 +618,66 @@ def test_uninstall_refuses_a_record_for_another_stack(tmp_path: Path) -> None:
     out = io.StringIO()
     assert ji.uninstall("evil", sysm, out) == 1
     assert _unit(tmp_path)
+
+
+# ----------------------------------------------------------------------------- review round 1b
+def test_tmpfs_chroot_base_allows_device_nodes(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, chroot_tmpfs="8g")[0] == 0
+    text = (tmp_path / "etc/systemd/system" / "srv-blastbox\\x2dfc\\x2djail\\x2dengines.mount").read_text()
+    opts = next(ln for ln in text.splitlines() if ln.startswith("Options="))
+    assert "nodev" not in opts          # the jailer mknods /dev/kvm inside the chroot
+
+
+@pytest.mark.parametrize("kw", [{"data_dir": Path("//etc")}, {"chroot_base": Path("//srv")}])
+def test_double_slash_paths_are_refused(tmp_path: Path, kw: "dict[str, object]") -> None:
+    rc, out = _install(FakeSystem(tmp_path), **kw)
+    assert rc == 2 and "//" in out
+
+
+def test_relative_binary_is_probed_by_its_own_path_not_path_lookup(tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch
+                                                                  ) -> None:
+    sysm = FakeSystem(tmp_path)
+    monkeypatch.chdir(tmp_path / "opt")
+    rc, out = _install(sysm, firecracker=Path("firecracker-v1.17.0"),
+                       jailer=Path("jailer-v1.17.0"))
+    assert rc == 0, out
+    probes = [c[0] for c in sysm.cmds if c[-1] == "--version"]
+    assert probes and all(p.startswith("/") for p in probes)
+
+
+def test_root_owned_symlink_on_the_chroot_path_is_followed(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "srv").rmdir()
+    (tmp_path / "var/srv").mkdir(parents=True)
+    for d in (tmp_path / "var", tmp_path / "var/srv"):
+        os.chmod(d, 0o755)
+    (tmp_path / "srv").symlink_to("var/srv")
+    rc, out = _install(sysm, data_dir=Path("/var/engines"))
+    assert rc == 0, out
+    sysm.chowns[str(tmp_path / "var/srv")] = (1000, 1000)   # ...but not a user-owned target
+    rc, out = _install(sysm, data_dir=Path("/var/engines"), stack="two")
+    assert rc == 1 and "/var/srv" in out
+
+
+def test_user_owned_python_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    venv = tmp_path / "opt/venv"
+    venv.mkdir()
+    (venv / "python3").write_text("")
+    os.chmod(venv / "python3", 0o755)
+    sysm.chowns[str(venv / "python3")] = (1000, 1000)
+    rc, out = _install(sysm, python="/opt/venv/python3")
+    assert rc == 1 and "--python" in out
+
+
+def test_uninstall_can_be_rerun_after_it_stopped_half_way(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    (tmp_path / "etc/systemd/system/blastbox-fc-jail-helper-engines.service").unlink()
+    sysm.cmds.clear()
+    out = io.StringIO()
+    assert ji.uninstall("engines", sysm, out) == 0, out.getvalue()
+    assert not any(c[:2] == ["systemctl", "disable"] for c in sysm.cmds)
+    assert not (tmp_path / "etc/blastbox/jail-helpers/engines.json").exists()

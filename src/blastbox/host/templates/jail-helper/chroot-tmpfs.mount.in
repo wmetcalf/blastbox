@@ -9,7 +9,7 @@ Before=${service}
 What=tmpfs
 Where=${chroot_base}
 Type=tmpfs
-Options=mode=0700,uid=0,gid=0,size=${size},nosuid,nodev
+Options=mode=0700,uid=0,gid=0,size=${size},nosuid
 
 [Install]
 WantedBy=multi-user.target

@@ -301,6 +301,8 @@ def _validate(opts: InstallOptions, sysm: System) -> None:
     if not _STACK_RE.fullmatch(opts.stack):
         raise UsageError(f"--stack {opts.stack!r}: use 1-31 of [a-z0-9-], starting alphanumeric")
     data = str(opts.data_dir)
+    if data.startswith("//") or str(opts.chroot_base or "").startswith("//"):
+        raise UsageError("--data-dir/--chroot-base: a path starting with // is not accepted")
     if not opts.data_dir.is_absolute() or os.path.normpath(data) != data or not \
             _SAFE_PATH_RE.fullmatch(data):
         raise UsageError(f"--data-dir {data!r}: must be a normalized absolute path of "
@@ -570,7 +572,7 @@ def _version(sysm: System, binary: Path, name: str) -> "tuple[int, int, int] | N
     """``<binary> --version`` -> (major, minor, patch), only if it names itself ``name``
     (``Firecracker v1.17.0`` / ``Jailer v1.17.0``): swapping the two must not pass."""
     try:
-        proc = sysm.run([str(binary), "--version"], check=False)
+        proc = sysm.run([str(binary.absolute()), "--version"], check=False)  # never $PATH
     except OSError:
         return None
     m = re.search(rf"\b{name}\s+v?(\d+)\.(\d+)\.(\d+)",
@@ -596,19 +598,39 @@ def _memory_default(sysm: System) -> str:
     return "16G"
 
 
-def _check_root_owned_ancestors(sysm: System, path: str) -> None:
-    """The helper refuses a chroot base a non-root user could swap out from above."""
+def _owned_chain(sysm: System, path: str, _depth: int = 0) -> "str | None":
+    """The first node on ``path`` (itself or above, following root-owned symlinks the way the
+    helper does) that a non-root user owns or may write -- or None when the chain is safe."""
+    if _depth > 8:
+        return f"{path} (too many symlinks)"
     for anc in [Path(path), *Path(path).parents]:
         real = sysm.p(anc)
-        if not real.exists():
+        if not real.exists() and not real.is_symlink():
             continue
         st = os.lstat(real)
-        if sysm.owner(real)[0] != 0 or (stat.S_IMODE(st.st_mode) & 0o022 and
-                                         not st.st_mode & stat.S_ISVTX):
-            raise InstallError(
-                f"--chroot-base {path}: {anc} must be root-owned and not group/other-writable "
-                f"(the helper refuses a chroot base under it); pick a root-owned location, or "
-                f"--chroot-tmpfs SIZE for a RAM-backed one")
+        if sysm.owner(real)[0] != 0:
+            return str(anc)
+        if stat.S_ISLNK(st.st_mode):
+            target = Path(os.readlink(real))
+            if not target.is_absolute():
+                target = anc.parent / target
+            bad = _owned_chain(sysm, os.path.normpath(str(target)), _depth + 1)
+            if bad:
+                return bad
+            continue
+        if stat.S_IMODE(st.st_mode) & 0o022 and not st.st_mode & stat.S_ISVTX:
+            return str(anc)
+    return None
+
+
+def _check_root_owned_ancestors(sysm: System, path: str) -> None:
+    """The helper refuses a chroot base a non-root user could swap out from above."""
+    bad = _owned_chain(sysm, path)
+    if bad:
+        raise InstallError(
+            f"--chroot-base {path}: {bad} must be root-owned and not group/other-writable "
+            f"(the helper refuses a chroot base under it); pick a root-owned location, or "
+            f"--chroot-tmpfs SIZE for a RAM-backed one")
 
 
 def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dict[str, Any]":
@@ -640,7 +662,11 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
         elif got != default:
             found["tools"][flag] = got
     py = sysm.p(opts.python)
-    if not py.exists():
+    py_bad = _owned_chain(sysm, opts.python) if py.exists() else None
+    if py_bad:
+        problems.append(f"--python {opts.python}: {py_bad} must be root-owned and not "
+                        "group/other-writable (it runs the helper as root)")
+    elif not py.exists():
         problems.append(f"{opts.python} not found (the helper is a stdlib-only python3 script); "
                         "pass --python")
     else:
@@ -1041,9 +1067,14 @@ def uninstall(stack: str, sysm: System, out: TextIO, *, dry_run: bool = False) -
 
 def _uninstall_steps(m: "dict[str, Any]", rec: str, cb: str, sysm: System, r: _Run,
                      remove: Any, dry_run: bool, stack: str) -> None:
-    names = [n for n in (m.get("unit_name"), m.get("mount_name")) if isinstance(n, str)]
-    r.cmd(["systemctl", "disable", "--now", *names],
-          "stops the helper: kills every live microVM of this stack")
+    # only units whose files are still there: a re-run after a half-done uninstall must not
+    # fail on a unit systemd no longer knows
+    names = [n for n, f in ((m.get("unit_name"), m.get("unit")),
+                            (m.get("mount_name"), m.get("mount_unit")))
+             if isinstance(n, str) and isinstance(f, str) and sysm.p(f).exists()]
+    if names:
+        r.cmd(["systemctl", "disable", "--now", *names],
+              "stops the helper: kills every live microVM of this stack")
     remove(m.get("unit"), "file")
     remove(m.get("mount_unit"), "file")
     r.cmd(["systemctl", "daemon-reload"])
@@ -1071,8 +1102,8 @@ def _uninstall_steps(m: "dict[str, Any]", rec: str, cb: str, sysm: System, r: _R
 def _install_cmd(args: argparse.Namespace) -> int:
     opts = InstallOptions(
         stack=args.stack, data_dir=Path(args.data_dir),
-        firecracker=Path(args.firecracker) if args.firecracker else None,
-        jailer=Path(args.jailer) if args.jailer else None,
+        firecracker=Path(args.firecracker).absolute() if args.firecracker else None,
+        jailer=Path(args.jailer).absolute() if args.jailer else None,
         chroot_base=Path(args.chroot_base) if args.chroot_base else None,
         chroot_tmpfs=args.chroot_tmpfs, python=args.python, apparmor=args.apparmor,
         memory_max=args.memory_max, max_jails=args.max_jails, jail_uids=args.jail_uids,
