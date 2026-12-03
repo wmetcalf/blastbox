@@ -119,6 +119,12 @@ class System:
     def chown(self, path: Path, uid: int, gid: int) -> None:
         os.lchown(path, uid, gid)
 
+    def fchown(self, fd: int, uid: int, gid: int) -> None:
+        os.fchown(fd, uid, gid)
+
+    def fd_owner(self, fd: int) -> int:
+        return os.fstat(fd).st_uid
+
     def user(self, name: str) -> "tuple[int, int] | None":
         try:
             pw = pwd.getpwnam(name)
@@ -513,39 +519,67 @@ class _Run:
                                    "is not group/other-writable before root writes into it")
 
     def ensure_dir(self, dst: str, *, mode: int, uid: int = 0, gid: int = 0,
-                   keep_mode: bool = False, label: str = "", hold: bool = False) -> str:
+                   label: str = "", hold: bool = False) -> str:
         real = self.sysm.p(dst)
-        if keep_mode and real.is_dir() and not real.is_symlink():
-            mode = stat.S_IMODE(os.lstat(real).st_mode)
         status = self._status(real, mode=mode, uid=uid, gid=gid)
         self.say(f"  [{status}] dir  {dst}  ({mode:04o} {uid}:{gid}){label}")
         if status != "unchanged" and not (self.dry or hold):
-            self._mkparents(dst)
-            with contextlib.suppress(FileExistsError):
-                real.mkdir(mode=0o700)
-            # by descriptor, never following a symlink swapped in at this path
-            fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = self._open_dir(dst)
             try:
                 os.fchmod(fd, mode)
+                self.sysm.fchown(fd, uid, gid)
             finally:
                 os.close(fd)
-            self.sysm.chown(real, uid, gid)
         if status != "unchanged":
             self.changed.add(dst)
         return status
 
+    def _open_dir(self, dst: str) -> int:
+        """Open (creating as needed, root 0700 for the last, 0755 above) ``dst`` component by
+        component from the root, by descriptor. A symlink is followed only when root owns it
+        AND the directory holding it is root's alone -- so whoever owns a directory on the path
+        (``--data-dir /cstorage/x`` with a user-owned /cstorage) cannot swap in a link and turn
+        root's chown onto another directory."""
+        parts = [part for part in dst.split("/") if part]
+        fd = os.open(self.sysm.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            for i, name in enumerate(parts):
+                last = i == len(parts) - 1
+                here = "/" + "/".join(parts[:i + 1])
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.mkdir(name, 0o700 if last else 0o755, dir_fd=fd)
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+                if stat.S_ISLNK(st.st_mode):
+                    if last or self.sysm.owner(self.sysm.p(here))[0] != 0 or \
+                            self.sysm.fd_owner(fd) != 0 or os.fstat(fd).st_mode & 0o022:
+                        raise InstallError(f"{here} is a symlink root does not control; "
+                                           "refusing to follow it")
+                else:
+                    flags |= os.O_NOFOLLOW
+                nfd = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
     def ensure_file(self, dst: str, data: bytes, *, mode: int = 0o644, uid: int = 0,
                     gid: int = 0, show: bool = True, source: str = "",
-                    hold: bool = False) -> str:
+                    hold: bool = False, quiet: bool = False) -> str:
         real = self.sysm.p(dst)
         self._root_parent(dst)
         status = self._status(real, mode=mode, uid=uid, gid=gid, data=data)
         desc = f"sha256 {hashlib.sha256(data).hexdigest()[:16]}…" + (
             f" from {source}" if source else "")
         held = hold and status != "unchanged" and not self.dry
-        self.say(f"  [{status}{', held' if held else ''}] file {dst}  ({mode:04o} {uid}:{gid}"
-                 + ("" if show else f", {desc}") + ")")
-        if (self.dry or held) and show and status != "unchanged":
+        if not quiet:
+            self.say(f"  [{status}{', held' if held else ''}] file {dst}  ({mode:04o} "
+                     f"{uid}:{gid}" + ("" if show else f", {desc}") + ")")
+        if (self.dry or held) and show and status != "unchanged" and not quiet:
             for line in data.decode().splitlines():
                 self.say(f"      | {line}")
         if status != "unchanged" and not (self.dry or hold):
@@ -618,7 +652,7 @@ def _owned_chain(sysm: System, path: str, _depth: int = 0) -> "str | None":
             if bad:
                 return bad
             continue
-        if stat.S_IMODE(st.st_mode) & 0o022 and not st.st_mode & stat.S_ISVTX:
+        if stat.S_IMODE(st.st_mode) & 0o022:      # sticky /tmp too: others plant names there
             return str(anc)
     return None
 
@@ -680,20 +714,11 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
             problems.append(f"{opts.python} is {proc.stdout.strip() or 'unusable'}; the helper "
                             f"needs Python >= {'.'.join(map(str, MIN_PYTHON))}")
     # binaries: given paths, else the copies a previous run installed
-    for name, given in (("firecracker", opts.firecracker), ("jailer", opts.jailer)):
-        src = given if given is not None else sysm.p(f"{lay.libexec}/{name}")
-        if given is None and not src.exists():
-            problems.append(f"no {name} binary: pass --{name} PATH (the release binary, e.g. "
-                            f"{name}-v1.17.0-x86_64 from {RELEASES_URL})")
-            continue
-        if not src.is_file():
-            problems.append(f"--{name} {src}: not a file")
-            continue
-        ver = _version(sysm, src, name)
-        if ver is None:
-            problems.append(f"{src}: `--version` does not report a {name} version (is it the "
-                            f"{name} binary?)")
-        found[name] = (src, ver)
+    probe_dir = tempfile.mkdtemp(prefix="bb-probe-")
+    try:
+        _probe_binaries(opts, lay, sysm, problems, found, probe_dir)
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
     fc, jl = found.get("firecracker"), found.get("jailer")
     if fc and fc[1] and fc[1] < MIN_FC_VERSION:
         problems.append(f"firecracker {'.'.join(map(str, fc[1]))} is too old: the jailed tier "
@@ -708,6 +733,30 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
     if problems:
         raise InstallError("the host is not ready:\n" + "\n".join(f"  - {p}" for p in problems))
     return found
+
+
+def _probe_binaries(opts: InstallOptions, lay: Layout, sysm: System, problems: "list[str]",
+                    found: "dict[str, Any]", probe_dir: str) -> None:
+    for name, given in (("firecracker", opts.firecracker), ("jailer", opts.jailer)):
+        src = given if given is not None else sysm.p(f"{lay.libexec}/{name}")
+        if given is None and not src.exists():
+            problems.append(f"no {name} binary: pass --{name} PATH (the release binary, e.g. "
+                            f"{name}-v1.17.0-x86_64 from {RELEASES_URL})")
+            continue
+        if not src.is_file():
+            problems.append(f"--{name} {src}: not a file")
+            continue
+        # Read ONCE; probe and install exactly those bytes, from a private root copy: whoever
+        # owns the source cannot swap it between the version check and the install.
+        data = src.read_bytes()
+        probe = Path(probe_dir) / name
+        probe.write_bytes(data)
+        os.chmod(probe, 0o700)
+        ver = _version(sysm, probe, name)
+        if ver is None:
+            problems.append(f"{src}: `--version` does not report a {name} version (is it the "
+                            f"{name} binary?)")
+        found[name] = (src, ver, data)
 
 
 def _exec_start(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, hi: int,
@@ -805,8 +854,8 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                 f"{lay.libexec}/fc_jail_helper.py"):
         if dst:
             r._root_parent(dst)      # up front: refuse before anything is written
-    fc_src, fc_ver = found["firecracker"]
-    jl_src, _ = found["jailer"]
+    fc_src, fc_ver, fc_data = found["firecracker"]
+    jl_src, _, jl_data = found["jailer"]
     r.say(f"  ok  cgroup v2, /dev/kvm, firecracker {'.'.join(map(str, fc_ver))} + jailer, "
           f"AppArmor {'enabled' if found['apparmor'] else 'not enabled'}")
     # read-only probe: it runs in a dry run too, so the dry run shows what a real run would do
@@ -864,45 +913,49 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
 
     # A running helper execs its firecracker/jailer copies on every spawn and reads its unit only
     # at restart: replacing any of them under it would mix versions. So with the unit running,
-    # changes are only SHOWN ("held") unless --restart says the restart is acceptable.
-    hold = active and not opts.restart
+    # changes are only SHOWN ("held") unless --restart; with it, the helper is STOPPED before
+    # anything is replaced and started after.
     r.say("The helper and its binaries:")
     r.ensure_dir("/usr/local/libexec/blastbox-jail", mode=0o755)
     r.ensure_dir(lay.libexec, mode=0o755)
     from blastbox.host.runtime import fc_jail_helper
 
     helper_src = Path(fc_jail_helper.__file__)
-    staged = [
-        r.ensure_file(f"{lay.libexec}/fc_jail_helper.py", helper_src.read_bytes(), show=False,
-                      source=str(helper_src), hold=hold),
-        r.ensure_file(f"{lay.libexec}/firecracker", fc_src.read_bytes(), mode=0o755,
-                      show=False, source=str(fc_src), hold=hold),
-        r.ensure_file(f"{lay.libexec}/jailer", jl_src.read_bytes(), mode=0o755, show=False,
-                      source=str(jl_src), hold=hold),
+    items: "list[tuple[str, bytes, dict[str, Any]]]" = [
+        (f"{lay.libexec}/fc_jail_helper.py", helper_src.read_bytes(),
+         {"show": False, "source": str(helper_src)}),
+        (f"{lay.libexec}/firecracker", fc_data,
+         {"mode": 0o755, "show": False, "source": str(fc_src)}),
+        (f"{lay.libexec}/jailer", jl_data, {"mode": 0o755, "show": False, "source": str(jl_src)}),
     ]
-
     r.say("The jail chroot base:")
     r.ensure_dir(lay.chroot_base, mode=0o700)
-    mount_status = "unchanged"
     if lay.mount_unit and lay.mount_name:
         mount_text = _template("chroot-tmpfs.mount.in").substitute(
             stack=lay.stack, uninstall=uninstall_cmd, service=lay.unit_name,
             chroot_base=lay.chroot_base, size=opts.chroot_tmpfs)
-        mount_status = r.ensure_file(lay.mount_unit, mount_text.encode(), hold=hold)
-
-    r.say("The systemd unit:")
+        items.append((lay.mount_unit, mount_text.encode(), {}))
     unit_text = _template("blastbox-fc-jail-helper.service.in").substitute(
         stack=lay.stack, uninstall=uninstall_cmd, user=USER, uid=uid_s, gid=gid_s,
         socket_dir=lay.socket_dir, uid_min=lo, uid_max=hi, chroot_base=lay.chroot_base,
         after_mount=f" {lay.mount_name}\nRequires={lay.mount_name}" if lay.mount_name else "",
         exec_start=_exec_start(opts, lay, uid_s, gid_s, lo, hi, found["tools"]),
         memory_max=opts.memory_max or _memory_default(sysm))
-    unit_status = r.ensure_file(lay.unit, unit_text.encode(), hold=hold)
+    items.append((lay.unit, unit_text.encode(), {}))
+    r.say("The helper's files and systemd units:")
+    statuses = [r.ensure_file(dst, data, hold=active, **kw) for dst, data, kw in items]
+    changed = any(x != "unchanged" for x in statuses)
+    if active and changed and opts.restart:
+        r.cmd(["systemctl", "stop", lay.unit_name],
+              "kills every live microVM of this stack; dispatchers rebuild")
+        for dst, data, kw in items:
+            r.ensure_file(dst, data, quiet=True, **kw)
 
     r.say("The dispatcher's side:")
     if ids is not None:
-        r.ensure_dir(lay.data_dir, mode=0o750, uid=ids[0], gid=ids[1], keep_mode=True,
+        r.ensure_dir(lay.data_dir, mode=0o750, uid=ids[0], gid=ids[1],
                      label=f"  owned by {USER}")
+        _note_foreign_entries(sysm, r, lay.data_dir, ids)
     else:
         r.say(f"  [create/fix] dir  {lay.data_dir}  (owned by {USER})")
     env_text = (
@@ -915,9 +968,7 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
         f"BLASTBOX_DATA_DIR={lay.data_dir}\n")
     r.ensure_file(lay.env_file, env_text.encode())
 
-    changed = any(x != "unchanged" for x in staged) or unit_status != "unchanged" or \
-        mount_status != "unchanged"
-    held = hold and changed
+    held = active and changed and not opts.restart
     r.say("Starting it:")
     if changed and not held:
         r.cmd(["systemctl", "daemon-reload"])
@@ -935,8 +986,7 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                   "stack (dispatchers rebuild their warm pools): when that is acceptable, re-run "
                   "with --restart.")
         elif changed:
-            r.cmd(["systemctl", "restart", lay.unit_name],
-                  "kills every live microVM of this stack; dispatchers rebuild")
+            r.cmd(["systemctl", "start", lay.unit_name])
         else:
             r.say(f"  [unchanged] {lay.unit_name} is running")
 
@@ -961,6 +1011,19 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     r.say(f"    (its data directory is {lay.data_dir}, owned by {USER})")
     r.say(f"Undo: {uninstall_cmd}")
     return 0
+
+
+def _note_foreign_entries(sysm: System, r: _Run, data_dir: str, ids: "tuple[int, int]") -> None:
+    """Only the directory itself is handed over: say so when what is IN it is someone else's."""
+    real = sysm.p(data_dir)
+    if not real.is_dir():
+        return
+    with contextlib.suppress(OSError):
+        foreign = [e.name for e in os.scandir(real) if sysm.owner(Path(e.path))[0] != ids[0]]
+        if foreign:
+            r.say(f"  ! {len(foreign)} entr{'y' if len(foreign) == 1 else 'ies'} in {data_dir} "
+                  f"(e.g. {foreign[0]}) are not owned by {USER}; the dispatcher may not be able "
+                  f"to write them: sudo chown -R {USER}:{USER} {data_dir}")
 
 
 def _validate_running(sysm: System, r: _Run, lay: Layout, ids: "tuple[int, int]",
@@ -1071,7 +1134,9 @@ def _uninstall_steps(m: "dict[str, Any]", rec: str, cb: str, sysm: System, r: _R
     # fail on a unit systemd no longer knows
     names = [n for n, f in ((m.get("unit_name"), m.get("unit")),
                             (m.get("mount_name"), m.get("mount_unit")))
-             if isinstance(n, str) and isinstance(f, str) and sysm.p(f).exists()]
+             if isinstance(n, str) and isinstance(f, str) and (
+                 sysm.p(f).exists() or
+                 sysm.run(["systemctl", "is-active", "--quiet", n], check=False).returncode == 0)]
     if names:
         r.cmd(["systemctl", "disable", "--now", *names],
               "stops the helper: kills every live microVM of this stack")

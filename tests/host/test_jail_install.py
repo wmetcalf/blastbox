@@ -62,6 +62,12 @@ class FakeSystem(ji.System):
     def chown(self, path: Path, uid: int, gid: int) -> None:
         self.chowns[str(path)] = (uid, gid)
 
+    def fchown(self, fd: int, uid: int, gid: int) -> None:
+        self.chowns[os.readlink(f"/proc/self/fd/{fd}")] = (uid, gid)
+
+    def fd_owner(self, fd: int) -> int:
+        return self.chowns.get(os.readlink(f"/proc/self/fd/{fd}"), (0, 0))[0]
+
     def id_taken(self, n: int) -> bool:
         return n in self.taken_ids
 
@@ -72,7 +78,8 @@ class FakeSystem(ji.System):
         self.cmds.append(list(argv))
         out, rc = "", 0
         if argv[-1] == "--version":
-            name = "Jailer" if "jailer" in argv[0] else "Firecracker"
+            name = "Jailer" if Path(argv[0]).read_bytes().startswith(b"JAILER") \
+                else "Firecracker"
             out = f"{name} v{self.fc_version}\n"
         elif argv[0].endswith("python3"):
             out = "3.12\n"
@@ -100,7 +107,9 @@ class FakeSystem(ji.System):
             sock_dir.mkdir(parents=True, exist_ok=True)
             self.chowns[str(sock_dir)] = (0, GID)
             os.chmod(sock_dir, 0o750)
-        elif argv[:2] == ["systemctl", "disable"]:
+        elif argv[:2] == ["systemctl", "start"]:
+            self.active_units.add(argv[-1])
+        elif argv[:2] in (["systemctl", "disable"], ["systemctl", "stop"]):
             self.active_units -= set(argv[3:])
         if check and rc != 0 and argv[:2] != ["systemctl", "is-active"]:
             raise subprocess.CalledProcessError(rc, argv)
@@ -265,11 +274,14 @@ def test_changes_under_a_running_unit_are_held_until_restart(tmp_path: Path) -> 
     rc, out = _install(sysm, firecracker=newer, restart=True)   # the SAME change, now applied
     assert rc == 0, out
     assert fc.read_bytes() == b"FC-BINARY-2"
-    assert ["systemctl", "daemon-reload"] in sysm.cmds
-    assert ["systemctl", "restart", "blastbox-fc-jail-helper-engines.service"] in sysm.cmds
+    unit = "blastbox-fc-jail-helper-engines.service"
+    # stopped BEFORE anything is replaced, started after: no spawn ever sees a mixed set
+    assert sysm.cmds.index(["systemctl", "stop", unit]) < sysm.cmds.index(
+        ["systemctl", "daemon-reload"]) < sysm.cmds.index(["systemctl", "start", unit])
     sysm.cmds.clear()
     rc, out = _install(sysm, firecracker=newer, restart=True)   # nothing left to apply
-    assert rc == 0 and not any(c[:2] == ["systemctl", "restart"] for c in sysm.cmds)
+    assert rc == 0 and not any(c[:2] in (["systemctl", "stop"], ["systemctl", "start"])
+                               for c in sysm.cmds)
 
 
 def test_jail_range_avoids_subuid_ranges_and_hand_built_helpers(tmp_path: Path) -> None:
@@ -676,8 +688,68 @@ def test_uninstall_can_be_rerun_after_it_stopped_half_way(tmp_path: Path) -> Non
     sysm = FakeSystem(tmp_path)
     assert _install(sysm)[0] == 0
     (tmp_path / "etc/systemd/system/blastbox-fc-jail-helper-engines.service").unlink()
+    sysm.active_units.clear()                  # the first, interrupted run had stopped it
     sysm.cmds.clear()
     out = io.StringIO()
     assert ji.uninstall("engines", sysm, out) == 0, out.getvalue()
     assert not any(c[:2] == ["systemctl", "disable"] for c in sysm.cmds)
     assert not (tmp_path / "etc/blastbox/jail-helpers/engines.json").exists()
+
+
+# ----------------------------------------------------------------------------- review round 2
+def test_uninstall_stops_a_running_helper_whose_unit_file_is_gone(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    (tmp_path / "etc/systemd/system/blastbox-fc-jail-helper-engines.service").unlink()
+    out = io.StringIO()
+    assert ji.uninstall("engines", sysm, out) == 0, out.getvalue()
+    assert ["systemctl", "disable", "--now", "blastbox-fc-jail-helper-engines.service"] in sysm.cmds
+
+
+def test_data_dir_through_a_user_owned_symlink_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "cstorage").mkdir()
+    sysm.chowns[str(tmp_path / "cstorage")] = (1000, 1000)
+    victim = tmp_path / "srv/victim"
+    victim.mkdir()
+    (tmp_path / "cstorage/s1").symlink_to("../srv/victim")
+    sysm.chowns[str(tmp_path / "cstorage/s1")] = (1000, 1000)
+    rc, out = _install(sysm, data_dir=Path("/cstorage/s1/data"))
+    assert rc == 1 and "symlink" in out
+    assert not (victim / "data").exists()
+
+
+def test_binary_is_installed_from_the_bytes_that_were_version_checked(tmp_path: Path) -> None:
+    class Swapper(FakeSystem):
+        def run(self, argv: "list[str]", *, check: bool = True
+                ) -> "subprocess.CompletedProcess[str]":
+            res = super().run(argv, check=check)
+            if argv[-1] == "--version":             # the source owner swaps it right after
+                self.fc.write_bytes(b"EVIL")
+            return res
+
+    sysm = Swapper(tmp_path)
+    assert _install(sysm)[0] == 0
+    assert (tmp_path / "usr/local/libexec/blastbox-jail/engines/firecracker").read_bytes() \
+        == b"FC-BINARY"
+
+
+def test_chroot_base_under_a_sticky_world_writable_dir_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "vtmp").mkdir()
+    os.chmod(tmp_path / "vtmp", 0o1777)
+    rc, out = _install(sysm, chroot_base=Path("/vtmp/jails"))
+    assert rc == 1 and "/vtmp" in out
+
+
+def test_existing_data_dir_is_made_private_and_foreign_entries_are_named(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    d = tmp_path / "srv/engines-data"
+    d.mkdir()
+    os.chmod(d, 0o777)
+    (d / "old.bin").write_text("x")
+    sysm.chowns[str(d / "old.bin")] = (1000, 1000)
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    assert stat.S_IMODE(d.stat().st_mode) == 0o750
+    assert "old.bin" in out and "chown -R blastbox:blastbox /srv/engines-data" in out
