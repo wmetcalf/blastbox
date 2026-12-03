@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import fcntl
 import grp
 import hashlib
@@ -233,14 +234,23 @@ class InstallOptions:
     jailer: "Path | None" = None
     chroot_base: "Path | None" = None
     chroot_tmpfs: "str | None" = None
-    python: str = "/usr/bin/python3"
-    apparmor: str = "require"
+    #: None = keep what the install record has (or the default on a first install)
+    python: "str | None" = None
+    apparmor: "str | None" = None
     memory_max: "str | None" = None
     max_jails: "int | None" = None
     jail_uids: "int | None" = None
     uplinks: "list[str]" = field(default_factory=list)
     restart: bool = False
     dry_run: bool = False
+
+    @property
+    def py(self) -> str:
+        return self.python or "/usr/bin/python3"
+
+    @property
+    def aa(self) -> str:
+        return self.apparmor or "require"
 
 
 @dataclass(frozen=True)
@@ -328,11 +338,11 @@ def _validate(opts: InstallOptions, sysm: System) -> None:
         raise UsageError(f"--chroot-tmpfs {opts.chroot_tmpfs!r}: a tmpfs size such as 40g")
     if opts.memory_max is not None and not _MEM_RE.fullmatch(opts.memory_max):
         raise UsageError(f"--memory-max {opts.memory_max!r}: a systemd size such as 48G")
-    if opts.apparmor not in ("require", "auto", "off"):
+    if opts.apparmor not in (None, "require", "auto", "off"):
         raise UsageError("--apparmor must be require, auto or off")
     if opts.jail_uids is not None and not 16 <= opts.jail_uids <= 65536:
         raise UsageError("--jail-uids must be 16..65536")
-    if not opts.python.startswith("/"):
+    if opts.python is not None and not opts.python.startswith("/"):
         raise UsageError("--python must be an absolute path")
     from blastbox.host.runtime.fc_jail_helper import parse_uplink
 
@@ -372,51 +382,87 @@ def _manifests(sysm: System) -> "dict[str, dict[str, Any]]":
     return found
 
 
+def _logical_lines(text: str) -> "list[str]":
+    """systemd's view of a unit file: backslash continuations joined, comment lines (also those
+    inside a continuation) dropped."""
+    out: "list[str]" = []
+    cur: "str | None" = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("#", ";")):
+            continue
+        if cur is not None:
+            line = cur + " " + line
+        if line.endswith("\\"):
+            cur = line[:-1]
+            continue
+        cur = None
+        out.append(line)
+    if cur is not None:
+        out.append(cur)
+    return out
+
+
 def _helper_units(sysm: System, skip: str) -> "list[dict[str, str]]":
-    """Every OTHER jail helper's settings, from any unit file that runs fc_jail_helper.py --
-    installed by us or by hand, under any name. A flag the unit omits takes the helper's
-    default (a hand-built unit without --uid-min runs on 200000-200999)."""
+    """Every OTHER jail helper's settings, from any unit that runs fc_jail_helper.py -- installed
+    by us or by hand, under any name, with its drop-ins (``systemctl edit``) applied the way
+    systemd applies them (an empty ``ExecStart=`` resets). A flag the unit omits takes the
+    helper's default (a hand-built unit without --uid-min runs on 200000-200999). A value this
+    cannot read (``$VAR``, a specifier) fails closed: guessing would hand out a range or a
+    chroot base that helper already uses."""
     found = []
+    seen: "set[str]" = set()
     for d in _UNIT_DIRS:
         root = sysm.p(d)
         if not root.is_dir():
             continue
         for f in sorted(root.glob("*.service")):
-            if f.name == skip:
+            if f.name == skip or f.name in seen:
                 continue
-            try:
-                text = f.read_text(errors="replace")
-            except OSError:
-                continue
-            if "fc_jail_helper" not in text:
-                continue
-            for line in text.replace("\\\n", " ").splitlines():
-                line = line.strip()
-                if not line.startswith("ExecStart=") or "fc_jail_helper" not in line:
+            seen.add(f.name)          # the first directory in systemd's search order wins
+            files = [f] + [sysm.p(dd) / f"{f.name}.d" for dd in _UNIT_DIRS]
+            execs: "list[str]" = []
+            for src in files:
+                confs = [src] if src.is_file() else sorted(src.glob("*.conf")) \
+                    if src.is_dir() else []
+                for conf in confs:
+                    try:
+                        text = conf.read_text(errors="replace")
+                    except OSError:
+                        continue
+                    for line in _logical_lines(text):
+                        if line.startswith("ExecStart="):
+                            val = line[len("ExecStart="):].strip()
+                            execs = [] if not val else execs + [val]
+            for val in execs:
+                if "fc_jail_helper" not in val:
                     continue
                 try:
-                    toks = shlex.split(line[len("ExecStart="):])
+                    toks = shlex.split(val)
                 except ValueError:
-                    toks = line.split()
+                    toks = val.split()
                 vals = dict(_HELPER_DEFAULTS)
                 for i, tok in enumerate(toks):
-                    key, eq, val = tok.partition("=")
+                    key, eq, v = tok.partition("=")
                     if key in vals:
                         if eq:
-                            vals[key] = val
+                            vals[key] = v
                         elif i + 1 < len(toks):
                             vals[key] = toks[i + 1]
+                bad = [k for k in ("--uid-min", "--uid-max") if not vals[k].isdigit()] + \
+                    [k for k in ("--chroot-base", "--socket")
+                     if not _SAFE_PATH_RE.fullmatch(vals[k])]
+                if bad:
+                    raise InstallError(f"{f}: cannot read {', '.join(bad)} of that jail helper "
+                                       "(a variable or specifier?); give it literal values so "
+                                       "this install can stay clear of them")
                 vals["unit"] = str(f)
                 found.append(vals)
     return found
 
 
 def _unit_ranges(units: "list[dict[str, str]]") -> "list[tuple[int, int]]":
-    out = []
-    for u in units:
-        with contextlib.suppress(ValueError):
-            out.append((int(u["--uid-min"]), int(u["--uid-max"])))
-    return out
+    return [(int(u["--uid-min"]), int(u["--uid-max"])) for u in units]
 
 
 def _pick_range(sysm: System, lay: Layout, size: int, units: "list[dict[str, str]]",
@@ -575,14 +621,22 @@ class _Run:
         status = self._status(real, mode=mode, uid=uid, gid=gid, data=data)
         desc = f"sha256 {hashlib.sha256(data).hexdigest()[:16]}…" + (
             f" from {source}" if source else "")
-        held = hold and status != "unchanged" and not self.dry
+        # same bytes, wrong mode/owner ("fix") mixes no versions: never held
+        held = hold and status in ("create", "update")
         if not quiet:
             self.say(f"  [{status}{', held' if held else ''}] file {dst}  ({mode:04o} "
                      f"{uid}:{gid}" + ("" if show else f", {desc}") + ")")
         if (self.dry or held) and show and status != "unchanged" and not quiet:
             for line in data.decode().splitlines():
                 self.say(f"      | {line}")
-        if status != "unchanged" and not (self.dry or hold):
+        if status == "fix" and not self.dry:
+            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.fchmod(fd, mode)
+                self.sysm.fchown(fd, uid, gid)
+            finally:
+                os.close(fd)
+        elif status != "unchanged" and not (self.dry or held):
             self._mkparents(dst)
             fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.")
             try:
@@ -632,29 +686,35 @@ def _memory_default(sysm: System) -> str:
     return "16G"
 
 
-def _owned_chain(sysm: System, path: str, _depth: int = 0) -> "str | None":
-    """The first node on ``path`` (itself or above, following root-owned symlinks the way the
-    helper does) that a non-root user owns or may write -- or None when the chain is safe."""
-    if _depth > 8:
-        return f"{path} (too many symlinks)"
-    for anc in [Path(path), *Path(path).parents]:
-        real = sysm.p(anc)
-        if not real.exists() and not real.is_symlink():
-            continue
-        st = os.lstat(real)
-        if sysm.owner(real)[0] != 0:
-            return str(anc)
-        if stat.S_ISLNK(st.st_mode):
-            target = Path(os.readlink(real))
-            if not target.is_absolute():
-                target = anc.parent / target
-            bad = _owned_chain(sysm, os.path.normpath(str(target)), _depth + 1)
-            if bad:
-                return bad
-            continue
-        if stat.S_IMODE(st.st_mode) & 0o022:      # sticky /tmp too: others plant names there
-            return str(anc)
-    return None
+def _owned_chain(sysm: System, path: str) -> "str | None":
+    """The first node on ``path`` (itself or above) that a non-root user owns or may write --
+    or None when the chain is safe. Every symlink met must be root's, and the path is then
+    ALSO checked as the kernel resolves it (realpath), so a '..' after a link is judged where it
+    really lands."""
+    def lexical(p: str) -> "str | None":
+        for anc in [Path(p), *Path(p).parents]:
+            real = sysm.p(anc)
+            if not real.exists() and not real.is_symlink():
+                continue
+            st = os.lstat(real)
+            if sysm.owner(real)[0] != 0:
+                return str(anc)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) & 0o022:
+                return str(anc)      # sticky /tmp too: others plant names there
+        return None
+
+    bad = lexical(path)
+    if bad:
+        return bad
+    full = sysm.p(path)
+    resolved = os.path.realpath(full)
+    if resolved == str(full):
+        return None
+    root = os.path.realpath(sysm.root)
+    if root != "/" and not (resolved == root or resolved.startswith(root + "/")):
+        return f"{path} (resolves outside the root)"
+    rel = "/" + os.path.relpath(resolved, root) if root != "/" else resolved
+    return lexical(os.path.normpath(rel))
 
 
 def _check_root_owned_ancestors(sysm: System, path: str) -> None:
@@ -676,14 +736,14 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
     aa_file = sysm.p("/sys/module/apparmor/parameters/enabled")
     aa_on = aa_file.exists() and aa_file.read_text().strip().upper().startswith("Y")
     found["apparmor"] = aa_on
-    if opts.apparmor == "require" and not aa_on:
+    if opts.aa == "require" and not aa_on:
         problems.append("AppArmor is not enabled on this kernel; every microVM gets its own "
                         "AppArmor profile when it is. Enable it, or pass --apparmor auto to run "
                         "without per-jail profiles (weaker; see docs/HOST-PREP.md)")
     if not sysm.p("/dev/kvm").exists():
         problems.append("/dev/kvm is missing (KVM is required for Firecracker)")
     needed = ["--setpriv", "--ip", "--mkfs"]
-    if opts.apparmor == "require" or (opts.apparmor == "auto" and aa_on):
+    if opts.aa == "require" or (opts.aa == "auto" and aa_on):
         needed.append("--apparmor-parser")   # auto without AppArmor never loads a profile
     if opts.uplinks:
         needed.append("--sysctl")
@@ -695,13 +755,13 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
                             f"(util-linux / iproute2 / e2fsprogs / apparmor)")
         elif got != default:
             found["tools"][flag] = got
-    py = sysm.p(opts.python)
-    py_bad = _owned_chain(sysm, opts.python) if py.exists() else None
+    py = sysm.p(opts.py)
+    py_bad = _owned_chain(sysm, opts.py) if py.exists() else None
     if py_bad:
-        problems.append(f"--python {opts.python}: {py_bad} must be root-owned and not "
+        problems.append(f"--python {opts.py}: {py_bad} must be root-owned and not "
                         "group/other-writable (it runs the helper as root)")
     elif not py.exists():
-        problems.append(f"{opts.python} not found (the helper is a stdlib-only python3 script); "
+        problems.append(f"{opts.py} not found (the helper is a stdlib-only python3 script); "
                         "pass --python")
     else:
         proc = sysm.run([str(py), "-I", "-c",
@@ -711,7 +771,7 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
         except ValueError:
             pv = ()
         if pv < MIN_PYTHON:
-            problems.append(f"{opts.python} is {proc.stdout.strip() or 'unusable'}; the helper "
+            problems.append(f"{opts.py} is {proc.stdout.strip() or 'unusable'}; the helper "
                             f"needs Python >= {'.'.join(map(str, MIN_PYTHON))}")
     # binaries: given paths, else the copies a previous run installed
     probe_dir = tempfile.mkdtemp(prefix="bb-probe-")
@@ -730,6 +790,10 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
         _check_root_owned_ancestors(sysm, lay.chroot_base)
     except InstallError as exc:
         problems.append(str(exc))
+    lib_bad = _owned_chain(sysm, "/usr/local/libexec")
+    if lib_bad:
+        problems.append(f"{lib_bad} must be root-owned and not group/other-writable: root runs "
+                        "the helper from /usr/local/libexec/blastbox-jail")
     if problems:
         raise InstallError("the host is not ready:\n" + "\n".join(f"  - {p}" for p in problems))
     return found
@@ -761,11 +825,11 @@ def _probe_binaries(opts: InstallOptions, lay: Layout, sysm: System, problems: "
 
 def _exec_start(opts: InstallOptions, lay: Layout, uid: str, gid: str, lo: int, hi: int,
                 tools: "dict[str, str]") -> str:
-    args = [opts.python, "-I", f"{lay.libexec}/fc_jail_helper.py",
+    args = [opts.py, "-I", f"{lay.libexec}/fc_jail_helper.py",
             "--socket", lay.socket, "--socket-group", gid, "--allow-uid", uid,
             "--firecracker", f"{lay.libexec}/firecracker", "--jailer", f"{lay.libexec}/jailer",
             "--chroot-base", lay.chroot_base, "--uid-min", str(lo), "--uid-max", str(hi),
-            "--apparmor", opts.apparmor, "--cgroup-parent", "auto"]
+            "--apparmor", opts.aa, "--cgroup-parent", "auto"]
     for flag, path in sorted(tools.items()):
         args += [flag, path]
     if opts.max_jails is not None:
@@ -801,9 +865,10 @@ def install(opts: InstallOptions, sysm: System, out: TextIO) -> int:
             rc = _install(opts, lay, sysm, r, uninstall_cmd)
         else:
             lockdir = sysm.p("/etc/blastbox/jail-helpers")
-            r._mkparents("/etc/blastbox/jail-helpers/.lock")
+            r.say("Taking the install lock /etc/blastbox/jail-helpers/.lock:")
             for d in ("/etc/blastbox", "/etc/blastbox/jail-helpers"):
                 r._root_parent(d + "/x")
+                r.ensure_dir(d, mode=0o755)
             with sysm.lock(lockdir / ".lock"):
                 rc = _install(opts, lay, sysm, r, uninstall_cmd)
     except InstallError as exc:
@@ -818,6 +883,27 @@ def install(opts: InstallOptions, sysm: System, out: TextIO) -> int:
 def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall_cmd: str) -> int:
     r.say("Checking the host:")
     prev = _manifests(sysm).get(lay.stack, {})
+    # A re-run with fewer flags keeps what the record says, never silently drops an --uplink or
+    # resets MemoryMax; an explicit flag replaces the recorded value (and says so).
+    kept: "dict[str, Any]" = prev["settings"] if isinstance(prev.get("settings"), dict) else {}
+    defaults: "dict[str, Any]" = {"python": "/usr/bin/python3", "apparmor": "require",
+                                  "memory_max": None, "max_jails": None, "uplinks": []}
+    merged: "dict[str, Any]" = {}
+    for key, default in defaults.items():
+        given = getattr(opts, key)
+        if given is None or given == []:
+            merged[key] = kept.get(key, default)
+            if key in kept and kept[key] not in (None, []):
+                r.say(f"  kept from the install record: --{key.replace('_', '-')} {kept[key]}")
+        else:
+            merged[key] = given
+            if key in kept and kept[key] != given:
+                r.say(f"  changing --{key.replace('_', '-')}: {kept[key]} -> {given}")
+    opts = dataclasses.replace(opts, **merged)
+    try:
+        _validate(opts, sysm)
+    except UsageError as exc:
+        raise InstallError(f"the recorded settings: {exc}") from exc
     if prev:
         for key, want in (("chroot_base", lay.chroot_base), ("data_dir", lay.data_dir),
                           ("chroot_tmpfs", opts.chroot_tmpfs)):
@@ -849,6 +935,15 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                 _under(lay.chroot_base, (m["chroot_base"],))):
             raise InstallError(f"--chroot-base {lay.chroot_base}: stack {other} uses "
                                f"{m['chroot_base']}")
+    # The data dir is handed to the dispatcher uid: it must hold nothing root trusts.
+    trusted = [u["--chroot-base"] for u in units] + [
+        m["chroot_base"] for other, m in _manifests(sysm).items()
+        if other != lay.stack and isinstance(m.get("chroot_base"), str)] + [
+        "/usr/local/libexec", "/etc", str(opts.py)]
+    for t in trusted:
+        if _under(t, (lay.data_dir,)) or _under(lay.data_dir, (t,)):
+            raise InstallError(f"--data-dir {lay.data_dir} overlaps {t}, which root trusts; "
+                               "the data dir is handed to the blastbox user")
     found = _preflight(opts, lay, sysm, r)
     for dst in (lay.sysusers, lay.manifest, lay.env_file, lay.unit, lay.mount_unit,
                 f"{lay.libexec}/fc_jail_helper.py"):
@@ -895,6 +990,9 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
         "libexec": lay.libexec, "socket": lay.socket, "socket_dir": lay.socket_dir,
         "chroot_base": lay.chroot_base, "data_dir": lay.data_dir, "env_file": lay.env_file,
         "uid_range": [lo, hi], "subids_added": added, "sysusers": lay.sysusers,
+        "settings": {"python": opts.py, "apparmor": opts.aa,
+                     "memory_max": opts.memory_max, "max_jails": opts.max_jails,
+                     "uplinks": list(opts.uplinks)},
     }
     r.ensure_dir("/etc/blastbox", mode=0o755)
     r.ensure_dir("/etc/blastbox/jail-helpers", mode=0o755)
@@ -944,7 +1042,7 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     items.append((lay.unit, unit_text.encode(), {}))
     r.say("The helper's files and systemd units:")
     statuses = [r.ensure_file(dst, data, hold=active, **kw) for dst, data, kw in items]
-    changed = any(x != "unchanged" for x in statuses)
+    changed = any(x in ("create", "update") for x in statuses)
     if active and changed and opts.restart:
         r.cmd(["systemctl", "stop", lay.unit_name],
               "kills every live microVM of this stack; dispatchers rebuild")
@@ -973,6 +1071,7 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     if changed and not held:
         r.cmd(["systemctl", "daemon-reload"])
     if not active:
+        _drop_stale_socket(sysm, r, lay)
         names = ([lay.mount_name] if lay.mount_name else []) + [lay.unit_name]
         r.cmd(["systemctl", "enable", "--now", *names])
     else:
@@ -986,6 +1085,7 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                   "stack (dispatchers rebuild their warm pools): when that is acceptable, re-run "
                   "with --restart.")
         elif changed:
+            _drop_stale_socket(sysm, r, lay)
             r.cmd(["systemctl", "start", lay.unit_name])
         else:
             r.say(f"  [unchanged] {lay.unit_name} is running")
@@ -996,7 +1096,7 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
               f"root:{gid_s} 0750, and `hello` answered as uid {uid_s})")
     else:
         assert ids is not None
-        _validate_running(sysm, r, lay, ids, opts.apparmor)
+        _validate_running(sysm, r, lay, ids, opts.aa)
 
     r.say("")
     r.say("Done." if not opts.dry_run else "Dry run complete: nothing was changed.")
@@ -1026,6 +1126,16 @@ def _note_foreign_entries(sysm: System, r: _Run, data_dir: str, ids: "tuple[int,
                   f"to write them: sudo chown -R {USER}:{USER} {data_dir}")
 
 
+def _drop_stale_socket(sysm: System, r: _Run, lay: Layout) -> None:
+    """A stopped helper leaves its socket file behind; remove it before a start, so validation
+    waits for the NEW helper's socket instead of probing the dead one."""
+    sock = sysm.p(lay.socket)
+    if sysm.is_socket(sock) and not r.dry:
+        r.say(f"  [remove] stale socket {lay.socket}")
+        with contextlib.suppress(FileNotFoundError):
+            sock.unlink()
+
+
 def _validate_running(sysm: System, r: _Run, lay: Layout, ids: "tuple[int, int]",
                       apparmor: str) -> None:
     sock = sysm.p(lay.socket)
@@ -1041,7 +1151,15 @@ def _validate_running(sysm: System, r: _Run, lay: Layout, ids: "tuple[int, int]"
         raise InstallError(f"{lay.socket_dir} is {owner[0]}:{owner[1]} {mode:04o}; the client "
                            f"needs root:{ids[1]} 0750")
     r.say(f"  ok  {lay.unit_name} active; {lay.socket} listening (dir root:{ids[1]} 0750)")
-    reply = sysm.hello(ids[0], ids[1], lay.socket)
+    for attempt in range(10):
+        try:
+            reply = sysm.hello(ids[0], ids[1], lay.socket)
+            break
+        except InstallError as exc:
+            # a just-started helper may not have bound yet: only "not there yet" is retried
+            if attempt == 9 or "unreachable" not in str(exc):
+                raise
+            sysm.sleep(1.0)
     aa = reply.get("apparmor")
     if apparmor == "require" and not aa:
         raise InstallError("the helper reports AppArmor off although --apparmor require")
@@ -1204,9 +1322,9 @@ def add_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> No
     pi.add_argument("--jail-uids", type=int,
                     help="size of the jail uid range to reserve (default 1000; fixed once "
                          "installed)")
-    pi.add_argument("--apparmor", choices=("require", "auto", "off"), default="require",
+    pi.add_argument("--apparmor", choices=("require", "auto", "off"),
                     help="per-jail AppArmor profiles (default require)")
-    pi.add_argument("--python", default="/usr/bin/python3", help="python3 that runs the helper")
+    pi.add_argument("--python", help="python3 that runs the helper (default /usr/bin/python3)")
     pi.add_argument("--uplink", action="append", metavar="SPEC",
                     help="networked uplink, passed to the helper verbatim (repeatable)")
     pi.add_argument("--restart", action="store_true",

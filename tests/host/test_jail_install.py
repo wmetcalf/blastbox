@@ -753,3 +753,200 @@ def test_existing_data_dir_is_made_private_and_foreign_entries_are_named(tmp_pat
     assert rc == 0, out
     assert stat.S_IMODE(d.stat().st_mode) == 0o750
     assert "old.bin" in out and "chown -R blastbox:blastbox /srv/engines-data" in out
+
+
+# ----------------------------------------------------------------------------- review round 2b
+def _hand_unit(root: Path, name: str, text: str) -> Path:
+    d = root / "etc/systemd/system"
+    d.mkdir(parents=True, exist_ok=True)
+    for x in (d.parent, d):
+        os.chmod(x, 0o755)
+    (d / name).write_text(text)
+    return d
+
+
+@pytest.mark.parametrize("kw", [
+    {"data_dir": Path("/srv/bb")},                 # holds stack a's chroot base
+    {"data_dir": Path("/srv/bb/jails-a/x")},       # inside it
+    {"data_dir": Path("/opt/bb"), "python": "/opt/bb/venv/bin/python3"},
+])
+def test_data_dir_never_holds_what_root_trusts(tmp_path: Path, kw: "dict[str, object]") -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, stack="a", data_dir=Path("/srv/a-data"),
+                    chroot_base=Path("/srv/bb/jails-a"))[0] == 0
+    py = tmp_path / "opt/bb/venv/bin/python3"
+    py.parent.mkdir(parents=True)
+    py.write_text("")
+    os.chmod(py, 0o755)
+    rc, out = _install(sysm, stack="b", **kw)
+    assert rc in (1, 2) and ("overlaps" in out or "contain" in out), out
+
+
+def test_a_just_started_helper_is_given_time_to_bind(tmp_path: Path) -> None:
+    class Slow(FakeSystem):
+        tries = 0
+
+        def hello(self, uid: int, gid: int, socket_path: str) -> "dict[str, object]":
+            self.tries += 1
+            if self.tries < 3:
+                raise ji.InstallError("hello as uid 1 failed: JailError: unreachable: refused")
+            return super().hello(uid, gid, socket_path)
+
+    sysm = Slow(tmp_path)
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    assert sysm.tries == 3
+
+
+def test_stale_socket_is_removed_before_a_start(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    sock_dir = tmp_path / "run/blastbox-fc-jail-engines"
+    sock_dir.mkdir(parents=True)
+    (sock_dir / "helper.sock").write_text("")      # left by a dead helper
+    sysm.is_socket = lambda path: path.exists()     # type: ignore[method-assign]
+    rc, out = _install(sysm)
+    assert "stale socket" in out
+    assert rc == 1                                  # nothing re-created it in the fake
+
+
+def test_rerun_keeps_recorded_settings(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, memory_max="8G", max_jails=64, apparmor="auto")[0] == 0
+    sysm.active_units.clear()
+    rc, out = _install(sysm, firecracker=None, jailer=None)
+    assert rc == 0, out
+    unit = _unit(tmp_path)
+    args = _exec_start(unit)
+    assert "MemoryMax=8G" in unit and args[args.index("--max-jails") + 1] == "64"
+    assert args[args.index("--apparmor") + 1] == "auto"
+    assert "kept from the install record" in out
+    rc, out = _install(sysm, memory_max="16G", restart=True)
+    assert rc == 0 and "MemoryMax=16G" in _unit(tmp_path) and "8G -> 16G" in out
+
+
+def test_mode_fix_is_applied_even_under_a_running_unit(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    jailer = tmp_path / "usr/local/libexec/blastbox-jail/engines/jailer"
+    os.chmod(jailer, 0o777)
+    sysm.cmds.clear()
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    assert stat.S_IMODE(jailer.stat().st_mode) == 0o755
+    assert not any(c[:2] in (["systemctl", "stop"], ["systemctl", "start"]) for c in sysm.cmds)
+
+
+def test_drop_in_override_of_a_hand_built_unit_is_honoured(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    d = _hand_unit(tmp_path, "blastbox-fc-jail-helper.service",
+                   "[Service]\nExecStart=/usr/bin/python3 -I /x/fc_jail_helper.py --allow-uid 1\n")
+    dd = d / "blastbox-fc-jail-helper.service.d"
+    dd.mkdir()
+    (dd / "override.conf").write_text(
+        "[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I /x/fc_jail_helper.py \\\n"
+        "# a comment inside the continuation\n"
+        "    --chroot-base /data/fcjail --uid-min 300000 --uid-max 300999\n")
+    rc, out = _install(sysm, chroot_base=Path("/data/fcjail"))
+    assert rc == 1 and "already uses" in out
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    args = _exec_start(_unit(tmp_path))
+    assert args[args.index("--uid-min") + 1] == "200000"   # the reset dropped the default
+
+
+def test_unreadable_unit_values_fail_closed(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _hand_unit(tmp_path, "x.service",
+               "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --uid-min ${LO} --uid-max 9\n")
+    rc, out = _install(sysm)
+    assert rc == 1 and "cannot read --uid-min" in out
+
+
+def test_python_chain_is_judged_where_dotdot_really_lands(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "home/coz/sub").mkdir(parents=True)
+    (tmp_path / "home/coz/evil").mkdir()
+    for d in ("home", "home/coz", "home/coz/sub", "home/coz/evil"):
+        os.chmod(tmp_path / d, 0o755)
+    sysm.chowns[str(tmp_path / "home/coz")] = (1000, 1000)
+    (tmp_path / "home/coz/evil/python3").write_text("")
+    os.chmod(tmp_path / "home/coz/evil/python3", 0o755)
+    (tmp_path / "opt/link").symlink_to("../home/coz/sub")
+    (tmp_path / "usr/local/bin").mkdir(parents=True)
+    for d in ("usr/local", "usr/local/bin"):
+        os.chmod(tmp_path / d, 0o755)
+    (tmp_path / "usr/local/bin/python3").symlink_to("../../../opt/link/../evil/python3")
+    rc, out = _install(sysm, python="/usr/local/bin/python3")
+    assert rc == 1 and "--python" in out
+
+
+def test_group_writable_libexec_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "usr/local/libexec").mkdir(parents=True)
+    os.chmod(tmp_path / "usr/local", 0o755)
+    os.chmod(tmp_path / "usr/local/libexec", 0o2775)
+    rc, out = _install(sysm)
+    assert rc == 1 and "/usr/local/libexec" in out
+
+
+def test_install_holds_the_lock(tmp_path: Path) -> None:
+    import contextlib as cl
+
+    taken: "list[Path]" = []
+
+    class Locked(FakeSystem):
+        @cl.contextmanager
+        def lock(self, path: Path):  # type: ignore[no-untyped-def]
+            taken.append(path)
+            yield
+
+    assert _install(Locked(tmp_path))[0] == 0
+    assert taken == [tmp_path / "etc/blastbox/jail-helpers/.lock"]
+
+
+def test_rerun_with_another_chroot_base_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    rc, out = _install(sysm, chroot_base=Path("/srv/elsewhere"))
+    assert rc == 1 and "chroot_base" in out
+
+
+def test_no_op_rerun_keeps_ownership_of_the_reservation(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    assert _install(sysm)[0] == 0
+    m = json.loads((tmp_path / "etc/blastbox/jail-helpers/engines.json").read_text())
+    assert m["subids_added"] is True
+    assert ji.uninstall("engines", sysm, io.StringIO()) == 0
+    assert "blastbox:" not in (tmp_path / "etc/subuid").read_text()
+
+
+def test_unsafe_unit_dir_is_refused_before_anything_is_written(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    d = tmp_path / "etc/systemd/system"
+    d.mkdir(parents=True)
+    os.chmod(d.parent, 0o755)
+    os.chmod(d, 0o777)
+    rc, out = _install(sysm)
+    assert rc == 1
+    assert not (tmp_path / "etc/sysusers.d/blastbox.conf").exists()
+    assert not (tmp_path / "etc/blastbox/jail-helpers/engines.json").exists()
+
+
+def test_blastbox_uid_inside_the_jail_range_is_refused(tmp_path: Path) -> None:
+    class Odd(FakeSystem):
+        def user(self, name: str) -> "tuple[int, int] | None":
+            return (200500, 200500) if self.user_exists else None
+
+    rc, out = _install(Odd(tmp_path))
+    assert rc == 1 and "inside the jail range" in out
+
+
+def test_socket_dir_of_another_helper_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _hand_unit(tmp_path, "y.service",
+               "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --chroot-base /srv/y "
+               "--socket /run/blastbox-fc-jail-engines/helper.sock --uid-min 500000 "
+               "--uid-max 500999\n")
+    rc, out = _install(sysm)
+    assert rc == 1 and "socket directory" in out
