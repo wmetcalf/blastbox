@@ -139,9 +139,12 @@ class System:
             code = 0
             try:
                 os.close(rfd)
-                os.setgroups([])
-                os.setgid(gid)
-                os.setuid(uid)
+                if os.geteuid() == 0:
+                    os.setgroups([])
+                    os.setgid(gid)
+                    os.setuid(uid)
+                elif (os.getuid(), os.getgid()) != (uid, gid):
+                    raise PermissionError("only root can probe as another user")
                 reply = JailClient(socket_path, timeout_s=15.0).hello()
                 msg = {"ok": True, "reply": reply}
             except BaseException as exc:  # noqa: BLE001 - report anything to the parent

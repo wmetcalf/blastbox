@@ -9,6 +9,7 @@ import os
 import shlex
 import stat
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -431,3 +432,48 @@ def test_templates_ship_in_the_wheel() -> None:
     root = Path(ji.__file__).parent.parent.parent.parent
     pyproject = (root / "pyproject.toml").read_text()
     assert "host/templates/jail-helper/*" in pyproject
+
+
+# ----------------------------------------------------------------------------- the real probe
+def _serve_once(path: str, reply: "dict[str, object] | None") -> "threading.Thread":
+    import socket as _s
+
+    from blastbox.host.runtime.fc_jail_helper import decode, encode
+
+    srv = _s.socket(_s.AF_UNIX, _s.SOCK_SEQPACKET)
+    srv.bind(path)
+    srv.listen(1)
+
+    def run() -> None:
+        conn, _ = srv.accept()
+        with conn:
+            req = decode(conn.recv(1 << 16))
+            assert req["op"] == "hello"
+            if reply is not None:
+                conn.send(encode(reply))
+        srv.close()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+@pytest.mark.filterwarnings("ignore:This process.*is multi-threaded")
+def test_real_hello_probe_talks_the_helper_protocol(tmp_path: Path) -> None:
+    from blastbox.host.runtime.fc_jail_helper import PROTOCOL_VERSION, READY_PORT
+
+    sock = str(tmp_path / "h.sock")
+    t = _serve_once(sock, {"ok": True, "protocol": PROTOCOL_VERSION, "ready_port": READY_PORT,
+                           "firecracker": "1.17.0", "apparmor": True})
+    reply = ji.System().hello(os.getuid(), os.getgid(), sock)
+    t.join(5)
+    assert reply["firecracker"] == "1.17.0" and reply["apparmor"] is True
+
+
+@pytest.mark.filterwarnings("ignore:This process.*is multi-threaded")
+def test_real_hello_probe_reports_a_refusal(tmp_path: Path) -> None:
+    sock = str(tmp_path / "h.sock")
+    t = _serve_once(sock, None)                    # closes unanswered, like a uid it refuses
+    with pytest.raises(ji.InstallError, match="hello as uid"):
+        ji.System().hello(os.getuid(), os.getgid(), sock)
+    t.join(5)
