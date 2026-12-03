@@ -1042,6 +1042,10 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
                            f"`{uninstall_cmd}` first")
     if opts.max_jails is not None and not 1 <= opts.max_jails <= size:
         raise InstallError(f"--max-jails must be 1..{size} (one jail uid per live microVM)")
+    if not prev and (sysm.p(lay.unit).exists() or sysm.p(lay.unit).is_symlink()):
+        raise InstallError(f"{lay.unit} exists but no install record owns it (a hand-built "
+                           f"helper?). Remove it by hand, or pick another --stack; this "
+                           "installer does not overwrite a unit it did not write")
     units = _helper_units(sysm, lay.unit_name)
     def overlaps(a: str, b: str) -> bool:
         """Containment either way, judged as spelled AND as resolved (root-owned links such as
@@ -1355,6 +1359,16 @@ def uninstall(stack: str, sysm: System, out: TextIO, *, dry_run: bool = False) -
     if not _STACK_RE.fullmatch(stack):
         print(f"error: --stack {stack!r}: use 1-31 of [a-z0-9-]", file=out)
         return 2
+    lock = sysm.p("/etc/blastbox/jail-helpers/.lock")
+    if dry_run or not lock.parent.is_dir() or not sysm.is_root():
+        return _uninstall(stack, sysm, out, dry_run)
+    # the record is read UNDER the lock: an install racing this must not leave us acting on a
+    # stale copy of it
+    with sysm.lock(lock):
+        return _uninstall(stack, sysm, out, dry_run)
+
+
+def _uninstall(stack: str, sysm: System, out: TextIO, dry_run: bool) -> int:
     rec = f"/etc/blastbox/jail-helpers/{stack}.json"
     try:
         m = json.loads(sysm.p(rec).read_text())
@@ -1405,11 +1419,7 @@ def uninstall(stack: str, sysm: System, out: TextIO, *, dry_run: bool = False) -
                 raise InstallError(f"cannot remove {path}: {exc}") from exc
 
     try:
-        with contextlib.ExitStack() as stack_ctx:
-            lockdir = sysm.p("/etc/blastbox/jail-helpers")
-            if not dry_run:
-                stack_ctx.enter_context(sysm.lock(lockdir / ".lock"))
-            _uninstall_steps(m, rec, cb, sysm, r, remove, dry_run, stack)
+        _uninstall_steps(m, rec, cb, sysm, r, remove, dry_run, stack)
     except InstallError as exc:
         print(f"error: {exc}", file=out)
         return 1

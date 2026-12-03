@@ -1171,3 +1171,41 @@ def test_data_dir_over_another_helpers_tools_is_refused(tmp_path: Path) -> None:
                "--setpriv /opt/fcj-tools/setpriv --uid-min 300000 --uid-max 300999\n")
     rc, out = _install(sysm, data_dir=Path("/opt/fcj-tools"))
     assert rc == 1 and "overlaps" in out
+
+
+# ----------------------------------------------------------------------------- review round 5
+def test_an_unmanaged_unit_of_the_same_name_is_not_overwritten(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path, active=True)
+    d = _hand_unit(tmp_path, "blastbox-fc-jail-helper-engines.service",
+                   "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --chroot-base /srv/h\n")
+    rc, out = _install(sysm)
+    assert rc == 1 and "no install record owns it" in out
+    assert "/srv/h" in (d / "blastbox-fc-jail-helper-engines.service").read_text()
+
+
+def test_uninstall_reads_the_record_under_the_lock(tmp_path: Path) -> None:
+    import contextlib as cl
+
+    events: "list[str]" = []
+
+    class Locked(FakeSystem):
+        @cl.contextmanager
+        def lock(self, path: Path):  # type: ignore[no-untyped-def]
+            events.append("lock")
+            yield
+            events.append("unlock")
+
+    sysm = Locked(tmp_path)
+    assert _install(sysm)[0] == 0
+    events.clear()
+    real_read = Path.read_text
+
+    def spy(self: Path, *a: object, **k: object) -> str:
+        if self.name == "engines.json":
+            events.append("read")
+        return real_read(self, *a, **k)  # type: ignore[arg-type]
+
+    import unittest.mock as um
+    with um.patch.object(Path, "read_text", spy):
+        assert ji.uninstall("engines", sysm, io.StringIO()) == 0
+    assert events[:2] == ["lock", "read"]
