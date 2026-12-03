@@ -320,14 +320,18 @@ nothing, without root), then checks the helper answers as the dispatcher's user.
   with root's group the dispatcher cannot connect), with `--apparmor require` (per-jail profiles;
   `--apparmor auto` where the kernel has none);
 - makes the chroot base `/srv/blastbox-fc-jail-<stack>` (root 0700; `--chroot-tmpfs SIZE` adds a
-  tmpfs mount unit for it), chowns `--data-dir` to `blastbox` and writes
-  `<data-dir>/blastbox-jail.env` (`BLASTBOX_UID`, `BLASTBOX_GID`, `BLASTBOX_FC_JAIL_SOCKET`) for
+  tmpfs mount unit for it), chowns `--data-dir` to `blastbox` and writes the root-owned
+  `/etc/blastbox/jail-helpers/<stack>.env` (`BLASTBOX_UID`, `BLASTBOX_GID`, `BLASTBOX_FC_JAIL_SOCKET`) for
   compose: `user: "${BLASTBOX_UID}:${BLASTBOX_GID}"` and a bind of `/run/blastbox-fc-jail-<stack>`;
 - records all of it in `/etc/blastbox/jail-helpers/<stack>.json`, starts the unit and validates
   it: active, socket listening, `hello` answered as `blastbox` (firecracker version, AppArmor).
 
-A re-run that changes the helper or a binary under a RUNNING unit stages the files but does not
-restart it -- that kills every microVM of the stack -- unless you pass `--restart`.
+A re-run that would change the helper, a binary or the unit under a RUNNING unit only shows the
+change ("held") and applies nothing -- the running helper execs its binaries on every spawn, and
+restarting it kills every microVM of the stack -- unless you pass `--restart`. The chroot base,
+data directory, tmpfs size and jail range size are fixed once installed (uninstall, then install).
+The jail range also skips any uid/gid an account source (files, LDAP, SSSD) knows, and every
+other helper unit's range -- including the helper's default 200000-200999 for units that omit it.
 `sudo blastbox uninstall-jail-helper --stack <stack> [--dry-run]` removes what it installed
 (it keeps the `blastbox` user and the data directory).
 

@@ -30,6 +30,8 @@ class FakeSystem(ji.System):
         self.active_units: "set[str]" = {"blastbox-fc-jail-helper-engines.service"} if active else set()
         self.hellos: "list[tuple[int, int, str]]" = []
         self.chowns: "dict[str, tuple[int, int]]" = {}
+        self.taken_ids: "set[int]" = set()
+        self.fail_usermod = False
         for d in ("etc", "sys/fs/cgroup", "sys/module/apparmor/parameters", "dev", "proc",
                   "usr/bin", "usr/sbin", "sbin", "srv", "opt"):
             (root / d).mkdir(parents=True, exist_ok=True)
@@ -59,6 +61,9 @@ class FakeSystem(ji.System):
     def chown(self, path: Path, uid: int, gid: int) -> None:
         self.chowns[str(path)] = (uid, gid)
 
+    def id_taken(self, n: int) -> bool:
+        return n in self.taken_ids
+
     def user(self, name: str) -> "tuple[int, int] | None":
         return (UID, GID) if self.user_exists and name == "blastbox" else None
 
@@ -72,6 +77,8 @@ class FakeSystem(ji.System):
             out = "3.12\n"
         elif argv[0] == "systemd-sysusers":
             self.user_exists = True
+        elif argv[0] == "usermod" and self.fail_usermod:
+            rc = 1
         elif argv[0] == "usermod":
             for f, flag in (("etc/subuid", "subuids"), ("etc/subgid", "subgids")):
                 path = self.root / f
@@ -94,7 +101,7 @@ class FakeSystem(ji.System):
             os.chmod(sock_dir, 0o750)
         elif argv[:2] == ["systemctl", "disable"]:
             self.active_units -= set(argv[3:])
-        if check and rc not in (0, 3):
+        if check and rc != 0 and argv[:2] != ["systemctl", "is-active"]:
             raise subprocess.CalledProcessError(rc, argv)
         return subprocess.CompletedProcess(argv, rc, out, "")
 
@@ -147,7 +154,7 @@ def test_dry_run_shows_every_file_and_command_and_changes_nothing(tmp_path: Path
                  "/usr/local/libexec/blastbox-jail/engines/firecracker",
                  "/usr/local/libexec/blastbox-jail/engines/jailer",
                  "/srv/blastbox-fc-jail-engines",
-                 "/srv/engines-data/blastbox-jail.env",
+                 "/etc/blastbox/jail-helpers/engines.env",
                  "/etc/blastbox/jail-helpers/engines.json"):
         assert path in out, path
     for cmd in ("systemd-sysusers /etc/sysusers.d/blastbox.conf",
@@ -206,7 +213,7 @@ def test_install_writes_unit_resolved_to_this_hosts_numbers(tmp_path: Path) -> N
     assert stat.S_IMODE((lib / "fc_jail_helper.py").stat().st_mode) == 0o644
     assert stat.S_IMODE((tmp_path / "srv/blastbox-fc-jail-engines").stat().st_mode) == 0o700
 
-    env = (tmp_path / "srv/engines-data/blastbox-jail.env").read_text()
+    env = (tmp_path / "etc/blastbox/jail-helpers/engines.env").read_text()
     assert f"BLASTBOX_UID={UID}\n" in env and f"BLASTBOX_GID={GID}\n" in env
     assert "BLASTBOX_FC_JAIL_SOCKET=/run/blastbox-fc-jail-engines/helper.sock\n" in env
     assert sysm.chowns[str(tmp_path / "srv/engines-data")] == (UID, GID)
@@ -239,21 +246,29 @@ def test_second_run_is_a_no_op(tmp_path: Path) -> None:
     assert "200000-200999" in out
 
 
-def test_changed_helper_on_a_running_unit_is_not_restarted_without_consent(tmp_path: Path) -> None:
+def test_changes_under_a_running_unit_are_held_until_restart(tmp_path: Path) -> None:
     sysm = FakeSystem(tmp_path)
     assert _install(sysm)[0] == 0
+    fc = tmp_path / "usr/local/libexec/blastbox-jail/engines/firecracker"
     newer = tmp_path / "opt/firecracker-new"
     newer.write_bytes(b"FC-BINARY-2")
     sysm.cmds.clear()
     rc, out = _install(sysm, firecracker=newer)
     assert rc == 0, out
-    assert not any(c[:2] == ["systemctl", "restart"] for c in sysm.cmds)
-    assert "--restart" in out and "kills every" in out
+    # the running helper execs this copy on every spawn: it must not change under it
+    assert fc.read_bytes() == b"FC-BINARY"
+    assert "held" in out and "--restart" in out and "kills every" in out
+    assert not any(c[:2] in (["systemctl", "restart"], ["systemctl", "daemon-reload"])
+                   for c in sysm.cmds)
     sysm.cmds.clear()
-    newer.write_bytes(b"FC-BINARY-3")
-    rc, out = _install(sysm, firecracker=newer, restart=True)
+    rc, out = _install(sysm, firecracker=newer, restart=True)   # the SAME change, now applied
     assert rc == 0, out
+    assert fc.read_bytes() == b"FC-BINARY-2"
+    assert ["systemctl", "daemon-reload"] in sysm.cmds
     assert ["systemctl", "restart", "blastbox-fc-jail-helper-engines.service"] in sysm.cmds
+    sysm.cmds.clear()
+    rc, out = _install(sysm, firecracker=newer, restart=True)   # nothing left to apply
+    assert rc == 0 and not any(c[:2] == ["systemctl", "restart"] for c in sysm.cmds)
 
 
 def test_jail_range_avoids_subuid_ranges_and_hand_built_helpers(tmp_path: Path) -> None:
@@ -262,8 +277,11 @@ def test_jail_range_avoids_subuid_ranges_and_hand_built_helpers(tmp_path: Path) 
                                          "mail:200000:1000\n")
     unit_dir = tmp_path / "etc/systemd/system"
     unit_dir.mkdir(parents=True)
+    os.chmod(unit_dir.parent, 0o755)
+    os.chmod(unit_dir, 0o755)
     (unit_dir / "blastbox-fc-jail-helper-old.service").write_text(
-        "ExecStart=/usr/bin/python3 helper.py --uid-min 201000 --uid-max 202999\n")
+        "ExecStart=/usr/bin/python3 fc_jail_helper.py --uid-min 201000 --uid-max 202999 "
+        "--chroot-base /srv/old\n")
     rc, out = _install(sysm)
     assert rc == 0, out
     argv = _exec_start(_unit(tmp_path))
@@ -400,7 +418,7 @@ def test_uninstall_removes_what_install_made_and_keeps_the_data(tmp_path: Path) 
     assert not (tmp_path / "etc/systemd/system/srv-blastbox\\x2dfc\\x2djail\\x2dengines.mount").exists()
     assert not (tmp_path / "usr/local/libexec/blastbox-jail/engines").exists()
     assert not (tmp_path / "srv/blastbox-fc-jail-engines").exists()
-    assert not (tmp_path / "srv/engines-data/blastbox-jail.env").exists()
+    assert not (tmp_path / "etc/blastbox/jail-helpers/engines.env").exists()
     assert not (tmp_path / "etc/blastbox/jail-helpers/engines.json").exists()
     assert (tmp_path / "srv/engines-data/keep.txt").exists()
     assert ["usermod", "--del-subuids", "200000-200999", "--del-subgids", "200000-200999",
@@ -477,3 +495,125 @@ def test_real_hello_probe_reports_a_refusal(tmp_path: Path) -> None:
     with pytest.raises(ji.InstallError, match="hello as uid"):
         ji.System().hello(os.getuid(), os.getgid(), sock)
     t.join(5)
+
+
+# ----------------------------------------------------------------------------- review round 1
+def test_hand_built_unit_without_range_flags_reserves_the_helper_default(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    unit_dir = tmp_path / "etc/systemd/system"
+    unit_dir.mkdir(parents=True)
+    os.chmod(unit_dir.parent, 0o755)
+    os.chmod(unit_dir, 0o755)
+    (unit_dir / "my-jailer.service").write_text(
+        "[Service]\nExecStart=/usr/bin/python3 -I /opt/fc_jail_helper.py \\\n"
+        "    --socket-group 10001 --allow-uid 10001\n")
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    argv = _exec_start(_unit(tmp_path))
+    assert argv[argv.index("--uid-min") + 1] == "201000"
+
+
+def test_range_skips_uids_an_account_source_knows(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    sysm.taken_ids = {200500, 201999}          # e.g. SSSD/AD users from 200000
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    argv = _exec_start(_unit(tmp_path))
+    assert argv[argv.index("--uid-min") + 1] == "202000"
+
+
+def test_failure_after_the_reservation_is_still_undoable(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    sysm.fail_usermod = True
+    rc, out = _install(sysm)
+    assert rc == 1 and "usermod" in out
+    manifest = json.loads((tmp_path / "etc/blastbox/jail-helpers/engines.json").read_text())
+    assert manifest["uid_range"] == [200000, 200999] and manifest["subids_added"] is True
+    sysm.fail_usermod = False
+    assert _install(sysm)[0] == 0                       # the re-run completes the same record
+    out2 = io.StringIO()
+    assert ji.uninstall("engines", sysm, out2) == 0, out2.getvalue()
+    assert "blastbox:200000:1000" not in (tmp_path / "etc/subuid").read_text()
+
+
+def test_missing_subuid_files_are_created_for_usermod(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "etc/subuid").unlink()
+    (tmp_path / "etc/subgid").unlink()
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    assert "blastbox:200000:1000" in (tmp_path / "etc/subuid").read_text()
+
+
+def test_apparmor_auto_without_apparmor_needs_no_parser(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path, apparmor=False)
+    (tmp_path / "sbin/apparmor_parser").unlink()
+    rc, out = _install(sysm, apparmor="auto")
+    assert rc == 0, out
+
+
+@pytest.mark.parametrize("kw", [
+    {"data_dir": Path("/srv/blastbox-fc-jail-engines/results")},
+    {"data_dir": Path("/srv/x"), "chroot_base": Path("/srv/x/jails")},
+    {"data_dir": Path("/etc/blastbox/jail-helpers")},
+    {"data_dir": Path("/usr/bin")},
+    {"chroot_base": Path("/etc/ssh")},
+])
+def test_overlapping_or_system_paths_are_refused(tmp_path: Path, kw: "dict[str, object]") -> None:
+    sysm = FakeSystem(tmp_path)
+    rc, out = _install(sysm, **kw)
+    assert rc == 2, out
+    assert not (tmp_path / "etc/systemd/system").exists()
+
+
+def test_rerun_cannot_silently_move_or_resize_the_install(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, chroot_tmpfs="8g")[0] == 0
+    for kw in ({"chroot_tmpfs": "16g"}, {"chroot_tmpfs": None},
+               {"chroot_tmpfs": "8g", "data_dir": Path("/srv/other")},
+               {"chroot_tmpfs": "8g", "jail_uids": 2000},
+               {"chroot_tmpfs": "8g", "max_jails": 3000}):
+        rc, out = _install(sysm, **kw)
+        assert rc == 1 and ("uninstall" in out or "--max-jails" in out), (kw, out)
+    assert _install(sysm, chroot_tmpfs="8g")[0] == 0
+
+
+def test_chroot_base_of_another_helper_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    unit_dir = tmp_path / "etc/systemd/system"
+    unit_dir.mkdir(parents=True)
+    os.chmod(unit_dir.parent, 0o755)
+    os.chmod(unit_dir, 0o755)
+    (unit_dir / "blastbox-fc-jail-helper.service").write_text(
+        "ExecStart=/usr/bin/python3 -I /x/fc_jail_helper.py --allow-uid 10001\n")
+    rc, out = _install(sysm, chroot_base=Path("/srv/blastbox-fc-jail"))
+    assert rc == 1 and "already uses" in out
+
+
+def test_uninstall_keeps_a_chroot_base_it_did_not_create(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    base = tmp_path / "srv/blastbox-fc-jail-engines"
+    base.mkdir(mode=0o700)
+    (base / "theirs").write_text("x")
+    assert _install(sysm)[0] == 0
+    out = io.StringIO()
+    assert ji.uninstall("engines", sysm, out) == 0, out.getvalue()
+    assert (base / "theirs").exists() and "[kept]" in out.getvalue()
+
+
+def test_root_never_writes_into_a_directory_another_user_can_write(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "etc/sysusers.d").mkdir()
+    sysm.chowns[str(tmp_path / "etc/sysusers.d")] = (1000, 1000)
+    rc, out = _install(sysm)
+    assert rc == 1 and "root-owned directory" in out
+
+
+def test_uninstall_refuses_a_record_for_another_stack(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    rec = tmp_path / "etc/blastbox/jail-helpers"
+    (rec / "evil.json").write_text((rec / "engines.json").read_text())
+    out = io.StringIO()
+    assert ji.uninstall("evil", sysm, out) == 1
+    assert _unit(tmp_path)

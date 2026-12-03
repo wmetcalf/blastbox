@@ -16,7 +16,8 @@ runs, so nothing is hidden:
 * ``blastbox-fc-jail-helper-<stack>.service`` whose ``ExecStartPre`` makes the socket directory
   ``root:<blastbox gid> 0750`` -- the CLIENT's group, never root's.
 * the chroot base (root-owned 0700; optionally a tmpfs mount unit), the dispatcher data directory
-  (owned by ``blastbox``) and ``<data-dir>/blastbox-jail.env`` with the values compose needs.
+  (owned by ``blastbox``) and ``/etc/blastbox/jail-helpers/<stack>.env`` (root-owned, never in
+  a directory the dispatcher can write) with the values compose needs.
 * a record of all of it in ``/etc/blastbox/jail-helpers/<stack>.json`` for
   ``uninstall-jail-helper``.
 
@@ -24,19 +25,23 @@ It then validates: the unit is active, the socket is listening in a directory th
 reach, and the helper answers ``hello`` *as the blastbox user* (the uid the dispatcher will use),
 reporting its firecracker version and AppArmor state.
 
-Idempotent: a re-run that changes nothing does nothing (no restart). A re-run that changes the
-helper or a binary under a RUNNING unit stages the files but does not restart it -- a restart kills
-every microVM -- unless ``--restart`` is given. ``--dry-run`` changes nothing and needs no root.
+Idempotent: a re-run that changes nothing does nothing (no restart). A re-run that would change
+the helper, a binary or the unit under a RUNNING unit only shows the change ("held") and applies
+nothing -- the running helper execs its binaries on every spawn, and a restart kills every
+microVM -- unless ``--restart`` is given. ``--dry-run`` changes nothing and needs no root.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
+import grp
 import hashlib
 import json
 import os
 import pwd
 import re
+import select
 import shlex
 import shutil
 import stat
@@ -48,7 +53,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from string import Template
-from typing import Any, TextIO
+from typing import Any, Iterator, TextIO
 
 USER = "blastbox"
 MIN_FC_VERSION = (1, 15, 1)
@@ -59,7 +64,16 @@ _STACK_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 _SAFE_PATH_RE = re.compile(r"/[A-Za-z0-9/_.-]*")
 _MEM_RE = re.compile(r"(\d+[KMGT]?|infinity)")
 _SIZE_RE = re.compile(r"\d+[kmgKMG%]?")
-_UNIT_RANGE_RE = re.compile(r"--uid-min[= ](\d+).*?--uid-max[= ](\d+)", re.S)
+#: where any jail helper unit may live (hand-built ones included)
+_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system",
+              "/lib/systemd/system", "/usr/local/lib/systemd/system")
+#: the helper's own defaults, which a unit that omits the flag runs with
+_HELPER_DEFAULTS = {"--uid-min": "200000", "--uid-max": "200999",
+                    "--chroot-base": "/srv/blastbox-fc-jail",
+                    "--socket": "/run/blastbox-fc-jail/helper.sock"}
+#: a data dir or chroot base under one of these is refused outright (root's own trees)
+_SYSTEM_PREFIXES = ("/etc", "/usr", "/boot", "/proc", "/sys", "/dev", "/run", "/bin", "/sbin",
+                    "/lib", "/lib32", "/lib64", "/libx32", "/root", "/var/lib/systemd")
 _SYSTEM_DIRS = frozenset({
     "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/media", "/mnt",
     "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/usr/local",
@@ -127,6 +141,29 @@ class System:
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
 
+    def id_taken(self, n: int) -> bool:
+        """Is ``n`` a uid or gid any account source (files, LDAP, SSSD...) knows?"""
+        try:
+            pwd.getpwuid(n)
+            return True
+        except KeyError:
+            pass
+        try:
+            grp.getgrgid(n)
+            return True
+        except KeyError:
+            return False
+
+    @contextlib.contextmanager
+    def lock(self, path: Path) -> Iterator[None]:
+        """Serialize installers: range selection + usermod must not interleave."""
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def hello(self, uid: int, gid: int, socket_path: str) -> "dict[str, Any]":
         """Ask the helper ``hello`` as ``uid:gid`` -- the identity the dispatcher will use, which
         the helper authenticates by SO_PEERCRED. A forked child drops to it (the code it needs is
@@ -155,10 +192,22 @@ class System:
             finally:
                 os._exit(code)
         os.close(wfd)
-        chunks = []
-        with os.fdopen(rfd, "rb") as f:
-            chunks.append(f.read(1 << 17))
-        os.waitpid(pid, 0)
+        chunks: "list[bytes]" = []
+        deadline = time.monotonic() + 90.0
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([rfd], [], [], left)[0]:
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, 9)
+                    raise InstallError(f"hello as uid {uid}: no answer within 90 s")
+                chunk = os.read(rfd, 1 << 16)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(rfd)
+            os.waitpid(pid, 0)
         try:
             msg = json.loads(b"".join(chunks) or b"{}")
         except ValueError as exc:
@@ -182,7 +231,7 @@ class InstallOptions:
     apparmor: str = "require"
     memory_max: "str | None" = None
     max_jails: "int | None" = None
-    jail_uids: int = 1000
+    jail_uids: "int | None" = None
     uplinks: "list[str]" = field(default_factory=list)
     restart: bool = False
     dry_run: bool = False
@@ -217,7 +266,7 @@ class Layout:
             socket_dir=sock_dir, socket=f"{sock_dir}/helper.sock", chroot_base=base,
             mount_name=mount_name,
             mount_unit=f"/etc/systemd/system/{mount_name}" if mount_name else None,
-            data_dir=data_dir, env_file=f"{data_dir.rstrip('/')}/blastbox-jail.env",
+            data_dir=data_dir, env_file=f"/etc/blastbox/jail-helpers/{stack}.env",
             manifest=f"/etc/blastbox/jail-helpers/{stack}.json",
         )
 
@@ -238,6 +287,11 @@ def systemd_escape_path(path: str) -> str:
     return "".join(out)
 
 
+def _under(path: str, roots: "tuple[str, ...]") -> bool:
+    """``path`` equals or lies below one of ``roots``."""
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
 def _template(name: str) -> Template:
     text = resources.files("blastbox.host").joinpath("templates", "jail-helper", name).read_text()
     return Template(text)
@@ -251,24 +305,25 @@ def _validate(opts: InstallOptions, sysm: System) -> None:
             _SAFE_PATH_RE.fullmatch(data):
         raise UsageError(f"--data-dir {data!r}: must be a normalized absolute path of "
                          "[A-Za-z0-9/_.-]")
-    if data in _SYSTEM_DIRS or data in sysm.home_dirs():
+    if data in _SYSTEM_DIRS or _under(data, _SYSTEM_PREFIXES) or data in sysm.home_dirs():
         raise UsageError(f"--data-dir {data}: refusing a system or home directory; give the "
                          "stack its own directory (it is chowned to the blastbox user)")
-    if opts.chroot_base is not None:
-        cb = str(opts.chroot_base)
-        if not _SAFE_PATH_RE.fullmatch(cb) or os.path.normpath(cb) != cb or cb in _SYSTEM_DIRS:
-            raise UsageError(f"--chroot-base {cb!r}: must be a normalized absolute path of "
-                             "[A-Za-z0-9/_.-], not a system directory")
+    cb = str(opts.chroot_base or f"/srv/blastbox-fc-jail-{opts.stack}")
+    if not _SAFE_PATH_RE.fullmatch(cb) or os.path.normpath(cb) != cb or cb in _SYSTEM_DIRS or \
+            _under(cb, _SYSTEM_PREFIXES):
+        raise UsageError(f"--chroot-base {cb!r}: must be a normalized absolute path of "
+                         "[A-Za-z0-9/_.-], not a system directory")
+    if _under(data, (cb,)) or _under(cb, (data,)):
+        raise UsageError(f"--data-dir {data} and --chroot-base {cb} must not contain each other "
+                         "(the chroot base is the helper's, and uninstall removes it)")
     if opts.chroot_tmpfs is not None and not _SIZE_RE.fullmatch(opts.chroot_tmpfs):
         raise UsageError(f"--chroot-tmpfs {opts.chroot_tmpfs!r}: a tmpfs size such as 40g")
     if opts.memory_max is not None and not _MEM_RE.fullmatch(opts.memory_max):
         raise UsageError(f"--memory-max {opts.memory_max!r}: a systemd size such as 48G")
     if opts.apparmor not in ("require", "auto", "off"):
         raise UsageError("--apparmor must be require, auto or off")
-    if not 16 <= opts.jail_uids <= 65536:
+    if opts.jail_uids is not None and not 16 <= opts.jail_uids <= 65536:
         raise UsageError("--jail-uids must be 16..65536")
-    if opts.max_jails is not None and not 1 <= opts.max_jails <= opts.jail_uids:
-        raise UsageError("--max-jails must be 1..--jail-uids (one uid per live microVM)")
     if not opts.python.startswith("/"):
         raise UsageError("--python must be an absolute path")
     from blastbox.host.runtime.fc_jail_helper import parse_uplink
@@ -309,40 +364,77 @@ def _manifests(sysm: System) -> "dict[str, dict[str, Any]]":
     return found
 
 
-def _unit_ranges(sysm: System, skip: str) -> "list[tuple[int, int]]":
-    """Jail ranges of every other blastbox jail helper unit, installed by us or by hand."""
-    out = []
-    d = sysm.p("/etc/systemd/system")
-    if d.is_dir():
-        for f in sorted(d.glob("blastbox-fc-jail-helper*.service")):
+def _helper_units(sysm: System, skip: str) -> "list[dict[str, str]]":
+    """Every OTHER jail helper's settings, from any unit file that runs fc_jail_helper.py --
+    installed by us or by hand, under any name. A flag the unit omits takes the helper's
+    default (a hand-built unit without --uid-min runs on 200000-200999)."""
+    found = []
+    for d in _UNIT_DIRS:
+        root = sysm.p(d)
+        if not root.is_dir():
+            continue
+        for f in sorted(root.glob("*.service")):
             if f.name == skip:
                 continue
-            with contextlib.suppress(OSError):
-                text = f.read_text().replace("\\\n", " ")
-                for m in _UNIT_RANGE_RE.finditer(text):
-                    out.append((int(m.group(1)), int(m.group(2))))
+            try:
+                text = f.read_text(errors="replace")
+            except OSError:
+                continue
+            if "fc_jail_helper" not in text:
+                continue
+            for line in text.replace("\\\n", " ").splitlines():
+                line = line.strip()
+                if not line.startswith("ExecStart=") or "fc_jail_helper" not in line:
+                    continue
+                try:
+                    toks = shlex.split(line[len("ExecStart="):])
+                except ValueError:
+                    toks = line.split()
+                vals = dict(_HELPER_DEFAULTS)
+                for i, tok in enumerate(toks):
+                    key, eq, val = tok.partition("=")
+                    if key in vals:
+                        if eq:
+                            vals[key] = val
+                        elif i + 1 < len(toks):
+                            vals[key] = toks[i + 1]
+                vals["unit"] = str(f)
+                found.append(vals)
+    return found
+
+
+def _unit_ranges(units: "list[dict[str, str]]") -> "list[tuple[int, int]]":
+    out = []
+    for u in units:
+        with contextlib.suppress(ValueError):
+            out.append((int(u["--uid-min"]), int(u["--uid-max"])))
     return out
 
 
-def _pick_range(sysm: System, lay: Layout, size: int) -> "tuple[int, int, bool]":
+def _pick_range(sysm: System, lay: Layout, size: int, units: "list[dict[str, str]]",
+                prev: "dict[str, Any]") -> "tuple[int, int, bool]":
     """(lo, hi, already_reserved) for this stack's jails."""
-    manifests = _manifests(sysm)
-    mine = manifests.get(lay.stack)
-    if mine and isinstance(mine.get("uid_range"), list) and len(mine["uid_range"]) == 2:
-        lo, hi = (int(x) for x in mine["uid_range"])
+    if isinstance(prev.get("uid_range"), list) and len(prev["uid_range"]) == 2:
+        lo, hi = (int(x) for x in prev["uid_range"])
         return lo, hi, True
+    manifests = _manifests(sysm)
     subuid = _read_ranges(sysm.p("/etc/subuid"))
     subgid = _read_ranges(sysm.p("/etc/subgid"))
     claimed = {tuple(m["uid_range"]) for s, m in manifests.items()
                if s != lay.stack and isinstance(m.get("uid_range"), list)}
-    unit_ranges = _unit_ranges(sysm, lay.unit_name)
+    unit_ranges = _unit_ranges(units)
+
+    def free_of_accounts(lo: int, hi: int) -> bool:
+        return not any(sysm.id_taken(n) for n in range(lo, hi + 1))
+
     # An unclaimed blastbox entry present in BOTH files (a reservation made by hand, or left by a
     # record that was lost) is reused rather than reserving a second one.
     gid_entries = {(lo, hi) for name, lo, hi in subgid if name == USER}
     for name, lo, hi in subuid:
         if name == USER and (lo, hi) in gid_entries and (lo, hi) not in claimed and \
-                hi - lo + 1 >= size and not any(lo <= b and a <= hi for a, b in unit_ranges):
-            return lo, lo + size - 1, True
+                hi - lo + 1 == size and not any(lo <= b and a <= hi for a, b in unit_ranges) \
+                and free_of_accounts(lo, hi):
+            return lo, hi, True
     taken = [(lo, hi) for _, lo, hi in subuid + subgid] + unit_ranges + \
         [(int(a), int(b)) for a, b in claimed]
     lo = RANGE_FLOOR
@@ -350,7 +442,9 @@ def _pick_range(sysm: System, lay: Layout, size: int) -> "tuple[int, int, bool]"
         hi = lo + size - 1
         clash = [b for a, b in taken if a <= hi and lo <= b]
         if not clash:
-            return lo, hi, False
+            if free_of_accounts(lo, hi):
+                return lo, hi, False
+            clash = [hi]            # an account (LDAP/SSSD/local) lives in this block: skip it
         lo = -(-(max(clash) + 1) // RANGE_ALIGN) * RANGE_ALIGN
     raise InstallError("no free uid range for the jails")  # pragma: no cover
 
@@ -389,7 +483,9 @@ class _Run:
             return "create"
         st = os.lstat(path)
         if data is not None:
-            if not stat.S_ISREG(st.st_mode) or path.read_bytes() != data:
+            if not stat.S_ISREG(st.st_mode):
+                raise InstallError(f"{path}: exists and is not a regular file")
+            if path.read_bytes() != data:
                 return "update"
         elif not stat.S_ISDIR(st.st_mode):
             raise InstallError(f"{path}: exists and is not a directory")
@@ -397,46 +493,68 @@ class _Run:
             return "fix"
         return "unchanged"
 
+    def _mkparents(self, dst: str) -> None:
+        for parent in reversed(Path(dst).parents):
+            rp = self.sysm.p(parent)
+            if not rp.exists():
+                rp.mkdir(mode=0o755)
+
+    def _root_parent(self, dst: str) -> None:
+        """Root writes a file only into a directory no one else can write: otherwise the owner
+        could swap the temp file or the name for a symlink under us."""
+        parent = self.sysm.p(Path(dst).parent)
+        if parent.exists():
+            st = os.lstat(parent)
+            if not stat.S_ISDIR(st.st_mode) or self.sysm.owner(parent)[0] != 0 or \
+                    stat.S_IMODE(st.st_mode) & 0o022:
+                raise InstallError(f"{Path(dst).parent}: must be a root-owned directory that "
+                                   "is not group/other-writable before root writes into it")
+
     def ensure_dir(self, dst: str, *, mode: int, uid: int = 0, gid: int = 0,
-                   keep_mode: bool = False, label: str = "") -> str:
+                   keep_mode: bool = False, label: str = "", hold: bool = False) -> str:
         real = self.sysm.p(dst)
-        if keep_mode and real.is_dir():
+        if keep_mode and real.is_dir() and not real.is_symlink():
             mode = stat.S_IMODE(os.lstat(real).st_mode)
         status = self._status(real, mode=mode, uid=uid, gid=gid)
         self.say(f"  [{status}] dir  {dst}  ({mode:04o} {uid}:{gid}){label}")
-        if status != "unchanged" and not self.dry:
-            for parent in reversed(Path(dst).parents):
-                rp = self.sysm.p(parent)
-                if not rp.exists():
-                    rp.mkdir(mode=0o755)
-            real.mkdir(mode=mode, exist_ok=True)
-            os.chmod(real, mode)
+        if status != "unchanged" and not (self.dry or hold):
+            self._mkparents(dst)
+            with contextlib.suppress(FileExistsError):
+                real.mkdir(mode=0o700)
+            # by descriptor, never following a symlink swapped in at this path
+            fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
             self.sysm.chown(real, uid, gid)
         if status != "unchanged":
             self.changed.add(dst)
         return status
 
     def ensure_file(self, dst: str, data: bytes, *, mode: int = 0o644, uid: int = 0,
-                    gid: int = 0, show: bool = True, source: str = "") -> str:
+                    gid: int = 0, show: bool = True, source: str = "",
+                    hold: bool = False) -> str:
         real = self.sysm.p(dst)
+        self._root_parent(dst)
         status = self._status(real, mode=mode, uid=uid, gid=gid, data=data)
         desc = f"sha256 {hashlib.sha256(data).hexdigest()[:16]}…" + (
             f" from {source}" if source else "")
-        self.say(f"  [{status}] file {dst}  ({mode:04o} {uid}:{gid}"
+        held = hold and status != "unchanged" and not self.dry
+        self.say(f"  [{status}{', held' if held else ''}] file {dst}  ({mode:04o} {uid}:{gid}"
                  + ("" if show else f", {desc}") + ")")
-        if self.dry and show and status != "unchanged":
+        if (self.dry or held) and show and status != "unchanged":
             for line in data.decode().splitlines():
                 self.say(f"      | {line}")
-        if status != "unchanged" and not self.dry:
-            for parent in reversed(Path(dst).parents):
-                rp = self.sysm.p(parent)
-                if not rp.exists():
-                    rp.mkdir(mode=0o755)
+        if status != "unchanged" and not (self.dry or hold):
+            self._mkparents(dst)
             fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.")
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
-                os.chmod(tmp, mode)
+                    f.flush()
+                    os.fchmod(f.fileno(), mode)
+                    os.fsync(f.fileno())
                 self.sysm.chown(Path(tmp), uid, gid)
                 os.replace(tmp, real)
             except BaseException:
@@ -509,8 +627,8 @@ def _preflight(opts: InstallOptions, lay: Layout, sysm: System, r: _Run) -> "dic
     if not sysm.p("/dev/kvm").exists():
         problems.append("/dev/kvm is missing (KVM is required for Firecracker)")
     needed = ["--setpriv", "--ip", "--mkfs"]
-    if opts.apparmor != "off":
-        needed.append("--apparmor-parser")
+    if opts.apparmor == "require" or (opts.apparmor == "auto" and aa_on):
+        needed.append("--apparmor-parser")   # auto without AppArmor never loads a profile
     if opts.uplinks:
         needed.append("--sysctl")
     for flag in needed:
@@ -598,157 +716,211 @@ def install(opts: InstallOptions, sysm: System, out: TextIO) -> int:
     lay = Layout.build(opts.stack, str(opts.data_dir),
                        str(opts.chroot_base) if opts.chroot_base else None,
                        opts.chroot_tmpfs is not None)
-    r = _Run(sysm, out, opts.dry_run)
     uninstall_cmd = f"sudo blastbox uninstall-jail-helper --stack {lay.stack}"
+    r = _Run(sysm, out, opts.dry_run)
     r.say(f"blastbox install-jail-helper --stack {lay.stack}"
           + ("    (DRY RUN: nothing is changed; this is every file and command)"
              if opts.dry_run else ""))
     try:
-        r.say("Checking the host:")
-        found = _preflight(opts, lay, sysm, r)
-        fc_src, fc_ver = found["firecracker"]
-        jl_src, _ = found["jailer"]
-        r.say(f"  ok  cgroup v2, /dev/kvm, firecracker {'.'.join(map(str, fc_ver))} + jailer, "
-              f"AppArmor {'enabled' if found['apparmor'] else 'not enabled'}")
-
-        r.say(f"The {USER} service account:")
-        sysusers_text = _template("sysusers-blastbox.conf").template.encode()
-        st = r.ensure_file(lay.sysusers, sysusers_text)
-        ids = sysm.user(USER)
-        if ids is None or st != "unchanged":
-            r.cmd(["systemd-sysusers", lay.sysusers], "create the user if missing")
-            ids = sysm.user(USER) if not opts.dry_run else ids
-            if ids is None and not opts.dry_run:
-                raise InstallError(f"systemd-sysusers did not create the {USER} user")
-        if ids is not None and ids[0] == 0:
-            raise InstallError(f"the {USER} user is uid 0; the helper refuses root clients")
-        uid_s = str(ids[0]) if ids else f"<uid of {USER}>"
-        gid_s = str(ids[1]) if ids else f"<gid of {USER}>"
-        r.say(f"  {USER} = uid {uid_s}, gid {gid_s}")
-
-        lo, hi, reserved = _pick_range(sysm, lay, opts.jail_uids)
-        if ids is not None and lo <= ids[0] <= hi:
-            raise InstallError(f"the {USER} uid {ids[0]} lies inside the jail range {lo}-{hi}")
-        added = False
-        if _subid_present(sysm, lo, hi):
-            r.say(f"  jail uids {lo}-{hi}: reserved for {USER} in /etc/subuid + /etc/subgid")
-        else:
-            r.say(f"  jail uids {lo}-{hi}: {'re-' if reserved else ''}reserving for {USER}")
-            r.cmd(["usermod", "--add-subuids", f"{lo}-{hi}", "--add-subgids", f"{lo}-{hi}",
-                   USER], "one uid per live microVM; clear of every other range")
-            added = True
-        prev = _manifests(sysm).get(lay.stack, {})
-        added = added or bool(prev.get("subids_added"))
-
-        r.say("The helper and its binaries:")
-        r.ensure_dir("/usr/local/libexec/blastbox-jail", mode=0o755)
-        r.ensure_dir(lay.libexec, mode=0o755)
-        from blastbox.host.runtime import fc_jail_helper
-
-        helper_src = Path(fc_jail_helper.__file__)
-        staged = {
-            "fc_jail_helper.py": r.ensure_file(f"{lay.libexec}/fc_jail_helper.py",
-                                               helper_src.read_bytes(), show=False,
-                                               source=str(helper_src)),
-            "firecracker": r.ensure_file(f"{lay.libexec}/firecracker", fc_src.read_bytes(),
-                                         mode=0o755, show=False, source=str(fc_src)),
-            "jailer": r.ensure_file(f"{lay.libexec}/jailer", jl_src.read_bytes(), mode=0o755,
-                                    show=False, source=str(jl_src)),
-        }
-
-        r.say("The jail chroot base:")
-        mount_status = "unchanged"
-        r.ensure_dir(lay.chroot_base, mode=0o700)
-        if lay.mount_unit and lay.mount_name:
-            mount_text = _template("chroot-tmpfs.mount.in").substitute(
-                stack=lay.stack, uninstall=uninstall_cmd, service=lay.unit_name,
-                chroot_base=lay.chroot_base, size=opts.chroot_tmpfs)
-            mount_status = r.ensure_file(lay.mount_unit, mount_text.encode())
-
-        r.say("The systemd unit:")
-        unit_text = _template("blastbox-fc-jail-helper.service.in").substitute(
-            stack=lay.stack, uninstall=uninstall_cmd, user=USER, uid=uid_s, gid=gid_s,
-            socket_dir=lay.socket_dir, uid_min=lo, uid_max=hi, chroot_base=lay.chroot_base,
-            after_mount=f" {lay.mount_name}\nRequires={lay.mount_name}" if lay.mount_name else "",
-            exec_start=_exec_start(opts, lay, uid_s, gid_s, lo, hi, found["tools"]),
-            memory_max=opts.memory_max or _memory_default(sysm))
-        unit_status = r.ensure_file(lay.unit, unit_text.encode())
-
-        r.say("The dispatcher's side:")
-        if ids is not None:
-            r.ensure_dir(lay.data_dir, mode=0o750, uid=ids[0], gid=ids[1], keep_mode=True,
-                         label=f"  owned by {USER}")
-        else:
-            r.say(f"  [create/fix] dir  {lay.data_dir}  (owned by {USER})")
-        env_text = (
-            f"# written by `blastbox install-jail-helper --stack {lay.stack}`; re-run it to "
-            f"refresh.\n# Compose: `docker compose --env-file {lay.env_file} ...`, then\n"
-            "#   user: \"${BLASTBOX_UID}:${BLASTBOX_GID}\"\n"
-            f"#   volumes: [\"{lay.socket_dir}:{lay.socket_dir}\"]\n"
-            f"BLASTBOX_UID={uid_s}\nBLASTBOX_GID={gid_s}\nBLASTBOX_FC_JAILER=on\n"
-            f"BLASTBOX_FC_JAIL_SOCKET={lay.socket}\nBLASTBOX_FC_JAIL_DIR={lay.socket_dir}\n")
-        r.ensure_file(lay.env_file, env_text.encode())
-
-        files_changed = any(s != "unchanged" for s in staged.values()) or \
-            unit_status != "unchanged" or mount_status != "unchanged"
-        units_changed = unit_status != "unchanged" or mount_status != "unchanged"
-
-        r.say("Starting it:")
-        if units_changed:
-            r.cmd(["systemctl", "daemon-reload"])
-        # read-only probes: they run in a dry run too, so it shows what a real run would do
-        active = sysm.run(["systemctl", "is-active", "--quiet", lay.unit_name],
-                              check=False).returncode == 0
-        pending = bool(prev.get("restart_pending")) and active
-        if not active:
-            names = ([lay.mount_name] if lay.mount_name else []) + [lay.unit_name]
-            r.cmd(["systemctl", "enable", "--now", *names])
-            pending = False
-        else:
-            enabled = sysm.run(["systemctl", "is-enabled", "--quiet", lay.unit_name],
-                               check=False).returncode == 0
-            if not enabled:
-                r.cmd(["systemctl", "enable", lay.unit_name])
-            if files_changed or pending:
-                if opts.restart:
-                    r.cmd(["systemctl", "restart", lay.unit_name],
-                          "kills every live microVM of this stack; dispatchers rebuild")
-                    pending = False
-                else:
-                    pending = True
-                    r.say(f"  ! {lay.unit_name} is running the previous version. Restarting it "
-                          "kills every live microVM of this stack (dispatchers rebuild their "
-                          "warm pools); when that is acceptable, re-run with --restart.")
-            else:
-                r.say(f"  [unchanged] {lay.unit_name} is running")
-
-        r.say("Recording it (for re-runs and uninstall-jail-helper):")
-        manifest = {
-            "stack": lay.stack, "user": USER, "unit": lay.unit, "unit_name": lay.unit_name,
-            "mount_unit": lay.mount_unit, "mount_name": lay.mount_name,
-            "libexec": lay.libexec, "socket": lay.socket, "socket_dir": lay.socket_dir,
-            "chroot_base": lay.chroot_base, "data_dir": lay.data_dir, "env_file": lay.env_file,
-            "uid_range": [lo, hi], "subids_added": added, "restart_pending": pending,
-            "sysusers": lay.sysusers,
-        }
-        r.ensure_dir("/etc/blastbox", mode=0o755)
-        r.ensure_dir("/etc/blastbox/jail-helpers", mode=0o755)
-        r.ensure_file(lay.manifest, (json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-                      .encode(), show=opts.dry_run)
-
-        r.say("Validating:")
         if opts.dry_run:
-            r.say(f"  (would check: {lay.unit_name} active, {lay.socket} listening in "
-                  f"root:{gid_s} 0750, and `hello` answered as uid {uid_s})")
+            rc = _install(opts, lay, sysm, r, uninstall_cmd)
         else:
-            assert ids is not None
-            _validate_running(sysm, r, lay, ids, opts.apparmor)
+            lockdir = sysm.p("/etc/blastbox/jail-helpers")
+            r._mkparents("/etc/blastbox/jail-helpers/.lock")
+            for d in ("/etc/blastbox", "/etc/blastbox/jail-helpers"):
+                r._root_parent(d + "/x")
+            with sysm.lock(lockdir / ".lock"):
+                rc = _install(opts, lay, sysm, r, uninstall_cmd)
     except InstallError as exc:
         print(f"error: {exc}", file=out)
         if not opts.dry_run:
             print(f"Logs: journalctl -u {lay.unit_name} -n 50 --no-pager\n"
                   f"Undo what was done: {uninstall_cmd}", file=out)
         return 1
+    return rc
+
+
+def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall_cmd: str) -> int:
+    r.say("Checking the host:")
+    prev = _manifests(sysm).get(lay.stack, {})
+    if prev:
+        for key, want in (("chroot_base", lay.chroot_base), ("data_dir", lay.data_dir),
+                          ("chroot_tmpfs", opts.chroot_tmpfs)):
+            if prev.get(key) != want:
+                raise InstallError(
+                    f"stack {lay.stack} is installed with {key}={prev.get(key)!r}, not {want!r}. "
+                    f"Changing it moves the jails: run `{uninstall_cmd}` first, then install "
+                    "again")
+    prev_size = None
+    if isinstance(prev.get("uid_range"), list) and len(prev["uid_range"]) == 2:
+        prev_size = int(prev["uid_range"][1]) - int(prev["uid_range"][0]) + 1
+    size = opts.jail_uids or prev_size or 1000
+    if prev_size is not None and size != prev_size:
+        raise InstallError(f"stack {lay.stack} has {prev_size} jail uids; resizing them needs "
+                           f"`{uninstall_cmd}` first")
+    if opts.max_jails is not None and not 1 <= opts.max_jails <= size:
+        raise InstallError(f"--max-jails must be 1..{size} (one jail uid per live microVM)")
+    units = _helper_units(sysm, lay.unit_name)
+    for u in units:
+        if _under(u["--chroot-base"], (lay.chroot_base,)) or \
+                _under(lay.chroot_base, (u["--chroot-base"],)):
+            raise InstallError(f"--chroot-base {lay.chroot_base}: {u['unit']} already uses "
+                               f"{u['--chroot-base']}; each helper needs its own")
+        if Path(u["--socket"]).parent == Path(lay.socket_dir):
+            raise InstallError(f"{lay.socket_dir}: already the socket directory of {u['unit']}")
+    for other, m in _manifests(sysm).items():
+        if other != lay.stack and isinstance(m.get("chroot_base"), str) and (
+                _under(m["chroot_base"], (lay.chroot_base,)) or
+                _under(lay.chroot_base, (m["chroot_base"],))):
+            raise InstallError(f"--chroot-base {lay.chroot_base}: stack {other} uses "
+                               f"{m['chroot_base']}")
+    found = _preflight(opts, lay, sysm, r)
+    for dst in (lay.sysusers, lay.manifest, lay.env_file, lay.unit, lay.mount_unit,
+                f"{lay.libexec}/fc_jail_helper.py"):
+        if dst:
+            r._root_parent(dst)      # up front: refuse before anything is written
+    fc_src, fc_ver = found["firecracker"]
+    jl_src, _ = found["jailer"]
+    r.say(f"  ok  cgroup v2, /dev/kvm, firecracker {'.'.join(map(str, fc_ver))} + jailer, "
+          f"AppArmor {'enabled' if found['apparmor'] else 'not enabled'}")
+    # read-only probe: it runs in a dry run too, so the dry run shows what a real run would do
+    active = sysm.run(["systemctl", "is-active", "--quiet", lay.unit_name],
+                      check=False).returncode == 0
+
+    r.say(f"The {USER} service account:")
+    sysusers_text = _template("sysusers-blastbox.conf").template.encode()
+    st = r.ensure_file(lay.sysusers, sysusers_text)
+    ids = sysm.user(USER)
+    if ids is None or st != "unchanged":
+        r.cmd(["systemd-sysusers", lay.sysusers], "create the user if missing")
+        ids = sysm.user(USER) if not opts.dry_run else ids
+        if ids is None and not opts.dry_run:
+            raise InstallError(f"systemd-sysusers did not create the {USER} user")
+    if ids is not None and ids[0] == 0:
+        raise InstallError(f"the {USER} user is uid 0; the helper refuses root clients")
+    uid_s = str(ids[0]) if ids else f"<uid of {USER}>"
+    gid_s = str(ids[1]) if ids else f"<gid of {USER}>"
+    r.say(f"  {USER} = uid {uid_s}, gid {gid_s}")
+
+    lo, hi, reserved = _pick_range(sysm, lay, size, units, prev)
+    if ids is not None and (lo <= ids[0] <= hi or lo <= ids[1] <= hi):
+        raise InstallError(f"the {USER} uid/gid {ids} lies inside the jail range {lo}-{hi}")
+    need_subids = not _subid_present(sysm, lo, hi)
+    added = bool(prev.get("subids_added")) or need_subids
+    chroot_created = bool(prev.get("chroot_created")) if prev else \
+        not sysm.p(lay.chroot_base).exists()
+
+    # The record goes down BEFORE anything it lists is made, so a run that fails half way can
+    # still be undone (uninstall tolerates whatever is absent).
+    r.say("Recording it (for re-runs and uninstall-jail-helper):")
+    manifest = {
+        "stack": lay.stack, "user": USER, "unit": lay.unit, "unit_name": lay.unit_name,
+        "mount_unit": lay.mount_unit, "mount_name": lay.mount_name,
+        "chroot_tmpfs": opts.chroot_tmpfs, "chroot_created": chroot_created,
+        "libexec": lay.libexec, "socket": lay.socket, "socket_dir": lay.socket_dir,
+        "chroot_base": lay.chroot_base, "data_dir": lay.data_dir, "env_file": lay.env_file,
+        "uid_range": [lo, hi], "subids_added": added, "sysusers": lay.sysusers,
+    }
+    r.ensure_dir("/etc/blastbox", mode=0o755)
+    r.ensure_dir("/etc/blastbox/jail-helpers", mode=0o755)
+    r.ensure_file(lay.manifest, (json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+                  .encode(), show=opts.dry_run)
+
+    if need_subids:
+        r.say(f"  jail uids {lo}-{hi}: {'re-' if reserved else ''}reserving for {USER}")
+        for f in ("/etc/subuid", "/etc/subgid"):
+            if not sysm.p(f).exists():           # usermod refuses to create them
+                r.ensure_file(f, b"")
+        r.cmd(["usermod", "--add-subuids", f"{lo}-{hi}", "--add-subgids", f"{lo}-{hi}",
+               USER], "one uid per live microVM; clear of every other range and account")
+    else:
+        r.say(f"  jail uids {lo}-{hi}: reserved for {USER} in /etc/subuid + /etc/subgid")
+
+    # A running helper execs its firecracker/jailer copies on every spawn and reads its unit only
+    # at restart: replacing any of them under it would mix versions. So with the unit running,
+    # changes are only SHOWN ("held") unless --restart says the restart is acceptable.
+    hold = active and not opts.restart
+    r.say("The helper and its binaries:")
+    r.ensure_dir("/usr/local/libexec/blastbox-jail", mode=0o755)
+    r.ensure_dir(lay.libexec, mode=0o755)
+    from blastbox.host.runtime import fc_jail_helper
+
+    helper_src = Path(fc_jail_helper.__file__)
+    staged = [
+        r.ensure_file(f"{lay.libexec}/fc_jail_helper.py", helper_src.read_bytes(), show=False,
+                      source=str(helper_src), hold=hold),
+        r.ensure_file(f"{lay.libexec}/firecracker", fc_src.read_bytes(), mode=0o755,
+                      show=False, source=str(fc_src), hold=hold),
+        r.ensure_file(f"{lay.libexec}/jailer", jl_src.read_bytes(), mode=0o755, show=False,
+                      source=str(jl_src), hold=hold),
+    ]
+
+    r.say("The jail chroot base:")
+    r.ensure_dir(lay.chroot_base, mode=0o700)
+    mount_status = "unchanged"
+    if lay.mount_unit and lay.mount_name:
+        mount_text = _template("chroot-tmpfs.mount.in").substitute(
+            stack=lay.stack, uninstall=uninstall_cmd, service=lay.unit_name,
+            chroot_base=lay.chroot_base, size=opts.chroot_tmpfs)
+        mount_status = r.ensure_file(lay.mount_unit, mount_text.encode(), hold=hold)
+
+    r.say("The systemd unit:")
+    unit_text = _template("blastbox-fc-jail-helper.service.in").substitute(
+        stack=lay.stack, uninstall=uninstall_cmd, user=USER, uid=uid_s, gid=gid_s,
+        socket_dir=lay.socket_dir, uid_min=lo, uid_max=hi, chroot_base=lay.chroot_base,
+        after_mount=f" {lay.mount_name}\nRequires={lay.mount_name}" if lay.mount_name else "",
+        exec_start=_exec_start(opts, lay, uid_s, gid_s, lo, hi, found["tools"]),
+        memory_max=opts.memory_max or _memory_default(sysm))
+    unit_status = r.ensure_file(lay.unit, unit_text.encode(), hold=hold)
+
+    r.say("The dispatcher's side:")
+    if ids is not None:
+        r.ensure_dir(lay.data_dir, mode=0o750, uid=ids[0], gid=ids[1], keep_mode=True,
+                     label=f"  owned by {USER}")
+    else:
+        r.say(f"  [create/fix] dir  {lay.data_dir}  (owned by {USER})")
+    env_text = (
+        f"# written by `blastbox install-jail-helper --stack {lay.stack}`; re-run it to "
+        f"refresh.\n# Compose: `docker compose --env-file {lay.env_file} ...`, then\n"
+        "#   user: \"${BLASTBOX_UID}:${BLASTBOX_GID}\"\n"
+        f"#   volumes: [\"{lay.socket_dir}:{lay.socket_dir}\"]\n"
+        f"BLASTBOX_UID={uid_s}\nBLASTBOX_GID={gid_s}\nBLASTBOX_FC_JAILER=on\n"
+        f"BLASTBOX_FC_JAIL_SOCKET={lay.socket}\nBLASTBOX_FC_JAIL_DIR={lay.socket_dir}\n"
+        f"BLASTBOX_DATA_DIR={lay.data_dir}\n")
+    r.ensure_file(lay.env_file, env_text.encode())
+
+    changed = any(x != "unchanged" for x in staged) or unit_status != "unchanged" or \
+        mount_status != "unchanged"
+    held = hold and changed
+    r.say("Starting it:")
+    if changed and not held:
+        r.cmd(["systemctl", "daemon-reload"])
+    if not active:
+        names = ([lay.mount_name] if lay.mount_name else []) + [lay.unit_name]
+        r.cmd(["systemctl", "enable", "--now", *names])
+    else:
+        enabled = sysm.run(["systemctl", "is-enabled", "--quiet", lay.unit_name],
+                           check=False).returncode == 0
+        if not enabled:
+            r.cmd(["systemctl", "enable", lay.unit_name])
+        if held:
+            r.say(f"  ! {lay.unit_name} is running, so the changes marked 'held' were NOT "
+                  "applied. Applying them restarts it, which kills every live microVM of this "
+                  "stack (dispatchers rebuild their warm pools): when that is acceptable, re-run "
+                  "with --restart.")
+        elif changed:
+            r.cmd(["systemctl", "restart", lay.unit_name],
+                  "kills every live microVM of this stack; dispatchers rebuild")
+        else:
+            r.say(f"  [unchanged] {lay.unit_name} is running")
+
+    r.say("Validating:")
+    if opts.dry_run:
+        r.say(f"  (would check: {lay.unit_name} active, {lay.socket} listening in "
+              f"root:{gid_s} 0750, and `hello` answered as uid {uid_s})")
+    else:
+        assert ids is not None
+        _validate_running(sysm, r, lay, ids, opts.apparmor)
 
     r.say("")
     r.say("Done." if not opts.dry_run else "Dry run complete: nothing was changed.")
@@ -806,6 +978,8 @@ def uninstall(stack: str, sysm: System, out: TextIO, *, dry_run: bool = False) -
         m = json.loads(sysm.p(rec).read_text())
         if not isinstance(m, dict):
             raise ValueError("not an object")
+        if m.get("stack") != stack:
+            raise ValueError(f"it describes stack {m.get('stack')!r}")
     except (OSError, ValueError) as exc:
         print(f"error: no install record for stack {stack!r} ({rec}: {exc}); nothing changed. "
               "A helper installed by hand is removed by hand (docs/HOST-PREP.md).", file=out)
@@ -822,7 +996,7 @@ def uninstall(stack: str, sysm: System, out: TextIO, *, dry_run: bool = False) -
             return 1
     cb = m.get("chroot_base")
     if not isinstance(cb, str) or not _SAFE_PATH_RE.fullmatch(cb) or cb in _SYSTEM_DIRS or \
-            os.path.normpath(cb) != cb:
+            os.path.normpath(cb) != cb or _under(cb, _SYSTEM_PREFIXES):
         print(f"error: {rec}: chroot_base={cb!r} is not removable", file=out)
         return 1
     r = _Run(sysm, out, dry_run)
@@ -838,33 +1012,22 @@ def uninstall(stack: str, sysm: System, out: TextIO, *, dry_run: bool = False) -
             return
         r.say(f"  [{'would remove' if dry_run else 'remove'}] {kind} {path}")
         if not dry_run:
-            if real.is_dir() and not real.is_symlink():
-                shutil.rmtree(real)
-            else:
-                real.unlink()
+            try:
+                if real.is_dir() and not real.is_symlink():
+                    if os.path.ismount(real):
+                        raise InstallError(f"{path} is still mounted; unmount it, then re-run")
+                    shutil.rmtree(real)
+                else:
+                    real.unlink()
+            except OSError as exc:
+                raise InstallError(f"cannot remove {path}: {exc}") from exc
 
     try:
-        names = [n for n in (m.get("unit_name"), m.get("mount_name")) if isinstance(n, str)]
-        r.cmd(["systemctl", "disable", "--now", *names],
-              "stops the helper: kills every live microVM of this stack")
-        remove(m.get("unit"), "file")
-        remove(m.get("mount_unit"), "file")
-        r.cmd(["systemctl", "daemon-reload"])
-        remove(m.get("libexec"), "dir ")
-        parent = sysm.p("/usr/local/libexec/blastbox-jail")
-        if not dry_run and parent.is_dir() and not any(parent.iterdir()):
-            parent.rmdir()
-        remove(cb, "dir ")
-        remove(m.get("socket_dir"), "dir ")
-        env = m.get("env_file")
-        if isinstance(env, str) and env.endswith("/blastbox-jail.env"):
-            remove(env, "file")
-        rng = m.get("uid_range")
-        if m.get("subids_added") and isinstance(rng, list) and len(rng) == 2:
-            span = f"{int(rng[0])}-{int(rng[1])}"
-            r.cmd(["usermod", "--del-subuids", span, "--del-subgids", span, USER],
-                  "release the jail uid range")
-        remove(rec, "file")
+        with contextlib.ExitStack() as stack_ctx:
+            lockdir = sysm.p("/etc/blastbox/jail-helpers")
+            if not dry_run:
+                stack_ctx.enter_context(sysm.lock(lockdir / ".lock"))
+            _uninstall_steps(m, rec, cb, sysm, r, remove, dry_run, stack)
     except InstallError as exc:
         print(f"error: {exc}", file=out)
         return 1
@@ -874,6 +1037,34 @@ def uninstall(stack: str, sysm: System, out: TextIO, *, dry_run: bool = False) -
           f"them. When nothing does: sudo userdel {USER} && sudo rm "
           f"{m.get('sysusers', '/etc/sysusers.d/blastbox.conf')}")
     return 0
+
+
+def _uninstall_steps(m: "dict[str, Any]", rec: str, cb: str, sysm: System, r: _Run,
+                     remove: Any, dry_run: bool, stack: str) -> None:
+    names = [n for n in (m.get("unit_name"), m.get("mount_name")) if isinstance(n, str)]
+    r.cmd(["systemctl", "disable", "--now", *names],
+          "stops the helper: kills every live microVM of this stack")
+    remove(m.get("unit"), "file")
+    remove(m.get("mount_unit"), "file")
+    r.cmd(["systemctl", "daemon-reload"])
+    remove(m.get("libexec"), "dir ")
+    parent = sysm.p("/usr/local/libexec/blastbox-jail")
+    if not dry_run and parent.is_dir() and not any(parent.iterdir()):
+        parent.rmdir()
+    if m.get("chroot_created"):
+        remove(cb, "dir ")
+    else:
+        r.say(f"  [kept] dir  {cb}    # it existed before the install")
+    remove(m.get("socket_dir"), "dir ")
+    if m.get("env_file") == f"/etc/blastbox/jail-helpers/{stack}.env":
+        remove(m["env_file"], "file")
+    rng = m.get("uid_range")
+    if m.get("subids_added") and isinstance(rng, list) and len(rng) == 2 and \
+            _subid_present(sysm, int(rng[0]), int(rng[1])):
+        span = f"{int(rng[0])}-{int(rng[1])}"
+        r.cmd(["usermod", "--del-subuids", span, "--del-subgids", span, USER],
+              "release the jail uid range")
+    remove(rec, "file")
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -903,8 +1094,7 @@ def add_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> No
                     "--dry-run shows them without changing anything. Idempotent.")
     pi.add_argument("--stack", required=True, help="stack name ([a-z0-9-]); one helper per stack")
     pi.add_argument("--data-dir", required=True,
-                    help="the dispatcher's data directory (created/chowned to blastbox; the "
-                         "compose env file blastbox-jail.env is written here)")
+                    help="the dispatcher's data directory (created, or chowned, to blastbox)")
     pi.add_argument("--firecracker", help="firecracker release binary (default: the copy a "
                                           "previous run installed)")
     pi.add_argument("--jailer", help="jailer binary from the same release")
@@ -915,8 +1105,9 @@ def add_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> No
     pi.add_argument("--memory-max", help="MemoryMax for every microVM of this stack together "
                                          "(default: 75%% of RAM)")
     pi.add_argument("--max-jails", type=int, help="helper --max-jails (default: the helper's)")
-    pi.add_argument("--jail-uids", type=int, default=1000,
-                    help="size of the jail uid range to reserve (default 1000)")
+    pi.add_argument("--jail-uids", type=int,
+                    help="size of the jail uid range to reserve (default 1000; fixed once "
+                         "installed)")
     pi.add_argument("--apparmor", choices=("require", "auto", "off"), default="require",
                     help="per-jail AppArmor profiles (default require)")
     pi.add_argument("--python", default="/usr/bin/python3", help="python3 that runs the helper")
