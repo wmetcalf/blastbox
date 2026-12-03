@@ -33,6 +33,7 @@ microVM -- unless ``--restart`` is given. ``--dry-run`` changes nothing and need
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import dataclasses
 import fcntl
@@ -66,8 +67,13 @@ _SAFE_PATH_RE = re.compile(r"/[A-Za-z0-9/_.-]*")
 _MEM_RE = re.compile(r"(\d+[KMGT]?|infinity)")
 _SIZE_RE = re.compile(r"\d+[kmgKMG%]?")
 #: where any jail helper unit may live (hand-built ones included)
-_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
-              "/usr/lib/systemd/system", "/lib/systemd/system")
+_UNIT_DIRS = ("/etc/systemd/system.control", "/run/systemd/system.control",
+              "/run/systemd/transient", "/run/systemd/generator.early", "/etc/systemd/system",
+              "/etc/systemd/system.attached", "/run/systemd/system",
+              "/run/systemd/system.attached", "/run/systemd/generator",
+              "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+              "/run/systemd/generator.late")
+_EXEC_START_RE = re.compile(r"ExecStart\s*=")
 #: the helper's own defaults, which a unit that omits the flag runs with
 _HELPER_DEFAULTS = {"--uid-min": "200000", "--uid-max": "200999",
                     "--chroot-base": "/srv/blastbox-fc-jail",
@@ -422,28 +428,40 @@ def _helper_units(sysm: System, skip: str) -> "list[dict[str, str]]":
             if f.name == skip or f.name in seen:
                 continue
             seen.add(f.name)          # the first directory in systemd's search order wins
-            files = [f] + [sysm.p(dd) / f"{f.name}.d" for dd in _UNIT_DIRS]
+            # drop-ins: one per file NAME (the earliest directory masks the rest), applied in
+            # lexicographic name order whatever directory each comes from
+            dropins: "dict[str, Path]" = {}
+            for dd in _UNIT_DIRS:
+                ddir = sysm.p(dd) / f"{f.name}.d"
+                if ddir.is_dir():
+                    for conf in ddir.glob("*.conf"):
+                        dropins.setdefault(conf.name, conf)
             execs: "list[str]" = []
-            for src in files:
-                confs = [src] if src.is_file() else sorted(src.glob("*.conf")) \
-                    if src.is_dir() else []
-                for conf in confs:
-                    try:
-                        text = conf.read_text(errors="replace")
-                    except OSError:
-                        continue
-                    for line in _logical_lines(text):
-                        if line.startswith("ExecStart="):
-                            val = line[len("ExecStart="):].strip()
-                            execs = [] if not val else execs + [val]
+            for conf in [f] + [dropins[n] for n in sorted(dropins)]:
+                try:
+                    text = conf.read_text(errors="replace")
+                except OSError:
+                    continue
+                for line in _logical_lines(text):
+                    m = _EXEC_START_RE.match(line)
+                    if m:
+                        val = line[m.end():].strip()
+                        execs = [] if not val else execs + [val]
             for val in execs:
                 if "fc_jail_helper" not in val:
                     continue
+                if "$" in val or "%" in val:
+                    raise InstallError(f"{f}: its ExecStart uses a variable or specifier; this "
+                                       "install cannot tell which jail uids, chroot base and "
+                                       "socket that helper uses. Give it literal flags.")
                 try:
                     toks = shlex.split(val)
                 except ValueError:
                     toks = val.split()
-                vals = dict(_HELPER_DEFAULTS)
+                toks = [t.lstrip("@-:+!") if i == 0 else t for i, t in enumerate(toks)]
+                vals = dict(_HELPER_DEFAULTS, **{"--firecracker": "", "--jailer": ""})
+                vals["interp"] = toks[0] if toks else ""
+                vals["script"] = next((t for t in toks if "fc_jail_helper" in t), "")
                 for i, tok in enumerate(toks):
                     key, eq, v = tok.partition("=")
                     if key in vals:
@@ -586,32 +604,55 @@ class _Run:
 
     def _open_dir(self, dst: str) -> int:
         """Open (creating as needed, root 0700 for the last, 0755 above) ``dst`` component by
-        component from the root, by descriptor. A symlink is followed only when root owns it
-        AND the directory holding it is root's alone -- so whoever owns a directory on the path
-        (``--data-dir /cstorage/x`` with a user-owned /cstorage) cannot swap in a link and turn
-        root's chown onto another directory."""
-        parts = [part for part in dst.split("/") if part]
+        component from the root, by descriptor. Symlinks are never left to the kernel: each one
+        must be root's, in a directory that is root's alone, and its target is walked the same
+        way, component by component -- so the owner of any directory on the path or on a link's
+        target cannot swap in a link and turn root's chown onto another directory."""
+        todo = collections.deque(part for part in dst.split("/") if part)
+        walked: "list[str]" = []
         fd = os.open(self.sysm.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        hops = 0
         try:
-            for i, name in enumerate(parts):
-                last = i == len(parts) - 1
-                here = "/" + "/".join(parts[:i + 1])
+            while todo:
+                name = todo.popleft()
+                last = not todo
+                if name == ".":
+                    continue
+                if name == "..":
+                    if walked:
+                        walked.pop()
+                    nfd = os.open(self.sysm.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    os.close(fd)
+                    fd = nfd
+                    todo.extendleft(reversed(walked))   # re-walk from the root, checked again
+                    walked = []
+                    continue
+                here = "/" + "/".join([*walked, name])
                 try:
                     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 except FileNotFoundError:
                     os.mkdir(name, 0o700 if last else 0o755, dir_fd=fd)
                     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
                 if stat.S_ISLNK(st.st_mode):
-                    if last or self.sysm.owner(self.sysm.p(here))[0] != 0 or \
+                    hops += 1
+                    if last or hops > 40 or self.sysm.owner(self.sysm.p(here))[0] != 0 or \
                             self.sysm.fd_owner(fd) != 0 or os.fstat(fd).st_mode & 0o022:
                         raise InstallError(f"{here} is a symlink root does not control; "
                                            "refusing to follow it")
-                else:
-                    flags |= os.O_NOFOLLOW
-                nfd = os.open(name, flags, dir_fd=fd)
+                    target = os.readlink(name, dir_fd=fd)
+                    tparts = [x for x in target.split("/") if x]
+                    if target.startswith("/"):
+                        nfd = os.open(self.sysm.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                        os.close(fd)
+                        fd = nfd
+                        walked = []
+                    todo.extendleft(reversed(tparts))
+                    continue
+                nfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=fd)
                 os.close(fd)
                 fd = nfd
+                walked.append(name)
             return fd
         except BaseException:
             os.close(fd)
@@ -619,7 +660,7 @@ class _Run:
 
     def ensure_file(self, dst: str, data: bytes, *, mode: int = 0o644, uid: int = 0,
                     gid: int = 0, show: bool = True, source: str = "",
-                    hold: bool = False, quiet: bool = False) -> str:
+                    hold: bool = False, quiet: bool = False, hold_label: str = "held") -> str:
         real = self.sysm.p(dst)
         self._root_parent(dst)
         status = self._status(real, mode=mode, uid=uid, gid=gid, data=data)
@@ -628,19 +669,14 @@ class _Run:
         # same bytes, wrong mode/owner ("fix") mixes no versions: never held
         held = hold and status in ("create", "update")
         if not quiet:
-            self.say(f"  [{status}{', held' if held else ''}] file {dst}  ({mode:04o} "
+            self.say(f"  [{status}{', ' + hold_label if held else ''}] file {dst}  ({mode:04o} "
                      f"{uid}:{gid}" + ("" if show else f", {desc}") + ")")
         if (self.dry or held) and show and status != "unchanged" and not quiet:
             for line in data.decode().splitlines():
                 self.say(f"      | {line}")
-        if status == "fix" and not self.dry:
-            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                os.fchmod(fd, mode)
-                self.sysm.fchown(fd, uid, gid)
-            finally:
-                os.close(fd)
-        elif status != "unchanged" and not (self.dry or held):
+        # a "fix" is rewritten too (same bytes, NEW inode): fchmod in place would leave a writer
+        # who opened the file while it was writable holding a live fd to what root executes
+        if status != "unchanged" and not self.dry and (status == "fix" or not held):
             self._mkparents(dst)
             fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.")
             try:
@@ -978,10 +1014,16 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
             raise InstallError(f"--chroot-base {lay.chroot_base}: stack {other} uses "
                                f"{m['chroot_base']}")
     # The data dir is handed to the dispatcher uid: it must hold nothing root trusts.
-    trusted = [u["--chroot-base"] for u in units] + [
-        m["chroot_base"] for other, m in _manifests(sysm).items()
-        if other != lay.stack and isinstance(m.get("chroot_base"), str)] + [
-        "/usr/local/libexec", "/etc", str(opts.py)]
+    trusted = [u[k] for u in units
+               for k in ("--chroot-base", "--firecracker", "--jailer", "interp", "script")
+               if u.get(k, "").startswith("/")]
+    for other, m in _manifests(sysm).items():
+        if other == lay.stack:
+            continue
+        settings = m.get("settings") if isinstance(m.get("settings"), dict) else {}
+        trusted += [x for x in (m.get("chroot_base"), (settings or {}).get("python"))
+                    if isinstance(x, str) and x.startswith("/")]
+    trusted += ["/usr/local/libexec", "/etc", str(opts.py)]
     # ...judged at the path AND where it really resolves (/var/run -> /run, /srv -> var/srv):
     # root follows root-owned symlinks when it creates and chowns it
     for label, given in (("--data-dir", lay.data_dir), ("--chroot-base", lay.chroot_base)):
@@ -1041,17 +1083,20 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     # The record goes down BEFORE anything it lists is made, so a run that fails half way can
     # still be undone (uninstall tolerates whatever is absent).
     r.say("Recording it (for re-runs and uninstall-jail-helper):")
-    manifest = {
+    manifest: "dict[str, Any]" = {
         "stack": lay.stack, "user": USER, "unit": lay.unit, "unit_name": lay.unit_name,
         "mount_unit": lay.mount_unit, "mount_name": lay.mount_name,
         "chroot_tmpfs": opts.chroot_tmpfs, "chroot_created": chroot_created,
         "libexec": lay.libexec, "socket": lay.socket, "socket_dir": lay.socket_dir,
         "chroot_base": lay.chroot_base, "data_dir": lay.data_dir, "env_file": lay.env_file,
         "uid_range": [lo, hi], "subids_added": added, "sysusers": lay.sysusers,
-        "settings": {"python": opts.py, "apparmor": opts.aa,
-                     "memory_max": opts.memory_max, "max_jails": opts.max_jails,
-                     "uplinks": list(opts.uplinks)},
     }
+    new_settings = {"python": opts.py, "apparmor": opts.aa, "memory_max": opts.memory_max,
+                    "max_jails": opts.max_jails, "uplinks": list(opts.uplinks)}
+    # The record says what RUNS: while a change may still be held (running unit, no
+    # --restart), it keeps the settings already in force; they move on once applied.
+    may_hold = active and not opts.restart and bool(kept)
+    manifest["settings"] = dict(kept) if may_hold else new_settings
     r.ensure_dir("/etc/blastbox", mode=0o755)
     r.ensure_dir("/etc/blastbox/jail-helpers", mode=0o755)
     r.ensure_file(lay.manifest, (json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -1099,7 +1144,9 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
         memory_max=opts.memory_max or _memory_default(sysm))
     items.append((lay.unit, unit_text.encode(), {}))
     r.say("The helper's files and systemd units:")
-    statuses = [r.ensure_file(dst, data, hold=active, **kw) for dst, data, kw in items]
+    label = "replaced after the stop below" if opts.restart else "held"
+    statuses = [r.ensure_file(dst, data, hold=active, hold_label=label, **kw)
+                for dst, data, kw in items]
     changed = any(x in ("create", "update") for x in statuses)
     if active and changed and opts.restart:
         r.cmd(["systemctl", "stop", lay.unit_name],
@@ -1125,6 +1172,10 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     r.ensure_file(lay.env_file, env_text.encode())
 
     held = active and changed and not opts.restart
+    if manifest["settings"] != new_settings and not held:
+        manifest["settings"] = new_settings
+        r.ensure_file(lay.manifest, (json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+                      .encode(), show=opts.dry_run)
     r.say("Starting it:")
     if changed and not held:
         r.cmd(["systemctl", "daemon-reload"])
@@ -1154,7 +1205,8 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
               f"root:{gid_s} 0750, and `hello` answered as uid {uid_s})")
     else:
         assert ids is not None
-        _validate_running(sysm, r, lay, ids, opts.aa)
+        # a held change is not running: judge the helper by what is in force
+        _validate_running(sysm, r, lay, ids, str(manifest["settings"].get("apparmor", opts.aa)))
 
     r.say("")
     r.say("Done." if not opts.dry_run else "Dry run complete: nothing was changed.")
@@ -1188,10 +1240,11 @@ def _drop_stale_socket(sysm: System, r: _Run, lay: Layout) -> None:
     """A stopped helper leaves its socket file behind; remove it before a start, so validation
     waits for the NEW helper's socket instead of probing the dead one."""
     sock = sysm.p(lay.socket)
-    if sysm.is_socket(sock) and not r.dry:
-        r.say(f"  [remove] stale socket {lay.socket}")
-        with contextlib.suppress(FileNotFoundError):
-            sock.unlink()
+    if sysm.is_socket(sock):
+        r.say(f"  [{'would remove' if r.dry else 'remove'}] stale socket {lay.socket}")
+        if not r.dry:
+            with contextlib.suppress(FileNotFoundError):
+                sock.unlink()
 
 
 def _validate_running(sysm: System, r: _Run, lay: Layout, ids: "tuple[int, int]",

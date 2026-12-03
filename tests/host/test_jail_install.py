@@ -860,7 +860,7 @@ def test_unreadable_unit_values_fail_closed(tmp_path: Path) -> None:
     _hand_unit(tmp_path, "x.service",
                "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --uid-min ${LO} --uid-max 9\n")
     rc, out = _install(sysm)
-    assert rc == 1 and "cannot read --uid-min" in out
+    assert rc == 1 and "variable or specifier" in out
 
 
 def test_python_chain_is_judged_where_dotdot_really_lands(tmp_path: Path) -> None:
@@ -999,3 +999,101 @@ def test_data_dir_under_a_user_owned_parent_is_warned_about(tmp_path: Path) -> N
     rc, out = _install(sysm, data_dir=Path("/cstorage/engines"))
     assert rc == 0, out
     assert "not root's alone" in out
+
+
+# ----------------------------------------------------------------------------- review round 3b
+def test_fix_rewrites_to_a_new_inode(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm)[0] == 0
+    jailer = tmp_path / "usr/local/libexec/blastbox-jail/engines/jailer"
+    os.chmod(jailer, 0o777)
+    before = jailer.stat().st_ino
+    assert _install(sysm)[0] == 0
+    assert jailer.stat().st_ino != before and stat.S_IMODE(jailer.stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize("unit_text", [
+    "Environment=\"O=--uid-min 201000\"\nExecStart=/usr/bin/python3 /x/fc_jail_helper.py $O\n",
+    "ExecStart = /usr/bin/python3 /x/fc_jail_helper.py --uid-min 200000 --uid-max 200999 "
+    "--chroot-base /srv/z --socket /run/z/h.sock\n",
+])
+def test_unusual_but_valid_unit_syntax_is_not_missed(tmp_path: Path, unit_text: str) -> None:
+    sysm = FakeSystem(tmp_path)
+    _hand_unit(tmp_path, "z.service", unit_text)
+    rc, out = _install(sysm)
+    if "$O" in unit_text:
+        assert rc == 1 and "variable" in out
+    else:
+        assert rc == 0, out
+        args = _exec_start(_unit(tmp_path))
+        assert args[args.index("--uid-min") + 1] == "201000"
+
+
+def test_drop_ins_apply_in_name_order_across_directories(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    d = _hand_unit(tmp_path, "j.service", "[Service]\n")
+    vendor = tmp_path / "usr/lib/systemd/system/j.service.d"
+    vendor.mkdir(parents=True)
+    (vendor / "10-vendor.conf").write_text(
+        "ExecStart=/usr/bin/python3 /x/fc_jail_helper.py --uid-min 400000 --uid-max 400999 "
+        "--chroot-base /srv/v\n")
+    (d / "j.service.d").mkdir()
+    (d / "j.service.d/override.conf").write_text(
+        "ExecStart=\nExecStart=/usr/bin/python3 /x/fc_jail_helper.py --chroot-base /srv/o\n")
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    args = _exec_start(_unit(tmp_path))
+    # override.conf sorts after 10-vendor.conf: the helper really runs on the default range
+    assert args[args.index("--uid-min") + 1] == "201000"
+
+
+def test_data_dir_over_another_helpers_executables_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _hand_unit(tmp_path, "h.service",
+               "ExecStart=/usr/bin/python3 -I /opt/fcj/fc_jail_helper.py --chroot-base /srv/h "
+               "--jailer /opt/fcj/jailer --uid-min 300000 --uid-max 300999\n")
+    rc, out = _install(sysm, data_dir=Path("/opt/fcj"))
+    assert rc == 1 and "overlaps" in out
+
+
+def test_root_link_into_a_user_tree_is_not_followed(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "cstorage/store").mkdir(parents=True)
+    os.chmod(tmp_path / "cstorage", 0o755)
+    sysm.chowns[str(tmp_path / "cstorage")] = (1000, 1000)
+    (tmp_path / "cstorage/store").rmdir()
+    (tmp_path / "cstorage/store").symlink_to("../etc")          # the user's swap
+    sysm.chowns[str(tmp_path / "cstorage/store")] = (1000, 1000)
+    (tmp_path / "srv/cs").symlink_to("../cstorage/store")       # root's own link
+    rc, out = _install(sysm, data_dir=Path("/srv/cs/blastbox"))
+    assert rc == 1 and "resolves to /etc/blastbox" in out, out    # caught up front...
+    run = ji._Run(sysm, io.StringIO(), False)                      # ...and if swapped later
+    with pytest.raises(ji.InstallError, match="symlink root does not control"):
+        run.ensure_dir("/srv/cs/blastbox", mode=0o750, uid=UID, gid=GID)
+    assert not (tmp_path / "etc/blastbox-x").exists()
+    assert sysm.chowns.get(str(tmp_path / "etc/blastbox"), (0, 0)) == (0, 0)
+
+
+def test_a_held_setting_is_not_recorded_or_validated(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, apparmor="off")[0] == 0
+    rc, out = _install(sysm, apparmor="require")            # running: held
+    assert rc == 0, out
+    m = json.loads((tmp_path / "etc/blastbox/jail-helpers/engines.json").read_text())
+    assert m["settings"]["apparmor"] == "off" and "held" in out
+    rc, out = _install(sysm, apparmor="require", restart=True)
+    assert rc == 0, out
+    m = json.loads((tmp_path / "etc/blastbox/jail-helpers/engines.json").read_text())
+    assert m["settings"]["apparmor"] == "require"
+    assert "replaced after the stop" in out
+
+
+def test_dry_run_shows_the_stale_socket_removal(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    sock_dir = tmp_path / "run/blastbox-fc-jail-engines"
+    sock_dir.mkdir(parents=True)
+    (sock_dir / "helper.sock").write_text("")
+    sysm.is_socket = lambda path: path.exists()     # type: ignore[method-assign]
+    rc, out = _install(sysm, dry_run=True)
+    assert rc == 0 and "would remove] stale socket" in out
+    assert (sock_dir / "helper.sock").exists()
