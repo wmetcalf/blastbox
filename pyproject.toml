@@ -119,7 +119,8 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # PEP 561: ship the typing marker so consumers (e.g. ClippyShot) get types.
-blastbox = ["py.typed", "engines/contracts/*.toml", "engines/rea/data/*.txt"]
+blastbox = ["py.typed", "engines/contracts/*.toml", "engines/rea/data/*.txt",
+            "host/templates/jail-helper/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,15 @@
+# RAM-backed chroot base for the blastbox jail helper of stack "${stack}" -- written by
+# `blastbox install-jail-helper` (snapshots and output disks live here; its pages are charged
+# to the helper's MemoryMax). Removed by: ${uninstall}
+[Unit]
+Description=blastbox jail chroot base (stack ${stack})
+Before=${service}
+
+[Mount]
+What=tmpfs
+Where=${chroot_base}
+Type=tmpfs
+Options=mode=0700,uid=0,gid=0,size=${size},nosuid,nodev
+
+[Install]
+WantedBy=multi-user.target

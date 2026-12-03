@@ -297,6 +297,42 @@ that jail's exact paths. A slot is handed to the pool only after the helper has 
 thread of the VMM, a seccomp filter, `NoNewPrivs: 1`, empty effective/permitted/inheritable/ambient
 capabilities, a non-root uid and the jail's own AppArmor label (`seal`).
 
+**One command** (per stack; run it again to update -- it changes nothing when nothing differs):
+
+```sh
+sudo blastbox install-jail-helper --stack engines --data-dir /srv/engines \
+    --firecracker firecracker-v1.17.0-x86_64 --jailer jailer-v1.17.0-x86_64 \
+    [--chroot-tmpfs 40g] [--memory-max 48G] [--dry-run]
+```
+
+It prints every file it writes and every command it runs (`--dry-run` prints them and changes
+nothing, without root), then checks the helper answers as the dispatcher's user. What it does:
+
+- creates a `blastbox` system user + group (`/etc/sysusers.d/blastbox.conf`) -- the uid/gid the
+  dispatcher containers run as, whatever numbers this host assigns. The installer looks them up
+  and writes them into the unit, so no uid is copied between hosts;
+- reserves the jail uids for `blastbox` in `/etc/subuid` + `/etc/subgid` (`usermod
+  --add-subuids`): the first free 1000-aligned block from 200000, clear of every other
+  subordinate range (CAPE, rootless docker, ...) and of every other jail helper unit's range;
+- installs the helper (from this wheel), firecracker and jailer in
+  `/usr/local/libexec/blastbox-jail/<stack>/` and `blastbox-fc-jail-helper-<stack>.service`, whose
+  `ExecStartPre` makes `/run/blastbox-fc-jail-<stack>` `root:blastbox 0750` (the CLIENT's group:
+  with root's group the dispatcher cannot connect), with `--apparmor require` (per-jail profiles;
+  `--apparmor auto` where the kernel has none);
+- makes the chroot base `/srv/blastbox-fc-jail-<stack>` (root 0700; `--chroot-tmpfs SIZE` adds a
+  tmpfs mount unit for it), chowns `--data-dir` to `blastbox` and writes
+  `<data-dir>/blastbox-jail.env` (`BLASTBOX_UID`, `BLASTBOX_GID`, `BLASTBOX_FC_JAIL_SOCKET`) for
+  compose: `user: "${BLASTBOX_UID}:${BLASTBOX_GID}"` and a bind of `/run/blastbox-fc-jail-<stack>`;
+- records all of it in `/etc/blastbox/jail-helpers/<stack>.json`, starts the unit and validates
+  it: active, socket listening, `hello` answered as `blastbox` (firecracker version, AppArmor).
+
+A re-run that changes the helper or a binary under a RUNNING unit stages the files but does not
+restart it -- that kills every microVM of the stack -- unless you pass `--restart`.
+`sudo blastbox uninstall-jail-helper --stack <stack> [--dry-run]` removes what it installed
+(it keeps the `blastbox` user and the data directory).
+
+By hand, the same steps for a single helper are:
+
 ```sh
 # 1. The binaries (root-owned, not group/other-writable, nor any directory above them)
 sudo install -d -o root -g root -m 0755 /usr/local/libexec/blastbox

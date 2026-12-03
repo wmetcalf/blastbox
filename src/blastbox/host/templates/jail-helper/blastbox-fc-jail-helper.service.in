@@ -1,0 +1,31 @@
+# blastbox Firecracker jail helper for stack "${stack}" -- written by `blastbox install-jail-helper`.
+# Do not edit by hand: re-run the installer (it rewrites this file) or remove it with
+#   ${uninstall}
+#
+# Client: the `${user}` user (uid ${uid}, gid ${gid}); the dispatcher container runs as
+# "${uid}:${gid}" and bind-mounts ${socket_dir}. Jails: uids ${uid_min}-${uid_max}, reserved for
+# `${user}` in /etc/subuid + /etc/subgid. Stopping or restarting this unit kills every microVM.
+[Unit]
+Description=blastbox Firecracker jail helper (stack ${stack})
+# Before docker: dispatcher containers bind-mount the socket directory, and a missing bind source
+# would be created by dockerd (not root-owned), which the helper refuses.
+After=local-fs.target apparmor.service${after_mount}
+Before=docker.service
+Wants=apparmor.service
+RequiresMountsFor=${chroot_base}
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -o root -g ${gid} -m 0750 ${socket_dir}
+ExecStart=${exec_start}
+# The helper owns this cgroup subtree: every jail is a leaf under it, so MemoryMax bounds ALL
+# microVMs together.
+Delegate=yes
+KillMode=control-group
+MemoryMax=${memory_max}
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
