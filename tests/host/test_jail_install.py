@@ -968,3 +968,34 @@ def test_memory_max_also_sets_the_helpers_jails_cap(tmp_path: Path) -> None:
     assert _install(sysm, memory_max="60G")[0] == 0
     args = _exec_start(_unit(tmp_path))
     assert args[args.index("--jails-memory-max") + 1] == str(60 << 30)
+
+
+def test_data_dir_through_a_root_symlink_into_run_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "run").mkdir()
+    (tmp_path / "var").mkdir()
+    for d in ("run", "var"):
+        os.chmod(tmp_path / d, 0o755)
+    (tmp_path / "var/run").symlink_to("../run")
+    rc, out = _install(sysm, data_dir=Path("/var/run/blastbox-fc-jail-x"))
+    assert rc == 1 and "resolves to /run" in out
+
+
+def test_reused_blastbox_entry_overlapping_another_range_is_not_reused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path, user_exists=True)
+    (tmp_path / "etc/subuid").write_text("blastbox:500000:1000\ncape:500500:65536\n")
+    (tmp_path / "etc/subgid").write_text("blastbox:500000:1000\n")
+    rc, out = _install(sysm)
+    assert rc == 0, out
+    args = _exec_start(_unit(tmp_path))
+    assert args[args.index("--uid-min") + 1] == "200000"
+
+
+def test_data_dir_under_a_user_owned_parent_is_warned_about(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "cstorage").mkdir()
+    os.chmod(tmp_path / "cstorage", 0o755)
+    sysm.chowns[str(tmp_path / "cstorage")] = (1000, 1000)
+    rc, out = _install(sysm, data_dir=Path("/cstorage/engines"))
+    assert rc == 0, out
+    assert "not root's alone" in out

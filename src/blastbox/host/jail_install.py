@@ -66,8 +66,8 @@ _SAFE_PATH_RE = re.compile(r"/[A-Za-z0-9/_.-]*")
 _MEM_RE = re.compile(r"(\d+[KMGT]?|infinity)")
 _SIZE_RE = re.compile(r"\d+[kmgKMG%]?")
 #: where any jail helper unit may live (hand-built ones included)
-_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system",
-              "/lib/systemd/system", "/usr/local/lib/systemd/system")
+_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
+              "/usr/lib/systemd/system", "/lib/systemd/system")
 #: the helper's own defaults, which a unit that omits the flag runs with
 _HELPER_DEFAULTS = {"--uid-min": "200000", "--uid-max": "200999",
                     "--chroot-base": "/srv/blastbox-fc-jail",
@@ -487,8 +487,10 @@ def _pick_range(sysm: System, lay: Layout, size: int, units: "list[dict[str, str
     # record that was lost) is reused rather than reserving a second one.
     gid_entries = {(lo, hi) for name, lo, hi in subgid if name == USER}
     for name, lo, hi in subuid:
+        others = [(a, b) for n, a, b in subuid + subgid if (n, a, b) != (USER, lo, hi)]
         if name == USER and (lo, hi) in gid_entries and (lo, hi) not in claimed and \
                 hi - lo + 1 == size and not any(lo <= b and a <= hi for a, b in unit_ranges) \
+                and not any(lo <= b and a <= hi for a, b in others) \
                 and free_of_accounts(lo, hi):
             return lo, hi, True
     taken = [(lo, hi) for _, lo, hi in subuid + subgid] + unit_ranges + \
@@ -711,15 +713,22 @@ def _owned_chain(sysm: System, path: str) -> "str | None":
     bad = lexical(path)
     if bad:
         return bad
-    full = sysm.p(path)
-    resolved = os.path.realpath(full)
-    if resolved == str(full):
-        return None
-    root = os.path.realpath(sysm.root)
-    if root != "/" and not (resolved == root or resolved.startswith(root + "/")):
+    rel = _resolve(sysm, path)
+    if rel is None:
         return f"{path} (resolves outside the root)"
-    rel = "/" + os.path.relpath(resolved, root) if root != "/" else resolved
-    return lexical(os.path.normpath(rel))
+    return None if rel == path else lexical(rel)
+
+
+def _resolve(sysm: System, path: str) -> "str | None":
+    """``path`` as the kernel resolves it (symlinks, then '..'), relative to the (fake) root;
+    None if it leaves that root."""
+    resolved = os.path.realpath(sysm.p(path))
+    root = os.path.realpath(sysm.root)
+    if root == "/":
+        return resolved
+    if not (resolved == root or resolved.startswith(root + "/")):
+        return None
+    return os.path.normpath("/" + os.path.relpath(resolved, root))
 
 
 def _check_root_owned_ancestors(sysm: System, path: str) -> None:
@@ -973,10 +982,26 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
         m["chroot_base"] for other, m in _manifests(sysm).items()
         if other != lay.stack and isinstance(m.get("chroot_base"), str)] + [
         "/usr/local/libexec", "/etc", str(opts.py)]
+    # ...judged at the path AND where it really resolves (/var/run -> /run, /srv -> var/srv):
+    # root follows root-owned symlinks when it creates and chowns it
+    for label, given in (("--data-dir", lay.data_dir), ("--chroot-base", lay.chroot_base)):
+        real_path = _resolve(sysm, given)
+        if real_path is None or real_path in _SYSTEM_DIRS or \
+                _under(real_path, _SYSTEM_PREFIXES) or \
+                (label == "--data-dir" and real_path in sysm.home_dirs()):
+            raise InstallError(f"{label} {given} resolves to {real_path or 'outside /'}, a "
+                               "system or home directory")
+        if label == "--data-dir":
+            data_real = real_path
     for t in trusted:
-        if _under(t, (lay.data_dir,)) or _under(lay.data_dir, (t,)):
+        if any(_under(t, (d,)) or _under(d, (t,)) for d in {lay.data_dir, data_real}):
             raise InstallError(f"--data-dir {lay.data_dir} overlaps {t}, which root trusts; "
                                "the data dir is handed to the blastbox user")
+    parent_bad = _owned_chain(sysm, str(Path(data_real).parent))
+    if parent_bad:
+        r.say(f"  ! --data-dir {lay.data_dir}: {parent_bad} is not root's alone, so its owner "
+              "can move or replace the data directory under the dispatcher (root never follows "
+              "a link they make). Prefer a root-owned parent.")
     found = _preflight(opts, lay, sysm, r)
     for dst in (lay.sysusers, lay.manifest, lay.env_file, lay.unit, lay.mount_unit,
                 f"{lay.libexec}/fc_jail_helper.py"):
