@@ -31,6 +31,7 @@ class FakeSystem(ji.System):
         self.hellos: "list[tuple[int, int, str]]" = []
         self.chowns: "dict[str, tuple[int, int]]" = {}
         self.taken_ids: "set[int]" = set()
+        self.helper_aa = True                 # what the RUNNING helper's hello reports
         self.fail_usermod = False
         for d in ("etc", "sys/fs/cgroup", "sys/module/apparmor/parameters", "dev", "proc",
                   "usr/bin", "usr/sbin", "sbin", "srv", "opt"):
@@ -122,7 +123,7 @@ class FakeSystem(ji.System):
 
     def hello(self, uid: int, gid: int, socket_path: str) -> "dict[str, object]":
         self.hellos.append((uid, gid, socket_path))
-        return {"protocol": 1, "firecracker": self.fc_version, "apparmor": True}
+        return {"protocol": 1, "firecracker": self.fc_version, "apparmor": self.helper_aa}
 
 
 def _opts(sysm: FakeSystem, **kw: object) -> ji.InstallOptions:
@@ -1076,11 +1077,13 @@ def test_root_link_into_a_user_tree_is_not_followed(tmp_path: Path) -> None:
 
 def test_a_held_setting_is_not_recorded_or_validated(tmp_path: Path) -> None:
     sysm = FakeSystem(tmp_path)
+    sysm.helper_aa = False
     assert _install(sysm, apparmor="off")[0] == 0
-    rc, out = _install(sysm, apparmor="require")            # running: held
+    rc, out = _install(sysm, apparmor="require")            # running: held, still off
     assert rc == 0, out
     m = json.loads((tmp_path / "etc/blastbox/jail-helpers/engines.json").read_text())
     assert m["settings"]["apparmor"] == "off" and "held" in out
+    sysm.helper_aa = True                                    # the restarted helper has it
     rc, out = _install(sysm, apparmor="require", restart=True)
     assert rc == 0, out
     m = json.loads((tmp_path / "etc/blastbox/jail-helpers/engines.json").read_text())
@@ -1138,3 +1141,33 @@ def test_a_tool_that_cannot_run_is_a_clean_error(tmp_path: Path) -> None:
 
     rc, out = _install(Broken(tmp_path))
     assert rc == 1 and "systemctl" in out
+
+
+# ----------------------------------------------------------------------------- review round 4b
+def test_overlap_checks_see_through_root_symlinks(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    (tmp_path / "srv").rmdir()
+    (tmp_path / "var/srv").mkdir(parents=True)
+    for d in ("var", "var/srv"):
+        os.chmod(tmp_path / d, 0o755)
+    (tmp_path / "srv").symlink_to("var/srv")
+    rc, out = _install(sysm, chroot_base=Path("/srv/jails"),
+                       data_dir=Path("/var/srv/jails/results"))
+    assert rc == 1 and "contain each other" in out
+
+
+def test_two_helpers_cannot_share_an_uplink_netns(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    spec = "tor=/run/netns/bbgw-tor,exit=tor"
+    assert _install(sysm, uplinks=[spec])[0] == 0
+    rc, out = _install(sysm, stack="mail", data_dir=Path("/srv/mail-data"), uplinks=[spec])
+    assert rc == 1 and "already belongs to" in out and "engines" in out, out
+
+
+def test_data_dir_over_another_helpers_tools_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    _hand_unit(tmp_path, "t.service",
+               "ExecStart=/usr/bin/python3 -I /x/fc_jail_helper.py --chroot-base /srv/t "
+               "--setpriv /opt/fcj-tools/setpriv --uid-min 300000 --uid-max 300999\n")
+    rc, out = _install(sysm, data_dir=Path("/opt/fcj-tools"))
+    assert rc == 1 and "overlaps" in out

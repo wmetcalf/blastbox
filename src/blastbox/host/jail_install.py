@@ -74,6 +74,14 @@ _UNIT_DIRS = ("/etc/systemd/system.control", "/run/systemd/system.control",
               "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
               "/run/systemd/generator.late")
 _EXEC_START_RE = re.compile(r"ExecStart\s*=")
+#: every path a helper execs as root (besides its interpreter and script)
+_ROOT_EXEC_FLAGS = ("--firecracker", "--jailer", "--setpriv", "--ip", "--mkfs",
+                    "--apparmor-parser", "--sysctl")
+
+
+def _uplink_netns(spec: str) -> str:
+    """The gateway netns path of an ``--uplink NAME=/run/netns/NS[,k=v...]`` spec."""
+    return spec.partition("=")[2].split(",")[0].strip()
 #: the helper's own defaults, which a unit that omits the flag runs with
 _HELPER_DEFAULTS = {"--uid-min": "200000", "--uid-max": "200999",
                     "--chroot-base": "/srv/blastbox-fc-jail",
@@ -465,12 +473,16 @@ def _helper_units(sysm: System, skip: str) -> "list[dict[str, str]]":
                 except ValueError:
                     toks = val.split()
                 toks = [t.lstrip("@-:+!") if i == 0 else t for i, t in enumerate(toks)]
-                vals = dict(_HELPER_DEFAULTS, **{"--firecracker": "", "--jailer": ""})
+                vals = dict(_HELPER_DEFAULTS, **{k: "" for k in _ROOT_EXEC_FLAGS})
                 vals["interp"] = toks[0] if toks else ""
                 vals["script"] = next((t for t in toks if "fc_jail_helper" in t), "")
+                netns = []
                 for i, tok in enumerate(toks):
                     key, eq, v = tok.partition("=")
-                    if key in vals:
+                    if key == "--uplink":
+                        spec = v if eq else (toks[i + 1] if i + 1 < len(toks) else "")
+                        netns.append(_uplink_netns(spec))
+                    elif key in vals:
                         if eq:
                             vals[key] = v
                         elif i + 1 < len(toks):
@@ -482,6 +494,7 @@ def _helper_units(sysm: System, skip: str) -> "list[dict[str, str]]":
                     raise InstallError(f"{f}: cannot read {', '.join(bad)} of that jail helper "
                                        "(a variable or specifier?); give it literal values so "
                                        "this install can stay clear of them")
+                vals["netns"] = "\n".join(n for n in netns if n)
                 vals["unit"] = str(f)
                 found.append(vals)
     return found
@@ -1030,22 +1043,42 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
     if opts.max_jails is not None and not 1 <= opts.max_jails <= size:
         raise InstallError(f"--max-jails must be 1..{size} (one jail uid per live microVM)")
     units = _helper_units(sysm, lay.unit_name)
+    def overlaps(a: str, b: str) -> bool:
+        """Containment either way, judged as spelled AND as resolved (root-owned links such as
+        /srv -> var/srv must not let one path pass for another)."""
+        aa = {a, _resolve(sysm, a) or a}
+        bb = {b, _resolve(sysm, b) or b}
+        return any(_under(x, (y,)) or _under(y, (x,)) for x in aa for y in bb)
+
+    if overlaps(lay.data_dir, lay.chroot_base):
+        raise InstallError(f"--data-dir {lay.data_dir} and --chroot-base {lay.chroot_base} must "
+                           "not contain each other (the chroot base is the helper's, and "
+                           "uninstall removes it)")
+    my_netns = {_uplink_netns(spec) for spec in opts.uplinks}
+    others: "list[tuple[str, str, set[str]]]" = [
+        (u["unit"], u["--chroot-base"], set(filter(None, u.get("netns", "").split("\n"))))
+        for u in units]
+    for other, m in _manifests(sysm).items():
+        if other != lay.stack and isinstance(m.get("chroot_base"), str):
+            st = m.get("settings") if isinstance(m.get("settings"), dict) else {}
+            ups = (st or {}).get("uplinks") or []
+            others.append((f"stack {other}", m["chroot_base"],
+                           {_uplink_netns(x) for x in ups if isinstance(x, str)}))
+    for who, base, netns in others:
+        if overlaps(base, lay.chroot_base):
+            raise InstallError(f"--chroot-base {lay.chroot_base}: {who} already uses {base}; "
+                               "each helper needs its own")
+        shared = my_netns & netns
+        if shared:
+            raise InstallError(f"--uplink netns {', '.join(sorted(shared))} already belongs to "
+                               f"{who}: one gateway netns per helper (each helper's startup "
+                               "sweep removes the peers it does not own)")
     for u in units:
-        if _under(u["--chroot-base"], (lay.chroot_base,)) or \
-                _under(lay.chroot_base, (u["--chroot-base"],)):
-            raise InstallError(f"--chroot-base {lay.chroot_base}: {u['unit']} already uses "
-                               f"{u['--chroot-base']}; each helper needs its own")
         if Path(u["--socket"]).parent == Path(lay.socket_dir):
             raise InstallError(f"{lay.socket_dir}: already the socket directory of {u['unit']}")
-    for other, m in _manifests(sysm).items():
-        if other != lay.stack and isinstance(m.get("chroot_base"), str) and (
-                _under(m["chroot_base"], (lay.chroot_base,)) or
-                _under(lay.chroot_base, (m["chroot_base"],))):
-            raise InstallError(f"--chroot-base {lay.chroot_base}: stack {other} uses "
-                               f"{m['chroot_base']}")
     # The data dir is handed to the dispatcher uid: it must hold nothing root trusts.
     trusted = [u[k] for u in units
-               for k in ("--chroot-base", "--firecracker", "--jailer", "interp", "script")
+               for k in ("--chroot-base", "interp", "script", *_ROOT_EXEC_FLAGS)
                if u.get(k, "").startswith("/")]
     for other, m in _manifests(sysm).items():
         if other == lay.stack:
@@ -1066,7 +1099,7 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
         if label == "--data-dir":
             data_real = real_path
     for t in trusted:
-        if any(_under(t, (d,)) or _under(d, (t,)) for d in {lay.data_dir, data_real}):
+        if overlaps(t, lay.data_dir) or overlaps(t, data_real):
             raise InstallError(f"--data-dir {lay.data_dir} overlaps {t}, which root trusts; "
                                "the data dir is handed to the blastbox user")
     parent_bad = _owned_chain(sysm, str(Path(data_real).parent))
