@@ -1138,6 +1138,12 @@ def _install(opts: InstallOptions, lay: Layout, sysm: System, r: _Run, uninstall
             ups = (st or {}).get("uplinks") or []
             others.append((f"stack {other}", m["chroot_base"],
                            {_uplink_netns(x) for x in ups if isinstance(x, str)}))
+    for other, m in _manifests(sysm).items():
+        dd = m.get("data_dir")
+        if other != lay.stack and isinstance(dd, str) and overlaps(dd, lay.chroot_base):
+            raise InstallError(f"--chroot-base {lay.chroot_base} overlaps stack {other}'s data "
+                               f"directory {dd} (a chroot base is root's alone, and uninstall "
+                               "removes it)")
     for who, base, netns in others:
         if overlaps(base, lay.chroot_base):
             raise InstallError(f"--chroot-base {lay.chroot_base}: {who} already uses {base}; "

@@ -1389,3 +1389,11 @@ def test_an_unmanaged_mount_unit_is_not_overwritten(tmp_path: Path) -> None:
     rc, out = _install(sysm, chroot_base=Path("/srv/custom-jails"), chroot_tmpfs="40g")
     assert rc == 1 and "no install record owns it" in out
     assert "sdb1" in (d / "srv-custom\\x2djails.mount").read_text()
+
+
+def test_chroot_base_over_another_stacks_data_dir_is_refused(tmp_path: Path) -> None:
+    sysm = FakeSystem(tmp_path)
+    assert _install(sysm, stack="a", data_dir=Path("/srv/apps/data-a"))[0] == 0
+    rc, out = _install(sysm, stack="b", chroot_base=Path("/srv/apps"),
+                       data_dir=Path("/srv/other-data"))
+    assert rc == 1 and "data directory /srv/apps/data-a" in out
