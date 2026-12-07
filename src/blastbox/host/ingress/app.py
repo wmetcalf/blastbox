@@ -80,6 +80,25 @@ _MAX_PLACEMENT_LEN = 32 * 1024
 # Chunk size for streaming a BlobStore artifact (e.g. metadata.json) back to the client
 # without buffering the whole object in this process.
 _STREAM_CHUNK = 1024 * 1024
+# GET /v1/jobs/{id}?wait= long-poll: the longest a request may wait, how often the store is
+# re-read while it does (doubling from the first nap to the last), and how many requests may
+# wait at once (past that, an immediate answer: a waiter costs a store read per nap).
+_MAX_JOB_WAIT_S = 10.0
+_WAIT_FIRST_NAP_S = 0.02
+_WAIT_MAX_NAP_S = 0.25
+_MAX_JOB_WAITERS = int(os.environ.get("BLASTBOX_MAX_JOB_WAITERS", "256") or 256)
+_TERMINAL_STATUSES = frozenset({JobStatus.DONE, JobStatus.FAILED, JobStatus.EXPIRED})
+
+
+def _clamp_wait(wait: float) -> float:
+    """A ``wait`` query value as seconds in [0, _MAX_JOB_WAIT_S]; NaN/negative -> 0."""
+    try:
+        w = float(wait)
+    except (TypeError, ValueError):
+        return 0.0
+    if w != w or w <= 0:
+        return 0.0
+    return min(w, _MAX_JOB_WAIT_S)
 
 
 def _safe_upload_name(raw: str | None) -> str:
@@ -397,6 +416,7 @@ def build_app(
     # Bound concurrent in-memory result-ZIP builds (each up to max_total_artifact_bytes) so a
     # burst of /result requests can't amplify into host memory pressure.
     _result_gate = asyncio.Semaphore(max(1, min(_api_workers, 4)))
+    _wait_gate = asyncio.Semaphore(max(1, _MAX_JOB_WAITERS))
 
     # Bearer auth (requirement 4)
     _api_key = api_key if api_key is not None else os.environ.get("BLASTBOX_API_KEY", "").strip()
@@ -1065,11 +1085,38 @@ def build_app(
         }
 
     @app.get("/v1/jobs/{job_id}")
-    def get_job(job_id: str):
+    async def get_job(job_id: str, wait: float = 0.0):
+        """The job's public view. ``wait`` (seconds, capped at ``_MAX_JOB_WAIT_S``) is a
+        LONG-POLL: the answer comes as soon as the job is terminal, or when ``wait`` runs
+        out, whichever is first -- so a caller that needs a short job's result now (a
+        seal-time rule match) does not pay a poll interval, and does not hammer the store
+        either. ``wait=0`` (the default) answers at once, as before. A client that sends
+        ``wait`` to an older host gets an immediate answer and must poll; nothing breaks.
+
+        The wait holds an event-loop coroutine, not a worker thread: each store read runs
+        in a thread and the gap between reads is ``asyncio.sleep``. The number of
+        concurrent waiters is bounded by ``_wait_gate``; past it the answer is immediate."""
         _validate_job_id(job_id)
-        job = _job_store.get(job_id)
+        budget = _clamp_wait(wait)
+        job = await asyncio.to_thread(_job_store.get, job_id)
         if job is None:
             raise HTTPException(404, "job not found")
+        if budget <= 0 or job.status in _TERMINAL_STATUSES or _wait_gate.locked():
+            return job.to_public_dict()
+        async with _wait_gate:
+            deadline = time.monotonic() + budget
+            nap = _WAIT_FIRST_NAP_S
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                await asyncio.sleep(min(nap, left))
+                nap = min(nap * 2, _WAIT_MAX_NAP_S)
+                job = await asyncio.to_thread(_job_store.get, job_id)
+                if job is None:
+                    raise HTTPException(404, "job not found")
+                if job.status in _TERMINAL_STATUSES:
+                    break
         return job.to_public_dict()
 
     # -------------------------------------------------------------------
