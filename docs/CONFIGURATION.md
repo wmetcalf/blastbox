@@ -535,6 +535,7 @@ registered a different one, in either boot order, including local-versus-remote.
 | Var | Default | Notes |
 |---|---|---|
 | `BLASTBOX_MAX_INPUT` | `104857600` (100 MiB) | Max accepted input-file size (also enforced pre-spool by the ingress 413 body guard). |
+| `BLASTBOX_MAX_JOB_WAITERS` | `256` | How many `GET /v1/jobs/{id}?wait=<s>` long-polls may wait at once (`wait` is capped at 10 s; the answer comes when the job is terminal or `wait` runs out). Past this bound the answer is immediate. `wait` absent or `0` answers at once, as before; an older host ignores it, so clients must still poll. |
 | `BLASTBOX_MAX_METADATA` | `4194304` (4 MiB) | Max size of the worker's `metadata.json`. Set it on every ingress at least as high as on every dispatcher: the attestation route withholds (`404`) the receipt of a result whose envelope exceeds the ingress's envelope ceiling, which is this value but never below 64 MiB. |
 | `BLASTBOX_MAX_ARTIFACT` | `52428800` (50 MiB) | Max size of a **single** output artifact. |
 | `BLASTBOX_MAX_TOTAL_ARTIFACTS` | `524288000` (500 MiB) | Max **total bytes** across all artifacts (a byte cap, despite the name — not a count). |
