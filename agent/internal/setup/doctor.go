@@ -120,7 +120,7 @@ func Doctor(ctx context.Context, o DoctorOptions) []Check {
 			add(Fail, name, "%v", err)
 			filesOK = false
 		} else {
-			add(OK, name, "%s is a regular file only its owner can write", pub[name])
+			add(OK, name, "%s is readable, and only its owner can write it", pub[name])
 		}
 	}
 
@@ -182,7 +182,7 @@ func Doctor(ctx context.Context, o DoctorOptions) []Check {
 	return append(cs, sandboxChecks(cfg, o.GOOS, appArmorAttaches)...)
 }
 
-// checkPublicFile accepts a regular file that group and other cannot write. A CA that another
+// checkPublicFile accepts a readable regular file that group and other cannot write. A CA that another
 // user can replace is not a trust root.
 func checkPublicFile(path string) error {
 	if path == "" {
@@ -198,6 +198,12 @@ func checkPublicFile(path string) error {
 	if st.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("%s has mode %04o: it is writable by group or other", path, st.Mode().Perm())
 	}
+	// The agent reads these at start-up; metadata alone does not show that it can.
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("%s cannot be read: %v", path, err)
+	}
+	f.Close()
 	return nil
 }
 
@@ -399,6 +405,8 @@ func sandboxChecks(cfg *config.Config, goos string, attaches func(*config.Config
 		default:
 			if sum, err := sha256File(nj.Path); err != nil {
 				add(Fail, "nsjail: %v", err)
+			} else if st, err := os.Stat(nj.Path); err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
+				add(Fail, "nsjail: %s is not an executable file", nj.Path)
 			} else if sum != nj.SHA256 {
 				add(Fail, "nsjail: %s does not match the pinned sha256 (it is %s)", nj.Path, sum)
 			} else {

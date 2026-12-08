@@ -370,6 +370,12 @@ func TestSandboxChecksLinux(t *testing.T) {
 	if cs := sandboxChecks(cfg, "linux", attach(false)); status(cs) != Warn {
 		t.Fatalf("allow_missing_apparmor is a warning: %+v", cs)
 	}
+	cfg.Nsjail.AllowMissingAppArmor = false
+	os.Chmod(nsjail, 0o644)
+	if cs := sandboxChecks(cfg, "linux", attach(true)); status(cs) != Fail {
+		t.Fatalf("an nsjail that is not executable must fail: %+v", cs)
+	}
+	os.Chmod(nsjail, 0o755)
 	cfg.Nsjail.SHA256 = strings.Repeat("0", 64)
 	if cs := sandboxChecks(cfg, "linux", attach(true)); status(cs) != Fail {
 		t.Fatalf("a pin mismatch must fail: %+v", cs)
@@ -382,5 +388,21 @@ func TestSandboxChecksLinux(t *testing.T) {
 	cfg.Nsjail = nil
 	if cs := sandboxChecks(cfg, "linux", attach(true)); status(cs) != Fail {
 		t.Fatalf("nsjail engines without [nsjail] must fail: %+v", cs)
+	}
+}
+
+// A certificate or CA that exists but cannot be read stops the agent, so it must fail doctor.
+func TestDoctorUnreadableCertFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	for _, name := range []string{"node.crt", "ca.crt"} {
+		n := newNode(t, "https://127.0.0.1:1", []string{"e1"}, []string{"e1"}, time.Now().Add(6*24*time.Hour))
+		os.Chmod(filepath.Join(n.dir, name), 0o000)
+		cs := Doctor(context.Background(), DoctorOptions{ConfigPath: n.cfg, Offline: true})
+		out, rc := report(cs)
+		if rc != 1 || !strings.Contains(out, "cannot be read") {
+			t.Fatalf("unreadable %s: rc = %d\n%s", name, rc, out)
+		}
 	}
 }
