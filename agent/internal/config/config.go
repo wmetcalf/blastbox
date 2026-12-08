@@ -12,8 +12,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/BurntSushi/toml"
 )
 
 // Config is the agent configuration.
@@ -161,27 +159,14 @@ func sandboxRank(s string) (int, bool) {
 func Load(path string) (*Config, error) { return load(path, runtime.GOOS) }
 
 func load(path, goos string) (*Config, error) {
-	var c Config
-	md, err := toml.DecodeFile(path, &c)
+	c, err := Parse(path)
 	if err != nil {
-		return nil, fmt.Errorf("config %s: %w", path, err)
-	}
-	if un := md.Undecoded(); len(un) > 0 {
-		keys := make([]string, len(un))
-		for i, k := range un {
-			keys[i] = k.String()
-		}
-		return nil, fmt.Errorf("config %s: unknown keys: %s", path, strings.Join(keys, ", "))
-	}
-	// An explicitly blank node_ca_file (say, an empty template variable) is not "unset": falling
-	// back to ca_file would verify node certificates against the ingress TLS root unannounced.
-	if md.IsDefined("node_ca_file") && strings.TrimSpace(c.NodeCAFile) == "" {
-		return nil, fmt.Errorf("config %s: node_ca_file is set but blank; remove it to use ca_file", path)
+		return nil, err
 	}
 	if err := c.validate(goos); err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
-	return &c, nil
+	return c, nil
 }
 
 // CheckIngress reports whether ingress is a bare https://host[:port] URL.
