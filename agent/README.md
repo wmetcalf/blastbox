@@ -48,6 +48,36 @@ to the ingress left over from an old DHCP address made every connect fail with `
 you see that cause: run `route -n get <ingress-host>`, and if it shows a static route, delete
 it (`sudo route -n delete -host <ingress-host>`, run by you, not by the agent).
 
+## Run as a service: `install-service`
+
+```sh
+blastbox-agent install-service --config ~/.config/blastbox-agent/agent.toml            # print only
+blastbox-agent install-service --config ~/.config/blastbox-agent/agent.toml --install  # install, start, probe
+blastbox-agent uninstall-service
+```
+
+Without `--install` it prints the service file to stdout and, on stderr, where `--install` would
+put it and the commands it would run. With `--install` it checks that the config loads, writes
+the file, starts the service and ends with `probe`; its exit status is the probe's.
+
+| | file | started with |
+| --- | --- | --- |
+| macOS | `~/Library/LaunchAgents/io.blastbox.pull-agent.plist` | `launchctl bootstrap gui/<uid>` |
+| Linux, `--scope user` (default) | `~/.config/systemd/user/blastbox-agent.service` | `systemctl --user enable` + `restart` |
+| Linux, `--scope system` (root) | `/etc/systemd/system/blastbox-agent.service` | `systemctl enable` + `restart` |
+
+* Only `--scope system` needs root. On macOS the agent is always a per-user launchd agent in the
+  `gui/<uid>` domain, never a LaunchDaemon; its log is `~/Library/Logs/io.blastbox.pull-agent.log`.
+* The service runs the binary path you invoked, symlinks kept, so
+  `<prefix>/current/blastbox-agent` follows `install.sh` upgrades and rollbacks. `--bin` overrides.
+* A systemd user service stops at logout unless lingering is on (`loginctl enable-linger`).
+* `--scope system --run-as USER` sets `User=`. That user must own `key_file`; the agent refuses a
+  key owned by anyone else. Only that user can load the config, so run `probe` as them.
+* Stopping sends SIGTERM to the agent only (`KillMode=mixed`, 300 s before SIGKILL): it stops
+  claiming and lets running jobs finish.
+* An installed service is replaced only with `--force`. `uninstall-service` removes only a file
+  `install-service` wrote. `--label` changes the launchd label or the unit name.
+
 ## Modem connect sound (off by default)
 
 When enabled, the agent plays a ~4 s dial-up handshake once per process: on the first successful
