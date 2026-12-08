@@ -3,6 +3,57 @@
 Pull worker agent. Build: `CGO_ENABLED=0 go build ./cmd/blastbox-agent` (Go 1.22, stdlib plus
 `BurntSushi/toml`). Checks: `CGO_ENABLED=0 go vet ./... && go test ./... && gofmt -l .`.
 
+## Setup: `blastbox-agent init`
+
+```sh
+blastbox-agent init --ingress https://ingress.example:8443 --node-id mac-1
+```
+
+writes a fully commented `agent.toml` with this OS's defaults and, with `--node-id`, the node key
+and CSR (the same files `enrol` writes; the key never leaves the node). It then prints what is
+left: have the CA host sign `node.csr`, put `node.crt` and `ca.crt` in place, edit the
+`[[engine]]` table, run `probe`.
+
+* Default locations: `~/.config/blastbox-agent/` for `agent.toml`, `node.key`, `node.crt` and
+  `ca.crt`, and `~/.local/state/blastbox-agent` for `state_dir`; as root,
+  `/etc/blastbox-agent/` and `/var/lib/blastbox-agent`. Override with `--dir`, `--config`,
+  `--state-dir`.
+* On Linux it finds `nsjail` (`--nsjail PATH`, else `PATH`, `/usr/local/bin`, `/usr/bin`) and
+  pins its sha256, and looks for the seccomp policy at `/etc/blastbox-agent/seccomp.policy` and
+  `/etc/blastbox/seccomp.policy` (`--seccomp-policy PATH`). What it cannot find is left for you
+  to fill in, with a comment; the sandbox setting is never weakened to make the file load.
+* The config starts with `claim = false` (shadow mode).
+* An existing config is replaced only with `--force`. An existing `node.key` is never replaced.
+* `--print` writes the config to stdout and touches nothing.
+
+## Required config keys
+
+```toml
+ingress = "https://ingress.example:8443"  # bare https://host[:port]
+ca_file = "/etc/blastbox-agent/ca.crt"    # the only TLS root for the ingress
+cert_file = "/etc/blastbox-agent/node.crt"
+key_file = "/etc/blastbox-agent/node.key" # regular file, owned by the agent's user, mode 0600
+state_dir = "/var/lib/blastbox-agent"     # absolute
+claim = false                             # false (default) = shadow: no work is claimed
+
+[[engine]]                                # at least one
+name = "example"                          # ^[a-z0-9][a-z0-9._-]{0,62}$, unique
+argv = ["/path/to/engine", "{input}", "{out}"]  # argv[0] absolute; {input} {out} {scratch}
+output = "dir"                            # "dir" (argv needs {out}) or "stdout-envelope"
+sandbox = "nsjail"                        # "seatbelt" (macOS), "nsjail" (Linux)
+
+[nsjail]                                  # required when any engine uses sandbox = "nsjail"
+path = "/usr/local/bin/nsjail"            # absolute
+sha256 = "<64 lowercase hex>"             # of that binary; a mismatch stops the engine
+seccomp_policy = "/etc/blastbox-agent/seccomp.policy"  # absolute, must exist
+apparmor_profile = "blastbox-sandbox"     # or allow_missing_apparmor = true
+```
+
+The agent refuses unknown keys. `sandbox = "none"` is refused unless the engine also sets
+`min_sandbox = "none"`. Per-engine optional keys (`min_sandbox`, `ro_paths`, `slots`,
+`max_rss_mib`, `max_disk_mib`, `selftest_argv`, `probe_argv`, `accelerators`, `env_params`,
+`param_keys`, `reserved_param_keys`) are listed with their defaults in the file `init` writes.
+
 ## Optional config keys
 
 ```toml

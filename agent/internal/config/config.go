@@ -184,14 +184,22 @@ func load(path, goos string) (*Config, error) {
 	return &c, nil
 }
 
-func (c *Config) validate(goos string) error {
-	u, err := url.Parse(c.Ingress)
+// CheckIngress reports whether ingress is a bare https://host[:port] URL.
+func CheckIngress(ingress string) error {
+	u, err := url.Parse(ingress)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("ingress must be an https:// URL, got %q", c.Ingress)
+		return fmt.Errorf("ingress must be an https:// URL, got %q", ingress)
 	}
 	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery ||
-		u.Fragment != "" || strings.Contains(c.Ingress, "#") {
-		return fmt.Errorf("ingress must be a bare https://host[:port] (no userinfo, path, query or fragment), got %q", c.Ingress)
+		u.Fragment != "" || strings.Contains(ingress, "#") {
+		return fmt.Errorf("ingress must be a bare https://host[:port] (no userinfo, path, query or fragment), got %q", ingress)
+	}
+	return nil
+}
+
+func (c *Config) validate(goos string) error {
+	if err := CheckIngress(c.Ingress); err != nil {
+		return err
 	}
 	if c.IngressUnreachableAfterS != nil && *c.IngressUnreachableAfterS < 15 {
 		return fmt.Errorf("ingress_unreachable_after_s must be >= 15, got %d", *c.IngressUnreachableAfterS)
