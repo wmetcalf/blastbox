@@ -406,3 +406,18 @@ func TestDoctorUnreadableCertFails(t *testing.T) {
 		}
 	}
 }
+
+// An ingress the agent itself refuses fails the check by the shared rule, before any request.
+func TestDoctorIngressNotBare(t *testing.T) {
+	for _, ing := range []string{"http://127.0.0.1:1", "https://u:p@127.0.0.1:1", "https://127.0.0.1:1/api", "https://127.0.0.1:1?x=1"} {
+		n := newNode(t, ing, []string{"e1"}, []string{"e1"}, time.Now().Add(6*24*time.Hour))
+		cs := Doctor(context.Background(), DoctorOptions{ConfigPath: n.cfg, Timeout: time.Second})
+		want := config.CheckIngress(ing)
+		if c := find(t, cs, "ingress"); want == nil || c.Status != Fail || c.Detail != want.Error() {
+			t.Errorf("%s: %+v, want FAIL %v", ing, c, want)
+		}
+		if c := find(t, cs, "session"); c.Status != Skip {
+			t.Errorf("%s: session should be skipped: %+v", ing, c)
+		}
+	}
+}

@@ -12,7 +12,8 @@ blastbox-agent init --ingress https://ingress.example:8443 --node-id mac-1
 writes a fully commented `agent.toml` with this OS's defaults and, with `--node-id`, the node key
 and CSR (the same files `enrol` writes; the key never leaves the node). It then prints what is
 left: have the CA host sign `node.csr`, put `node.crt` and `ca.crt` in place, edit the
-`[[engine]]` table, run `probe`.
+`[[engine]]` table, run `doctor` and `probe`, then `install-service --install` (with
+`--scope system` when `init` ran as root on Linux).
 
 * Default locations: `~/.config/blastbox-agent/` for `agent.toml`, `node.key`, `node.crt` and
   `ca.crt`, and `~/.local/state/blastbox-agent` for `state_dir`; as root,
