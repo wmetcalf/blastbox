@@ -23,6 +23,34 @@ on_connect = "modem"   # "" (default, off) or "modem"
 `blastbox-agent run --config PATH --modem-sound` turns the modem sound on without editing the
 config.
 
+## Check a node: `blastbox-agent doctor`
+
+```sh
+blastbox-agent doctor --config ~/.config/blastbox-agent/agent.toml
+```
+
+prints one line per check (`ok`, `WARN`, `FAIL` or `skip`) and a summary, and exits 1 if any
+check failed. Warnings and skips do not fail it. It changes nothing on disk and never prints
+key material: the key is only compared with the certificate, by public key.
+
+```text
+config              the file parses and has no unknown keys
+key_file            regular file, owned by you, no group/other access
+cert_file, ca_file  regular files that group/other cannot write (node_ca_file too, if set)
+config rules        the agent's own start-up validation (engines, sandbox floor, [nsjail])
+node certificate    chains to the node CA, carries the node EKU, and pairs with key_file
+certificate expiry  WARN in the last third of its lifetime (the renewal window), FAIL once expired
+engine grants       FAIL for an engine configured but not granted by the certificate (it gets
+                    no work); WARN for one granted but not configured
+ingress             GET /v1/healthz over TLS verified with ca_file only; no credentials sent
+session             the node handshake (challenge, signature, token), as the agent does it
+sandbox             macOS: /usr/bin/sandbox-exec. Linux: nsjail matches its pinned sha256, the
+                    seccomp policy exists, the AppArmor profile attaches. WARN for sandbox = "none"
+```
+
+`--offline` skips `ingress` and `session`. `doctor` does not run an engine; `probe` is the proof
+that each engine is confined.
+
 ## Ingress unreachable
 
 The agent tracks the last successful ingress round trip (any HTTP answer, 2xx to 5xx, counts as

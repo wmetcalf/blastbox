@@ -15,6 +15,9 @@ var version = "dev"
 const usage = `usage: blastbox-agent <command>
   run    --config P                 run the agent
   probe  --config P                 probe and self-test every engine; exit 1 if any is red
+  doctor --config P [--offline]     check config, key and certificate files, certificate chain
+                                    and expiry, ingress TLS, session, grants, sandbox
+                                    prerequisites; one line each, exit 1 if any fails
   enrol  --node-id ID --dir DIR     create node.key + node.csr for the CA host to sign
   renew  --config P                 request a certificate renewal now
   version`
@@ -34,6 +37,8 @@ func main() {
 		os.Exit(cmdRun(args))
 	case "probe":
 		os.Exit(cmdProbe(args))
+	case "doctor":
+		os.Exit(cmdDoctor(args, os.Stdout))
 	case "enrol":
 		os.Exit(cmdEnrol(args))
 	case "renew":
