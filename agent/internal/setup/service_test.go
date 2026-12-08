@@ -83,7 +83,7 @@ func TestRenderLaunchdPlist(t *testing.T) {
 
 func TestRenderSystemdUserUnit(t *testing.T) {
 	o := svc(t, "linux", &fakeRun{})
-	o.Bin, o.Config = "/home/w/a b/blastbox-agent", `/home/w/50%/$x/agent.toml`
+	o.Bin, o.Config = "/home/w/a b/5%/$b/blastbox-agent", `/home/w/50%/$x/agent.toml`
 	u, err := RenderService(o)
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +92,7 @@ func TestRenderSystemdUserUnit(t *testing.T) {
 		t.Fatalf("path = %s", u.Path)
 	}
 	for _, want := range []string{
-		`ExecStart="/home/w/a b/blastbox-agent" run --config "/home/w/50%%/$$x/agent.toml"`,
+		`ExecStart="/home/w/a b/5%%/$b/blastbox-agent" run --config "/home/w/50%%/$$x/agent.toml"`,
 		"Restart=always", "KillMode=mixed", "WantedBy=default.target"} {
 		if !strings.Contains(u.Text, want) {
 			t.Errorf("unit lacks %q:\n%s", want, u.Text)

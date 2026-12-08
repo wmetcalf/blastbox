@@ -80,10 +80,16 @@ func (o ServiceOptions) run(argv []string) error {
 	return nil
 }
 
-// systemdQuote renders s as one double-quoted word of an Exec line: no specifier (%) or
+// systemdQuote renders s as one double-quoted argument of an Exec line: no specifier (%) or
 // variable ($) expansion, no word splitting.
 func systemdQuote(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`, `$`, `$$`).Replace(s) + `"`
+}
+
+// systemdQuoteExec is systemdQuote for the program path, the first word of an Exec line.
+// systemd expands specifiers there but not variables, so a literal $ must stay single.
+func systemdQuoteExec(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`).Replace(s) + `"`
 }
 
 func xmlText(s string) string {
@@ -224,7 +230,7 @@ TimeoutStopSec=%[6]d
 
 [Install]
 WantedBy=%[7]s
-`, serviceMarker, deps, systemdQuote(o.Bin), systemdQuote(o.Config), user, stopTimeoutS, wanted)
+`, serviceMarker, deps, systemdQuoteExec(o.Bin), systemdQuote(o.Config), user, stopTimeoutS, wanted)
 	with := func(args ...string) []string { return append(append([]string{}, ctl...), args...) }
 	return &ServiceUnit{Path: path, Text: text, Name: unit,
 		start: [][]string{with("daemon-reload"), with("enable", unit), with("restart", unit)},
