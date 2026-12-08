@@ -23,6 +23,9 @@ var (
 	seccompCandidates = []string{"/etc/blastbox-agent/seccomp.policy", "/etc/blastbox/seccomp.policy"}
 )
 
+// identityFiles are the files init and enrol keep in Dir next to the config.
+var identityFiles = []string{"node.key", "node.csr", "node.crt", "ca.crt", "node-ca.crt"}
+
 // InitOptions are the inputs of `blastbox-agent init`.
 type InitOptions struct {
 	GOOS string // "darwin" or "linux"
@@ -106,6 +109,21 @@ func (o InitOptions) resolve() (InitOptions, error) {
 	for name, p := range map[string]string{"--dir": o.Dir, "--state-dir": o.StateDir, "--config": o.ConfigPath} {
 		if err := absPath(name, p); err != nil {
 			return o, err
+		}
+	}
+	// The config must not land on an identity file: --force would replace the node key (or its
+	// certificate or CA) with TOML.
+	o.ConfigPath = filepath.Clean(o.ConfigPath)
+	for _, name := range identityFiles {
+		id := filepath.Join(o.Dir, name)
+		same := o.ConfigPath == id
+		if a, err := os.Stat(o.ConfigPath); err == nil && !same {
+			if b, err := os.Stat(id); err == nil {
+				same = os.SameFile(a, b) // reached through another name (a symlinked directory)
+			}
+		}
+		if same {
+			return o, fmt.Errorf("--config %s is one of the node's identity files; choose another path", o.ConfigPath)
 		}
 	}
 	if err := config.CheckIngress(o.Ingress); err != nil {

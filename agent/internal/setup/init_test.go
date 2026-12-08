@@ -247,3 +247,36 @@ func TestInitOutputLoads(t *testing.T) {
 		t.Fatalf("config.Load refuses the generated config: %v", err)
 	}
 }
+
+// --config must not name one of the identity files: init --force would replace it with TOML.
+func TestInitRefusesConfigPathOnIdentityFile(t *testing.T) {
+	d := filepath.Join(t.TempDir(), "id")
+	o := InitOptions{GOOS: runtime.GOOS, Dir: d, StateDir: "/s", findNsjail: noNsjail, NodeID: "mac-1"}
+	if err := Init(o, &strings.Builder{}); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := os.ReadFile(filepath.Join(d, "node.key"))
+	for _, name := range []string{"node.key", "node.csr", "node.crt", "ca.crt", "node-ca.crt", "x/../node.key"} {
+		o.ConfigPath, o.Force = filepath.Join(d, name), true
+		if name == "x/../node.key" {
+			o.ConfigPath = d + "/x/../node.key"
+		}
+		if err := Init(o, &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "identity") {
+			t.Errorf("--config %s: want a refusal, got %v", name, err)
+		}
+		if _, err := Render(o); err == nil {
+			t.Errorf("--config %s: Render should refuse too", name)
+		}
+	}
+	alias := filepath.Join(filepath.Dir(d), "alias")
+	if err := os.Symlink(d, alias); err != nil {
+		t.Fatal(err)
+	}
+	o.ConfigPath = filepath.Join(alias, "node.key")
+	if err := Init(o, &strings.Builder{}); err == nil {
+		t.Error("--config reaching node.key through a symlinked directory: want a refusal")
+	}
+	if again, _ := os.ReadFile(filepath.Join(d, "node.key")); len(key) == 0 || string(again) != string(key) {
+		t.Fatal("node.key was replaced")
+	}
+}
