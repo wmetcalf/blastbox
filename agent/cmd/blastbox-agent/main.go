@@ -22,6 +22,11 @@ const usage = `usage: blastbox-agent <command>
                                     prerequisites; one line each, exit 1 if any fails
   enrol  --node-id ID --dir DIR     create node.key + node.csr for the CA host to sign
   renew  --config P                 request a certificate renewal now
+  install-service --config P [--install] [--scope user|system]
+                                    print, or with --install install and start, a launchd
+                                    agent (macOS) or systemd unit (Linux); then run probe
+  uninstall-service [--scope user|system]
+                                    stop the service and remove its file
   version`
 
 func main() {
@@ -47,6 +52,10 @@ func main() {
 		os.Exit(cmdEnrol(args))
 	case "renew":
 		os.Exit(cmdRenew(args))
+	case "install-service":
+		os.Exit(cmdInstallService(args, os.Stdout, os.Stderr, realSvcEnv()))
+	case "uninstall-service":
+		os.Exit(cmdUninstallService(args, os.Stdout, os.Stderr, realSvcEnv()))
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
