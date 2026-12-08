@@ -2,7 +2,9 @@
 # SP-GiST BK-tree index on int8 for fast Hamming-distance queries on
 # perceptual hashes. Upstream says "fixed to build with Postgresql 15";
 # builds clean on 16 against the matching postgresql16-dev headers.
-FROM postgres:16-alpine AS build
+# The Alpine release is pinned: postgres:16-alpine moved to an Alpine release whose
+# repositories no longer carry postgresql16-dev, and the build stage then fails.
+FROM postgres:16-alpine3.22 AS build
 RUN apk add --no-cache git make gcc musl-dev libc-dev postgresql16-dev
 # with_llvm=no skips the optional JIT bitcode build, which wants a specific
 # clang version the alpine base doesn't ship. The .so is what Postgres
@@ -19,7 +21,7 @@ RUN git clone https://github.com/evirma/pg_bktree.git /src \
  && make USE_PGXS=1 with_llvm=no install \
  && ls /usr/local/lib/postgresql/*.so /usr/local/share/postgresql/extension/bktree*
 
-FROM postgres:16-alpine
+FROM postgres:16-alpine3.22
 COPY --from=build /usr/local/lib/postgresql/bktree*.so /usr/local/lib/postgresql/
 COPY --from=build /usr/local/share/postgresql/extension/bktree* /usr/local/share/postgresql/extension/
 COPY init-bktree.sql /docker-entrypoint-initdb.d/01-bktree.sql
