@@ -73,8 +73,11 @@ the file, starts the service and ends with `probe`; its exit status is the probe
 * A systemd user service stops at logout unless lingering is on (`loginctl enable-linger`).
 * `--scope system --run-as USER` sets `User=`. That user must own `key_file`; the agent refuses a
   key owned by anyone else. Only that user can load the config, so run `probe` as them.
-* Stopping sends SIGTERM to the agent only (`KillMode=mixed`, 300 s before SIGKILL): it stops
-  claiming and lets running jobs finish.
+* Stopping sends SIGTERM to the agent only (`KillMode=mixed`): it stops claiming and lets
+  running jobs finish. SIGKILL follows after 3720 s, the longest drain (a 3600 s job deadline
+  plus the agent's graces); an idle agent exits at once.
+* `ca_file`, `node_ca_file`, `cert_file` and `key_file` must be absolute paths: a service does
+  not run in your working directory.
 * An installed service is replaced only with `--force`. `uninstall-service` removes only a file
   `install-service` wrote. `--label` changes the launchd label or the unit name.
 

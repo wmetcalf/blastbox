@@ -280,3 +280,20 @@ func TestUninstallRefusesForeignFile(t *testing.T) {
 		t.Fatal("foreign unit was touched")
 	}
 }
+
+// The agent drains for up to the longest job deadline (the ingress caps it at 3600 s) plus two
+// 30 s graces. The service manager must not SIGKILL it before that.
+func TestStopTimeoutCoversTheDrain(t *testing.T) {
+	if stopTimeoutS < 3600+30+30 {
+		t.Fatalf("stopTimeoutS = %d does not cover a full drain", stopTimeoutS)
+	}
+	for _, goos := range []string{"darwin", "linux"} {
+		u, err := RenderService(svc(t, goos, &fakeRun{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(u.Text, "3720") {
+			t.Errorf("%s: the stop timeout is not in the service file:\n%s", goos, u.Text)
+		}
+	}
+}

@@ -24,8 +24,9 @@ const (
 	// files that carry it.
 	serviceMarker = "written by blastbox-agent install-service"
 	// stopTimeoutS is how long the service manager waits after SIGTERM before SIGKILL. The
-	// agent stops claiming at SIGTERM and lets jobs in flight finish.
-	stopTimeoutS = 300
+	// agent stops claiming at SIGTERM and drains: up to the longest deadline of a job in flight
+	// (the ingress caps a deadline at 3600 s) plus two 30 s graces. An idle agent exits at once.
+	stopTimeoutS = 3720
 )
 
 var (

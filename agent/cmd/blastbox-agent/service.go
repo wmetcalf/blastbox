@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/wmetcalf/blastbox/agent/internal/agent"
 	"github.com/wmetcalf/blastbox/agent/internal/config"
 	"github.com/wmetcalf/blastbox/agent/internal/setup"
@@ -52,6 +54,23 @@ func selfPath() (string, error) {
 		return filepath.Abs(p)
 	}
 	return os.Executable()
+}
+
+// relativeFilePaths names the file keys of the config at path whose value is not absolute. The
+// agent accepts those (resolved against its working directory); a service must not depend on it.
+func relativeFilePaths(path string) ([]string, error) {
+	var c config.Config
+	if _, err := toml.DecodeFile(path, &c); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	var rel []string
+	for _, f := range []struct{ name, value string }{{"ca_file", c.CAFile}, {"node_ca_file", c.NodeCAFile},
+		{"cert_file", c.CertFile}, {"key_file", c.KeyFile}, {"state_dir", c.StateDir}} {
+		if f.value != "" && !filepath.IsAbs(f.value) {
+			rel = append(rel, f.name)
+		}
+	}
+	return rel, nil
 }
 
 func (e svcEnv) options(scope, label string) setup.ServiceOptions {
@@ -105,6 +124,13 @@ func cmdInstallService(args []string, w, errw io.Writer, e svcEnv) int {
 		}
 		return 0
 	}
+	// A service does not start in this shell's working directory.
+	if rel, err := relativeFilePaths(o.Config); err != nil {
+		return fail(fmt.Errorf("%w (nothing was installed)", err))
+	} else if len(rel) > 0 {
+		return fail(fmt.Errorf("%s must be absolute in %s: a service does not run in your working directory (nothing was installed)",
+			strings.Join(rel, ", "), o.Config))
+	}
 	// The agent requires key_file to be owned by the user it runs as, so only that user can
 	// load the config and probe. For a system unit run as someone else, that is not us.
 	other := o.RunAs != "" && o.RunAs != e.user
@@ -113,8 +139,6 @@ func cmdInstallService(args []string, w, errw io.Writer, e svcEnv) int {
 		if cfg, err = config.Load(o.Config); err != nil {
 			return fail(fmt.Errorf("%w (nothing was installed)", err))
 		}
-	} else if _, err := os.Stat(o.Config); err != nil {
-		return fail(fmt.Errorf("%w (nothing was installed)", err))
 	}
 	if err := setup.InstallService(o, w); err != nil {
 		return fail(err)

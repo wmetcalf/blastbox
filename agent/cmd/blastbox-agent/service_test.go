@@ -128,3 +128,34 @@ func TestInstallServiceRefusesBadConfig(t *testing.T) {
 		t.Fatalf("system scope as non-root: rc = %d", rc)
 	}
 }
+
+// A service does not start in the installing shell's directory, so a config that names its
+// files relative to it would load now and fail under the service manager.
+func TestInstallServiceRefusesRelativeFilePaths(t *testing.T) {
+	cfg := loadableConfig(t)
+	d := filepath.Dir(cfg)
+	b, _ := os.ReadFile(cfg)
+	rel := strings.Replace(string(b), `ca_file = "`+d+`/ca.crt"`, `ca_file = "ca.crt"`, 1)
+	if rel == string(b) {
+		t.Fatal("test config not rewritten")
+	}
+	os.WriteFile(cfg, []byte(rel), 0o644)
+	// The relative path resolves here, so config.Load accepts it.
+	wd, _ := os.Getwd()
+	if err := os.Chdir(d); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(wd)
+	for _, extra := range [][]string{nil, {"--scope", "system", "--run-as", "someone-else"}} {
+		r := &svcRec{}
+		e := testEnv(t, "linux", r)
+		var out, errw strings.Builder
+		rc := cmdInstallService(append([]string{"--config", cfg, "--install"}, extra...), &out, &errw, e)
+		if rc != 1 || !strings.Contains(errw.String(), "ca_file") || !strings.Contains(errw.String(), "absolute") {
+			t.Fatalf("%v: rc = %d: %s", extra, rc, errw.String())
+		}
+		if len(r.calls) != 0 || r.probes != 0 {
+			t.Fatalf("%v: ran %q", extra, r.calls)
+		}
+	}
+}
