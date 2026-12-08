@@ -13,6 +13,8 @@ import (
 var version = "dev"
 
 const usage = `usage: blastbox-agent <command>
+  init   [--ingress URL] [--node-id ID] [--dir DIR] [--force]
+                                    write a commented agent.toml with this OS's defaults
   run    --config P                 run the agent
   probe  --config P                 probe and self-test every engine; exit 1 if any is red
   enrol  --node-id ID --dir DIR     create node.key + node.csr for the CA host to sign
@@ -30,6 +32,8 @@ func main() {
 	switch os.Args[1] {
 	case "version":
 		fmt.Printf("blastbox-agent %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+	case "init":
+		os.Exit(cmdInit(args, os.Stdout))
 	case "run":
 		os.Exit(cmdRun(args))
 	case "probe":
