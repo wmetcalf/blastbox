@@ -1,8 +1,6 @@
 package setup
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -56,19 +54,6 @@ func detectNsjail() string {
 		}
 	}
 	return ""
-}
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // tomlString renders s as a TOML basic string. A control character is refused rather than
@@ -153,7 +138,7 @@ func Render(o InitOptions) (string, error) {
 #
 # Keys marked REQUIRED must be set; the agent refuses to start without them, and refuses any
 # key it does not know. Optional keys are commented out and show their default.
-# Check this file:  blastbox-agent probe --config %[2]s
+# Check this file:  blastbox-agent doctor --config %[2]s
 
 # REQUIRED. The ingress, as a bare https://host[:port]: no path, query, fragment or userinfo.
 ingress = %[3]s
@@ -257,7 +242,7 @@ func renderNsjail(b *strings.Builder, o InitOptions) error {
 		path = find()
 	}
 	if path != "" {
-		s, err := fileSHA256(path)
+		s, err := sha256File(path)
 		if err != nil {
 			return fmt.Errorf("nsjail: %w", err)
 		}
@@ -361,6 +346,13 @@ func Init(o InitOptions, w io.Writer) error {
 		step("set ingress in %s", o.ConfigPath)
 	}
 	step("edit the [[engine]] table in %s", o.ConfigPath)
-	step("blastbox-agent probe --config %s", o.ConfigPath)
+	step("check the config, files, certificate and ingress: blastbox-agent doctor --config %s", o.ConfigPath)
+	step("prove every engine is confined: blastbox-agent probe --config %s", o.ConfigPath)
+	scope := ""
+	if o.Root && o.GOOS == "linux" {
+		scope = " --scope system" // the root defaults (/etc, /var/lib) belong to a system unit
+	}
+	step("run it as a service: blastbox-agent install-service --config %s --install%s (without --install it only prints the service file)",
+		o.ConfigPath, scope)
 	return nil
 }

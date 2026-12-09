@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"sort"
@@ -294,8 +293,9 @@ func grantsCheck(info *config.NodeInfo, cfg *config.Config) Check {
 // no redirects), sending no credentials. Any HTTP answer proves the round trip.
 func ingressCheck(ctx context.Context, cfg *config.Config, o DoctorOptions) Check {
 	const name = "ingress"
-	if u, err := url.Parse(cfg.Ingress); err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
-		return Check{Fail, name, "ingress is not an https://host[:port] URL"}
+	// The agent's own rule: no request is built from a URL the agent would refuse.
+	if err := config.CheckIngress(cfg.Ingress); err != nil {
+		return Check{Fail, name, err.Error()}
 	}
 	caPEM, err := os.ReadFile(cfg.CAFile)
 	if err != nil {

@@ -280,3 +280,29 @@ func TestInitRefusesConfigPathOnIdentityFile(t *testing.T) {
 		t.Fatal("node.key was replaced")
 	}
 }
+
+// The next steps name the commands as they exist: doctor, probe, install-service.
+func TestInitNextSteps(t *testing.T) {
+	for _, tc := range []struct {
+		goos  string
+		root  bool
+		scope bool
+	}{{"linux", false, false}, {"linux", true, true}, {"darwin", false, false}, {"darwin", true, false}} {
+		d := filepath.Join(t.TempDir(), "id")
+		p := filepath.Join(d, "agent.toml")
+		var out strings.Builder
+		o := InitOptions{GOOS: tc.goos, Root: tc.root, Dir: d, StateDir: filepath.Join(d, "state"), findNsjail: noNsjail}
+		if err := Init(o, &out); err != nil {
+			t.Fatal(err)
+		}
+		doctor := strings.Index(out.String(), "blastbox-agent doctor --config "+p)
+		probe := strings.Index(out.String(), "blastbox-agent probe --config "+p)
+		svc := strings.Index(out.String(), "blastbox-agent install-service --config "+p+" --install")
+		if doctor < 0 || probe < doctor || svc < probe {
+			t.Fatalf("%+v: next steps should be doctor, probe, install-service:\n%s", tc, out.String())
+		}
+		if got := strings.Contains(out.String(), "--install --scope system"); got != tc.scope {
+			t.Fatalf("%+v: --scope system = %v:\n%s", tc, got, out.String())
+		}
+	}
+}
