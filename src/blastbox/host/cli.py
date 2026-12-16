@@ -1539,7 +1539,21 @@ def _claim_key_cmd(args: argparse.Namespace) -> int:
 
     from blastbox.host.jobs.base import ClaimKeyRegistry
     from blastbox.host.jobs.factory import build_job_store_from_env
-    from blastbox.host.node_auth import SECRET_FILE_ENV
+    from blastbox.host.node_auth import PEPPER_FILE_ENV, SECRET_FILE_ENV, resolve_pepper
+
+    if args.claim_key_cmd == "pepper-init":
+        # Local only: no queue, no fleet. Never overwrites, never prints the value.
+        from blastbox.host.node_auth import write_pepper
+        try:
+            path = write_pepper(args.out)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"wrote a new pepper to {path} (0600; the value is not printed). Copy it to the "
+              f"SAME path on every ingress host, set {PEPPER_FILE_ENV}={path} on all of them, "
+              f"and restart them together: until every host has it they sign node challenges "
+              f"with different keys. Node sessions re-handshake on their own.")
+        return 0
 
     # THE OVERRIDE WINS AT RUNTIME, SO IT WINS HERE. `resolve_claim_secret` returns the file
     # before it ever touches the store, so reporting the store's row on such a host answers a
@@ -1597,19 +1611,25 @@ def _claim_key_cmd(args: argparse.Namespace) -> int:
     # keyless ingress, which is exactly the split that breaks node sessions.
     import hmac as _hmac
 
-    api_key = (_os.environ.get("BLASTBOX_API_KEY") or "").strip()
-    if api_key:
-        effective = _hmac.new(api_key.encode(), bytes.fromhex(current),
-                              hashlib.sha256).digest()
+    try:
+        pepper, source = resolve_pepper((_os.environ.get("BLASTBOX_API_KEY") or "").strip()
+                                        or None)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if pepper:
+        effective = _hmac.new(pepper, bytes.fromhex(current), hashlib.sha256).digest()
         digest = hashlib.sha256(effective).hexdigest()[:12]
-        print(f"recorded, peppered with BLASTBOX_API_KEY (effective fingerprint {digest}). "
-              f"Compare this across ingress hosts -- it differs if their API keys differ, "
-              f"which is what splits node sessions. The key itself is never printed.")
+        by = (f"the {PEPPER_FILE_ENV} file" if source == "file" else "BLASTBOX_API_KEY")
+        print(f"recorded, peppered with {by} (effective fingerprint {digest}). Compare this "
+              f"across ingress hosts -- it differs if their peppers differ, which is what "
+              f"splits node sessions. The key itself is never printed.")
     else:
         digest = hashlib.sha256(current.encode()).hexdigest()[:12]
-        print(f"recorded, NOT peppered -- BLASTBOX_API_KEY is unset here (fingerprint "
-              f"{digest}). A host that HAS an API key resolves a different effective key, so "
-              f"compare this only against other unkeyed hosts. The key itself is never printed.")
+        print(f"recorded, NOT peppered -- neither {PEPPER_FILE_ENV} nor BLASTBOX_API_KEY is "
+              f"set here (fingerprint {digest}). A host that HAS a pepper resolves a different "
+              f"effective key, so compare this only against other unpeppered hosts. The key "
+              f"itself is never printed.")
     return 0
 
 
@@ -2712,6 +2732,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pk_reset.add_argument("--yes", action="store_true",
                           help="confirm every ingress on this queue is stopped")
+    pk_pep = pks.add_parser(
+        "pepper-init",
+        help="create a pepper file for BLASTBOX_CLAIM_PEPPER_FILE, so the node signing key no "
+             "longer depends on BLASTBOX_API_KEY (never overwrites; the value is not printed)")
+    pk_pep.add_argument("--out", required=True, help="path to create (0600)")
     pk.set_defaults(func=_claim_key_cmd)
 
     pak = sub.add_parser(

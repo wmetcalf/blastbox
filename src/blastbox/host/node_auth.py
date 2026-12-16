@@ -176,6 +176,72 @@ def challenge_secret(pki_dir: "Path | str") -> bytes:
     return data
 
 
+#: A FILE holding the pepper for the store-held node signing key (see
+#: :func:`resolve_claim_secret`). A path, never the value. When unset, the API key is the pepper,
+#: as before -- which couples two secrets: rotating BLASTBOX_API_KEY silently changes the node
+#: signing key, and anyone holding the API key holds half of it. Set this on EVERY ingress at
+#: once (a host peppering differently signs challenges its peers reject).
+PEPPER_FILE_ENV = "BLASTBOX_CLAIM_PEPPER_FILE"
+_MIN_PEPPER_BYTES = 32
+_MAX_PEPPER_BYTES = 4096
+
+
+def resolve_pepper(api_key: str | None) -> tuple[bytes | None, str]:
+    """(pepper, source) for the store-held node signing key; source is ``file``, ``api-key`` or
+    ``none``.
+
+    A CONFIGURED FILE THAT CANNOT BE USED RAISES. Falling back to the API key there would make
+    this host sign with a different effective key from its peers -- the multi-host split this
+    machinery exists to prevent -- so a missing, short, linked or group/other-readable file is
+    a refusal to start, not a quiet downgrade.
+    """
+    import stat as _stat
+
+    raw_path = os.environ.get(PEPPER_FILE_ENV, "").strip()
+    if raw_path:
+        path = Path(raw_path)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as exc:
+            raise RuntimeError(f"{PEPPER_FILE_ENV}={path}: cannot open it ({exc})") from exc
+        try:
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"{PEPPER_FILE_ENV}={path}: not a regular file")
+            if st.st_mode & 0o077:
+                raise RuntimeError(
+                    f"{PEPPER_FILE_ENV}={path}: mode {st.st_mode & 0o777:o} lets other users "
+                    "read it; chmod 600")
+            data = os.read(fd, _MAX_PEPPER_BYTES + 1)
+        finally:
+            os.close(fd)
+        data = data.strip()
+        if len(data) > _MAX_PEPPER_BYTES:
+            raise RuntimeError(f"{PEPPER_FILE_ENV}={path}: over {_MAX_PEPPER_BYTES} bytes")
+        if len(data) < _MIN_PEPPER_BYTES:
+            raise RuntimeError(
+                f"{PEPPER_FILE_ENV}={path}: under {_MIN_PEPPER_BYTES} bytes (a truncated "
+                "write?); create one with `blastbox claim-key pepper-init --out PATH`")
+        return data, "file"
+    if api_key:
+        return api_key.encode(), "api-key"
+    return None, "none"
+
+
+def write_pepper(path: "Path | str") -> Path:
+    """Create a new pepper file (64 hex chars of 32 random bytes), 0600, never overwriting."""
+    import secrets
+
+    p = Path(path)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(secrets.token_hex(_MIN_PEPPER_BYTES) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return p
+
+
 def resolve_claim_secret(job_store: object, pki_dir: "Path | str", *,
                          pepper: bytes | None = None) -> bytes:
     """The key every ingress process must agree on, resolved ONCE at route registration.
@@ -197,7 +263,8 @@ def resolve_claim_secret(job_store: object, pki_dir: "Path | str", *,
     backup -- and a plaintext signing key there lets any of them mint a session for ANY node id
     with no certificate and no challenge. "Widens nothing" was wrong for those. So the effective
     key is HMAC(pepper, stored): the queue holds a random half, and the pepper is something every
-    ingress host already shares and a queue reader does not -- `build_app` passes the API key.
+    ingress host already shares and a queue reader does not -- `build_app` passes
+    :func:`resolve_pepper`'s: the ``BLASTBOX_CLAIM_PEPPER_FILE`` file, else the API key.
     Without a pepper (no API key configured) the stored value IS the key and a warning says so:
     then it is exactly as private as the queue, which the operator has chosen.
 
@@ -238,11 +305,11 @@ def resolve_claim_secret(job_store: object, pki_dir: "Path | str", *,
         if pepper:
             return hmac.new(pepper, key, hashlib.sha256).digest()
         logging.getLogger("blastbox.host.node_auth").warning(
-            "the node signing key is held on the job queue with no pepper (no BLASTBOX_API_KEY "
-            "configured), so it is exactly as private as the queue: any credential that can "
-            "read the queue -- a replica, a backup, a reporting login -- can mint node "
-            "sessions. Set BLASTBOX_API_KEY on every ingress, or hold the key in a file with "
-            "%s.", SECRET_FILE_ENV)
+            "the node signing key is held on the job queue with no pepper (neither %s nor "
+            "BLASTBOX_API_KEY configured), so it is exactly as private as the queue: any "
+            "credential that can read the queue -- a replica, a backup, a reporting login -- can "
+            "mint node sessions. Set %s on every ingress, or hold the key in a file with %s.",
+            PEPPER_FILE_ENV, PEPPER_FILE_ENV, SECRET_FILE_ENV)
         return key
 
     logging.getLogger("blastbox.host.node_auth").warning(

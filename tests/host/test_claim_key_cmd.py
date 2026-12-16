@@ -12,11 +12,11 @@ import argparse
 import pytest
 
 from blastbox.host import cli
-from blastbox.host.node_auth import SECRET_FILE_ENV
+from blastbox.host.node_auth import PEPPER_FILE_ENV, SECRET_FILE_ENV
 
 
 def run(monkeypatch, capsys, *, sub="show", yes=False, env=None):
-    for k in ("BLASTBOX_DATABASE_URL", "BLASTBOX_API_KEY", SECRET_FILE_ENV):
+    for k in ("BLASTBOX_DATABASE_URL", "BLASTBOX_API_KEY", SECRET_FILE_ENV, PEPPER_FILE_ENV):
         monkeypatch.delenv(k, raising=False)
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
@@ -99,3 +99,48 @@ def test_a_store_that_cannot_record_a_key_says_which(monkeypatch, capsys, sub, t
     rc, out = run(monkeypatch, capsys, sub=sub, yes=True,
                   env={"BLASTBOX_DATABASE_URL": f"sqlite:///{tmp_path/'q.db'}"})
     assert rc == 1 and "NoRegistry" in out
+
+
+def test_a_pepper_file_decouples_the_key_from_the_api_key(monkeypatch, capsys, tmp_path):
+    """With BLASTBOX_CLAIM_PEPPER_FILE set, rotating the API key must not change the effective
+    node signing key, and the fingerprint must say which pepper it used."""
+    dsn = f"sqlite:///{tmp_path/'q.db'}"
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", dsn)
+    from blastbox.host.jobs.factory import build_job_store_from_env
+
+    build_job_store_from_env().claim_signing_key("ef" * 32)
+    pep = tmp_path / "pepper"
+    rc = cli._claim_key_cmd(argparse.Namespace(claim_key_cmd="pepper-init", out=str(pep)))
+    assert rc == 0 and pep.stat().st_mode & 0o777 == 0o600
+    assert pep.read_text().strip() not in capsys.readouterr().out
+    env = {"BLASTBOX_DATABASE_URL": dsn, PEPPER_FILE_ENV: str(pep)}
+    _rc, a = run(monkeypatch, capsys, env={**env, "BLASTBOX_API_KEY": "one"})
+    _rc, b = run(monkeypatch, capsys, env={**env, "BLASTBOX_API_KEY": "two"})
+    _rc, legacy = run(monkeypatch, capsys, env={"BLASTBOX_DATABASE_URL": dsn,
+                                                "BLASTBOX_API_KEY": "one"})
+
+    def fp(text):
+        return text.split("fingerprint ")[1].split(")")[0].strip()
+    assert fp(a) == fp(b) and fp(a) != fp(legacy)
+    assert PEPPER_FILE_ENV in a
+
+
+def test_pepper_init_never_overwrites(monkeypatch, capsys, tmp_path):
+    pep = tmp_path / "pepper"
+    pep.write_text("x" * 64)
+    rc = cli._claim_key_cmd(argparse.Namespace(claim_key_cmd="pepper-init", out=str(pep)))
+    assert rc == 1 and pep.read_text() == "x" * 64
+
+
+def test_an_unusable_pepper_file_is_an_error_not_a_fallback(monkeypatch, capsys, tmp_path):
+    dsn = f"sqlite:///{tmp_path/'q.db'}"
+    monkeypatch.setenv("BLASTBOX_DATABASE_URL", dsn)
+    from blastbox.host.jobs.factory import build_job_store_from_env
+    build_job_store_from_env().claim_signing_key("ab" * 32)
+    pep = tmp_path / "pepper"
+    pep.write_text("short")
+    pep.chmod(0o600)
+    monkeypatch.setenv(PEPPER_FILE_ENV, str(pep))
+    monkeypatch.setenv("BLASTBOX_API_KEY", "k")
+    rc = cli._claim_key_cmd(argparse.Namespace(claim_key_cmd="show", yes=False))
+    assert rc == 1 and "under 32 bytes" in capsys.readouterr().err
