@@ -625,3 +625,51 @@ def test_an_oversized_token_is_refused_at_mint_and_never_recorded(rig):
     with pytest.raises(ValueError, match="characters"):
         node_enrol.create_token(ca, ca_dir, kind="server", sub="ing", sans=sans)
     assert node_enrol.list_ledger(ca_dir) == []
+
+
+def test_scoped_ipv6_sans_are_refused_at_mint(rig):
+    ca, _, _ = rig
+    with pytest.raises(ValueError):
+        node_enrol.mint_token(ca, kind="server", sub="ing", sans=["fe80::1%eth0"])
+
+
+def test_resume_never_propagates_a_same_key_cert_with_other_grants(rig, monkeypatch):
+    ca, ca_dir, ing = rig
+    k = _key()
+    old_cert = ca.sign_node_csr(_csr(k, "mac1"), node_id="mac1",
+                                grants=pki.NodeGrants(engines=("williamtells", "clamav")), days=7)
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    csr = _csr(k, "mac1")
+    node_enrol.present(ing, token, csr)
+    monkeypatch.setattr(node_enrol, "_replace_file",
+                        lambda *a: (_ for _ in ()).throw(OSError(5, "disk")))
+    _drain(ca, ca_dir, ing)                             # marked used, nothing published
+    monkeypatch.undo()
+    (ing / "node-mac1.crt").write_bytes(old_cert)       # restored by a hostile ingress
+    out = dict(_drain(ca, ca_dir, ing))
+    assert "under other grants" in out[f"enrol {p['jti']} (node mac1)"]
+    assert not (ca_dir / "node-mac1.crt").exists()
+
+
+def test_revoke_node_still_removes_certs_when_the_token_ledger_is_locked(rig, monkeypatch,
+                                                                         capsys):
+    from blastbox.host import cli
+    ca, ca_dir, ing = rig
+    token, _ = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    node_enrol.present(ing, token, _csr(_key(), "mac1"))
+    _drain(ca, ca_dir, ing)
+    assert (ca_dir / "node-mac1.crt").exists()
+
+    def stuck(*a, **k):
+        raise TimeoutError("renewal lock held")
+    monkeypatch.setattr(node_enrol, "revoke_tokens_for", stuck)
+    rc = cli.main(["pki", "--dir", str(ca_dir), "revoke-node", "--node-id", "mac1"])
+    assert rc == 1 and not (ca_dir / "node-mac1.crt").exists()
+    assert "join tokens" in capsys.readouterr().err
+
+
+def test_revoke_tokens_for_without_a_ledger_takes_no_lock(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("locked with no ledger")
+    monkeypatch.setattr(node_renew, "_locked", boom)
+    assert node_enrol.revoke_tokens_for(tmp_path, "mac1") == []

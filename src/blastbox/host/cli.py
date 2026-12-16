@@ -1672,12 +1672,15 @@ def _pki_cmd(args: argparse.Namespace) -> int:
         from blastbox.host.node_renew import PartialRevoke
         # Join tokens FIRST: a partial or failed certificate revoke below must not leave a
         # token that re-enrols the node on the next drain.
+        # A failure here never blocks the certificate removal below (emergency revocation
+        # must not wait on the renewal lock); it is reported and fails the command.
         from blastbox.host.node_enrol import revoke_tokens_for
+        token_error: str | None = None
+        tokens: list[str] = []
         try:
             tokens = revoke_tokens_for(pki_dir, args.node_id)
-        except (OSError, ValueError) as exc:
-            print(f"error: cannot revoke {args.node_id}'s join tokens: {exc}", file=sys.stderr)
-            return 1
+        except Exception as exc:  # noqa: BLE001 - lock timeout, I/O: report, keep revoking
+            token_error = f"cannot revoke {args.node_id}'s join tokens: {exc}"
         for jti in tokens:
             print(f"revoked join token {jti}")
         try:
@@ -1688,12 +1691,18 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             for path in exc.removed:
                 print(f"removed {path}")
             print(f"error: {exc}", file=sys.stderr)
+            if token_error:
+                print(f"error: {token_error}", file=sys.stderr)
             return 1
         except (OSError, ValueError) as exc:   # bad id, unreadable CA
             print(f"error: {exc}", file=sys.stderr)
             return 1
         for path in removed:
             print(f"removed {path}")
+        if token_error:
+            print(f"error: {token_error} (certificates above were still removed; re-run "
+                  "once the renewal lock is free)", file=sys.stderr)
+            return 1
         if not removed and not tokens:
             print(f"error: no certificate for {args.node_id} found; nothing revoked",
                   file=sys.stderr)

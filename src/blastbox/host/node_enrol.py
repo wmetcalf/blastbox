@@ -191,7 +191,7 @@ def _valid_san(s: str) -> bool:
     try:
         # Canonical form only: the issued certificate holds the parsed address, and the
         # enrollee compares its SANs with the token's as strings.
-        return str(ipaddress.ip_address(s)) == s
+        return "%" not in s and str(ipaddress.ip_address(s)) == s   # no scope id: not encodable
     except ValueError:
         return bool(_DNS_RE.fullmatch(s))
 
@@ -531,6 +531,8 @@ def revoke_tokens_for(pki_dir: Path, sub: str) -> list[str]:
     finished (a crash-window resume). ``revoke-node`` calls this BEFORE deleting certificates,
     so neither a partial revoke nor a drain in between leaves one able to enrol the node."""
     out: list[str] = []
+    if not _ledger_dir(pki_dir).is_dir():
+        return out                          # never minted a token here: nothing to lock for
     with node_renew._locked([Path(pki_dir)]):
         for rec in list_ledger(pki_dir):
             p = rec.get("payload") or {}
@@ -731,6 +733,14 @@ def _write_at(dfd: int, name: str, data: bytes) -> None:
             os.unlink(tmp, dir_fd=dfd)
 
 
+def _cert_grants(ca: CertAuthority, pem: bytes) -> Any:
+    try:
+        ident = node_identity(ca, pem, allow_expired=True)
+    except Exception:                                   # noqa: BLE001
+        return None
+    return ident.grants if ident is not None else None
+
+
 def _cert_slot(ca: CertAuthority, d: Path, sub: str) -> tuple[Path | None, str | None]:
     """Where to write ``sub``'s new certificate in ``d``: ``node-<sub>.crt`` unless it holds
     something that is not one of this CA's certificates for ``sub`` (then a reason)."""
@@ -892,6 +902,11 @@ def _enrol_one(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[
             if cur is not None:
                 mine = [p for _, p in [(cur.path, cur.pem), *cur.others]
                         if _cert_key_fp(p.decode()) == fp]
+                if mine and any(_cert_grants(ca, p) != tok.grants for p in mine):
+                    # Same key, other grants: not this enrolment's certificate (an older one,
+                    # or one a hostile ingress restored). Never propagate it.
+                    return _refuse(label, f"node {tok.sub} holds a certificate for this key "
+                                          "under other grants; revoke-node first")
                 if mine:
                     published = published or mine[0]
                     continue                                    # already published here
