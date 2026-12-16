@@ -189,8 +189,9 @@ def _names(v: object, what: str, *, allowed: tuple[str, ...] | None = None) -> l
 
 def _valid_san(s: str) -> bool:
     try:
-        ipaddress.ip_address(s)
-        return True
+        # Canonical form only: the issued certificate holds the parsed address, and the
+        # enrollee compares its SANs with the token's as strings.
+        return str(ipaddress.ip_address(s)) == s
     except ValueError:
         return bool(_DNS_RE.fullmatch(s))
 
@@ -771,6 +772,9 @@ def drain(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[Path]
                 continue
             jti = name[:-len(".json")]
             label = f"enrol {jti}"
+            with contextlib.suppress(OSError):
+                if stat.S_ISDIR(os.lstat(name, dir_fd=dfd).st_mode):
+                    continue                    # another org's queue (enrol/<org>/), not ours
             if not _JTI_RE.fullmatch(jti):
                 node_renew._discard(name, dfd)
                 out.append((label, "refused: not a join-token queue entry"))

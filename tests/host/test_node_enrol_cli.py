@@ -307,3 +307,14 @@ def test_enrol_server_crash_between_installs_recovers_on_rerun(coord, tmp_path, 
                  "--out-dir", str(out)]) == 0
     ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(
         out / "server.crt", out / "server.key")
+
+
+def test_enrol_server_forged_token_is_an_error_not_a_traceback(coord, tmp_path, capsys):
+    ca, ca_dir, _, _ = coord
+    token = _server_token(ca, ca_dir)
+    head, body, sig = token.split(".")
+    forged = ".".join([head, body, sig[:-4] + ("AAAA" if sig[-4:] != "AAAA" else "BBBB")])
+    (tmp_path / "t").write_text(forged)
+    assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
+                 "--out-dir", str(tmp_path / "tls")]) == 1
+    assert "error:" in capsys.readouterr().err

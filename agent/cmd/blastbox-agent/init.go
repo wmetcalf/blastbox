@@ -51,6 +51,10 @@ func cmdInit(args []string, w io.Writer) int {
 		}
 		o.CAFile = abs
 	}
+	if *tokenFile != "" && (o.NodeID != "" || *print) {
+		fmt.Fprintln(os.Stderr, "blastbox-agent init: --token-file takes the node id from the token; not with --node-id or --print")
+		return 2
+	}
 	if *print {
 		text, err := setup.Render(o)
 		if err != nil {

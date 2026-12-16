@@ -511,3 +511,19 @@ def test_an_unreadable_existing_entry_does_not_recurse(rig):
     os.symlink("/nonexistent", q / f"{p['jti']}.json")
     with pytest.raises(OSError, match="unreadable"):
         node_enrol.present(ing, token, _csr(_key(), "mac1"))
+
+
+def test_non_canonical_ip_sans_are_refused_at_mint(rig):
+    ca, _, _ = rig
+    with pytest.raises(ValueError):
+        node_enrol.mint_token(ca, kind="server", sub="ing", sans=["2001:DB8::1"])
+    node_enrol.mint_token(ca, kind="server", sub="ing", sans=["2001:db8::1", "10.0.0.1"])
+
+
+def test_default_drain_leaves_an_org_queue_named_like_an_entry(rig):
+    ca, ca_dir, ing = rig
+    org_q = ing / "enrol" / "acme.json"
+    org_q.mkdir(parents=True, mode=0o700)
+    (org_q / "keep").write_text("x")
+    _drain(ca, ca_dir, ing)
+    assert (org_q / "keep").exists()

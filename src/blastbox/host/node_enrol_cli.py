@@ -294,7 +294,7 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
         ca_pem, tls = _pinned_ca(url, p["ca"], args.ca_file)
         node_enrol.verify_token(TrustAnchor(x509.load_pem_x509_certificate(ca_pem)), token,
                                 check_exp=False)
-    except (OSError, RuntimeError, ValueError, ssl.SSLError) as exc:
+    except (OSError, RuntimeError, ValueError, ssl.SSLError, node_enrol.EnrolRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     out.mkdir(parents=True, exist_ok=True)
