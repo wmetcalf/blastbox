@@ -3,6 +3,31 @@
 Pull worker agent. Build: `CGO_ENABLED=0 go build ./cmd/blastbox-agent` (Go 1.22, stdlib plus
 `BurntSushi/toml`). Checks: `CGO_ENABLED=0 go vet ./... && go test ./... && gofmt -l .`.
 
+## One-command enrolment: a join token
+
+On the CA host (it holds the CA key; grants are bound into the token, never added later):
+
+```sh
+blastbox pki join-token create --node-id mac-1 --engine williamtells --runtime seatbelt \
+  --url https://ingress.example:8443        # prints the token on stdout; single use, 1 h TTL
+```
+
+On the node, with the token on stdin (never in argv):
+
+```sh
+blastbox-agent init --token-file -          # enrol, then write agent.toml (one command)
+blastbox-agent enrol --token-file -         # or: enrol only, into an existing --dir
+```
+
+The agent generates `node.key` (0600) here, fetches the CA from the ingress and accepts it only if
+its sha256 matches the token's pin, verifies the token, and POSTs `{token, csr_pem}` to
+`/v1/nodes/enrol` until the CA host's `renew-pending` timer has signed it (exit 3 if `--wait`
+runs out; re-running resumes with the same key). It installs `node.crt` and `ca.crt` after
+checking the chain, the node EKU, the CN and the key. Renewal afterwards is the usual online
+renewal. Pass `--ca-file` when the ingress's TLS certificate is not from the node CA (the pinned
+CA is then written to `node-ca.crt`; set `node_ca_file`). Design:
+`docs/superpowers/specs/2026-12-16-join-token-enrolment.md`.
+
 ## Setup: `blastbox-agent init`
 
 ```sh

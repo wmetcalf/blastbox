@@ -35,3 +35,35 @@ func TestCmdInit(t *testing.T) {
 		t.Fatal("--print wrote to disk")
 	}
 }
+
+func TestCmdEnrolUsage(t *testing.T) {
+	for _, args := range [][]string{
+		{},
+		{"--node-id", "n"},
+		{"--token-file", "-", "--node-id", "n"},
+		{"stray"},
+	} {
+		if rc := cmdEnrol(args); rc != 2 {
+			t.Errorf("%v = %d, want 2", args, rc)
+		}
+	}
+}
+
+func TestReadTokenNeverFromArgv(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "tok")
+	os.WriteFile(f, []byte("  bbjt1.a.b\n"), 0o600)
+	if got, err := readToken(f, nil); err != nil || got != "bbjt1.a.b" {
+		t.Fatalf("file: %q %v", got, err)
+	}
+	if got, err := readToken("-", strings.NewReader("bbjt1.c.d\n")); err != nil || got != "bbjt1.c.d" {
+		t.Fatalf("stdin: %q %v", got, err)
+	}
+}
+
+func TestCmdInitTokenRefusesNodeID(t *testing.T) {
+	d := t.TempDir()
+	var out strings.Builder
+	if rc := cmdInit([]string{"--dir", d, "--state-dir", d, "--token-file", "-", "--node-id", "n"}, &out); rc != 2 {
+		t.Fatalf("rc = %d", rc)
+	}
+}

@@ -46,13 +46,18 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa  # noqa: E402
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID  # noqa: E402
 
 from blastbox import attest_wire  # noqa: E402
-from blastbox.host import node_auth, node_observation, node_renew, node_tar, pki  # noqa: E402
+from blastbox.host import (  # noqa: E402
+    node_auth, node_enrol, node_observation, node_renew, node_tar, pki,
+)
 from blastbox.worker.sandbox import nsjail, seatbelt  # noqa: E402
 from blastbox.worker.sandbox.base import Mount, SandboxRequest  # noqa: E402
 
 OUT = ROOT / "conformance" / "v1"
 OUT_V2 = ROOT / "conformance" / "v2"
-VERSIONS = ("v1", "v2")
+#: Join-token vectors live in their own directory: they are not a node-protocol version, and
+#: v1/v2 are frozen. Generated (RFC 6979) from v2's committed test CA, so --check regenerates.
+JOIN_TOKEN = "join_token_v1"
+VERSIONS = ("v1", "v2", JOIN_TOKEN)
 
 
 def version_dir(version: str) -> Path:
@@ -1893,6 +1898,125 @@ def verify_committed_once(out: Path = OUT) -> list[str]:
     return problems + verify_result_tars(out)
 
 
+# ---------------------------------------------------------------------------
+# join_token_v1: the join token (node_enrol.verify_token)
+# ---------------------------------------------------------------------------
+
+JT_IAT = 1_700_000_000
+JT_NOW = JT_IAT + 100
+JT_JTI = "00112233445566778899aabbccddeeff"
+
+
+def _jt_token(key: ec.EllipticCurvePrivateKey, payload: dict[str, Any], *,
+              domain: bool = True, prefix: str = node_enrol.TOKEN_PREFIX,
+              raw: bytes | None = None) -> str:
+    raw = raw if raw is not None else json.dumps(
+        payload, separators=(",", ":"), sort_keys=True).encode()
+    msg = node_enrol._signed_message(raw) if domain else raw
+    return f"{prefix}.{_b64u(raw)}.{_b64u(_det_sign(key, msg))}"
+
+
+def _jt_verdict(ca: pki.TrustAnchor, token: str, now: int) -> str:
+    try:
+        node_enrol.verify_token(ca, token, now=now)
+    except node_enrol.TokenInvalid as exc:
+        msg = str(exc)
+        if exc.status == 400:
+            return "malformed"
+        if "ca pin" in msg:
+            return "pin"
+        if "expired" in msg:
+            return "expired"
+        return "signature"
+    return "ok"
+
+
+def gen_join_token() -> dict[str, bytes]:
+    certs = version_dir("v2") / "node_certs"
+    ca_pem = (certs / "ca.crt").read_bytes()
+    ca_key = _load_test_key(certs / "ca.key")
+    other = _load_test_key(certs / "v2_without_wg.key")
+    anchor = pki.TrustAnchor(x509.load_pem_x509_certificate(ca_pem))
+    pin = node_enrol.ca_sha256(ca_pem)
+    node = {"v": 1, "kind": "node", "jti": JT_JTI, "sub": "mac1", "iat": JT_IAT,
+            "exp": JT_IAT + 3600, "days": 7, "ca": pin, "url": "https://coord.example:8443",
+            "grants": {"engines": ["williamtells"], "tiers": [], "runtimes": ["seatbelt"],
+                       "credentials": False}}
+    server = {"v": 1, "kind": "server", "jti": JT_JTI.replace("0", "f"), "sub": "toolz2",
+              "iat": JT_IAT, "exp": JT_IAT + 600, "days": 30, "ca": pin,
+              "sans": ["127.0.0.1", "ingress.example"]}
+    node_ok = _jt_token(ca_key, node)
+    no_url = {k: v for k, v in node.items() if k != "url"}
+    raw_ok = json.dumps(node, separators=(",", ":"), sort_keys=True).encode()
+    widened = dict(node, grants=dict(node["grants"], engines=["williamtells", "clamav"]))
+    tampered = (f"{node_enrol.TOKEN_PREFIX}."
+                f"{_b64u(json.dumps(widened, separators=(',', ':'), sort_keys=True).encode())}."
+                f"{node_ok.split('.')[2]}")
+    cases: list[tuple[str, str, int, str, str]] = [
+        ("node_ok", node_ok, JT_NOW, "ok", "a node token: exact grants, url"),
+        ("server_ok", _jt_token(ca_key, server), JT_NOW, "ok", "a server token: exact sans"),
+        ("node_no_url", _jt_token(ca_key, no_url), JT_NOW, "ok", "url is optional"),
+        ("expired", node_ok, node["exp"] + 1, "expired", "verified one second after exp"),
+        ("at_exp", node_ok, node["exp"], "ok", "exp itself is still valid"),
+        ("tampered_payload", tampered, JT_NOW, "signature",
+         "grants widened after signing"),
+        ("no_domain", _jt_token(ca_key, node, domain=False), JT_NOW, "signature",
+         "signed over the payload without the domain prefix"),
+        ("wrong_signer", _jt_token(other, node), JT_NOW, "signature",
+         "signed by a key that is not the CA"),
+        ("pin_mismatch", _jt_token(ca_key, dict(node, ca="0" * 64)), JT_NOW, "pin",
+         "ca pin does not name the signing CA"),
+        ("unknown_field", _jt_token(ca_key, dict(node, extra=1)), JT_NOW, "malformed",
+         "unknown payload fields are refused"),
+        ("bad_sub", _jt_token(ca_key, dict(node, sub="Mac 1")), JT_NOW, "malformed",
+         "sub must be a node id"),
+        ("bad_prefix", _jt_token(ca_key, node, prefix="bbjt2"), JT_NOW, "malformed",
+         "unknown token prefix"),
+        ("padded", "{0}.{1}=.{2}".format(*node_ok.split(".")), JT_NOW, "malformed",
+         "base64url must be unpadded"),
+        ("node_with_sans", _jt_token(ca_key, dict(node, sans=["x"])), JT_NOW, "malformed",
+         "a node token carries no sans"),
+        ("ttl_too_long", _jt_token(ca_key, dict(node, exp=JT_IAT + 90000)), JT_NOW,
+         "malformed", "token lifetime over 24 h"),
+    ]
+    out_cases = []
+    for name, token, now, want, why in cases:
+        got = _jt_verdict(anchor, token, now)
+        if got != want:
+            raise SystemExit(f"join_token case {name}: reference says {got}, vector says {want}")
+        entry: dict[str, Any] = {"name": name, "description": why, "token": token, "now": now,
+                                 "verdict": want}
+        if want == "ok":
+            entry["payload"] = node_enrol.split_token(token)[1]
+        out_cases.append(entry)
+    doc = {
+        "description": "join tokens: bbjt1.<b64url(payload)>.<b64url(DER ECDSA-P256-SHA256 over "
+                       "domain || 0x00 || payload bytes)>, unpadded; verdicts ok / malformed / "
+                       "signature / pin / expired at `now` against ca.crt",
+        "domain": node_enrol.TOKEN_DOMAIN.decode(),
+        "ca": "ca.crt", "ca_sha256": pin,
+        "signed_message_hex": node_enrol._signed_message(raw_ok).hex(),
+        "cases": out_cases,
+    }
+    return {"ca.crt": ca_pem, "join_token.json": _dumps(doc),
+            "README.md": README_JOIN_TOKEN.encode()}
+
+
+README_JOIN_TOKEN = """\
+# Join-token conformance vectors v1
+
+Generated by `scripts/gen_conformance.py` from v2's committed TEST CA (RFC 6979 deterministic
+signatures), so `--check` regenerates and compares byte-for-byte. Reference:
+`blastbox.host.node_enrol.verify_token`; design:
+`docs/superpowers/specs/2026-12-16-join-token-enrolment.md`.
+
+`join_token.json` cases each give a `token`, the `now` to verify at, and the `verdict`
+(`ok`, `malformed` -- shape, HTTP 400 --, `signature`, `pin`, `expired`). An `ok` case also gives
+the decoded `payload`. `signed_message_hex` pins the exact bytes the CA signs for `node_ok`.
+`ca.crt` is a copy of `../v2/node_certs/ca.crt`. TEST ONLY.
+"""
+
+
 def sha256sums(out: Path = OUT) -> bytes:
     lines = []
     for p in sorted(out.rglob("*")):
@@ -1909,6 +2033,11 @@ def _write(out: Path, rel: str, data: bytes) -> None:
 
 def write_all(out: Path = OUT, *, regen_certs: bool = False, regen_signed: bool = False) -> None:
     version = out.name
+    if version == JOIN_TOKEN:
+        for rel, data in gen_join_token().items():
+            _write(out, rel, data)
+        _write(out, "SHA256SUMS", sha256sums(out))
+        return
     if version == "v2":
         if regen_certs or regen_signed:
             raise SystemExit("v2 seeds its committed-once files from v1 and never regenerates "
@@ -1952,6 +2081,17 @@ def write_all(out: Path = OUT, *, regen_certs: bool = False, regen_signed: bool 
 def check(out: Path = OUT) -> list[str]:
     problems: list[str] = []
     version = out.name
+    if version == JOIN_TOKEN:
+        for rel, data in gen_join_token().items():
+            path = out / rel
+            if not path.is_file():
+                problems.append(f"missing: {JOIN_TOKEN}/{rel}")
+            elif path.read_bytes() != data:
+                problems.append(f"drift: {JOIN_TOKEN}/{rel} differs from the Python reference")
+        sums = out / "SHA256SUMS"
+        if not sums.is_file() or sums.read_bytes() != sha256sums(out):
+            problems.append(f"{JOIN_TOKEN}/SHA256SUMS is missing or stale")
+        return problems
     if version == "v2":
         try:
             have = {c["name"] for c in json.loads(
@@ -2103,7 +2243,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="exit 1 if committed files drift")
     ap.add_argument("--version", choices=VERSIONS, default=None,
-                    help="v1 or v2 (default: both)")
+                    help=f"v1, v2 or {JOIN_TOKEN} (default: all)")
     ap.add_argument("--regen-certs", action="store_true")
     ap.add_argument("--regen-signed", action="store_true")
     args = ap.parse_args(argv)

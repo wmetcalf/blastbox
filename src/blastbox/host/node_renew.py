@@ -685,6 +685,15 @@ def sign_pending(ca: CertAuthority, pki_dir: Path, *, days: int = 7,
                 # One queue going bad mid-run (a mount dropping) must not abort the others,
                 # nor lose the outcomes already reached; say it, so the run exits 2.
                 results.append((f"<{qdir}>", f"deferred: cannot read this queue: {exc}"))
+            # Join-token enrolments queued through this dir (node_enrol): same lock, same
+            # binding rule, and the ledger lives in pki_dir beside the CA key.
+            from blastbox.host import node_enrol
+            try:
+                results += node_enrol.drain(ca, qdir, every, bad, ledger=Path(pki_dir),
+                                            org=org)
+            except OSError as exc:
+                results.append((f"<{qdir}>",
+                                f"deferred: cannot read this enrolment queue: {exc}"))
     return results
 
 

@@ -1624,6 +1624,13 @@ def _pki_cmd(args: argparse.Namespace) -> int:
     from blastbox.host.pki import ensure_ca, import_ca
 
     pki_dir = Path(args.dir)
+    if args.pki_action in ("join-token", "enrol-server"):
+        # Before ensure_ca: neither may ever generate a CA (create LOADS one; enrol-server
+        # runs on an engine host that must not hold one at all).
+        from blastbox.host import node_enrol_cli
+        if args.pki_action == "join-token":
+            return node_enrol_cli.join_token_cmd(args, pki_dir)
+        return node_enrol_cli.enrol_server_cmd(args)
     if args.pki_action == "import-ca":
         # install a pre-generated CA (BEFORE ensure_ca, which would otherwise mint a fresh one) so
         # several hosts / a shared worker pool trust one root -- the multi-dispatcher failover case.
@@ -2600,7 +2607,8 @@ def build_parser() -> argparse.ArgumentParser:
     pk_rp = pks.add_parser(
         "renew-pending",
         help="sign the CSRs nodes queued through POST /v1/nodes/renew, with the grants of "
-             "each node's CURRENT cert (CA host only; run from a timer)")
+             "each node's CURRENT cert, and the join-token enrolments queued through POST "
+             "/v1/nodes/enrol (CA host only; run from a timer)")
     pk_rp.add_argument("--days", type=int, default=7)
     pk_rp.add_argument(
         "--receipt-signer", action="append", default=[], metavar="PATH",
@@ -2652,6 +2660,8 @@ def build_parser() -> argparse.ArgumentParser:
     pk_imp.add_argument(
         "--ca-key", required=True, help="path to the pre-generated CA private key PEM"
     )
+    from blastbox.host.node_enrol_cli import add_parsers as _add_enrol_parsers
+    _add_enrol_parsers(pks)
     pk.set_defaults(func=_pki_cmd)
 
     # version

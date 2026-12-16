@@ -1,0 +1,190 @@
+{
+  "ca": "ca.crt",
+  "ca_sha256": "bdcf9c74546d6e7e87e07dd659376205a18e79df36a20aab41dcfba4d6c06b82",
+  "cases": [
+    {
+      "description": "a node token: exact grants, url",
+      "name": "node_ok",
+      "now": 1700000100,
+      "payload": {
+        "ca": "bdcf9c74546d6e7e87e07dd659376205a18e79df36a20aab41dcfba4d6c06b82",
+        "days": 7,
+        "exp": 1700003600,
+        "grants": {
+          "credentials": false,
+          "engines": [
+            "williamtells"
+          ],
+          "runtimes": [
+            "seatbelt"
+          ],
+          "tiers": []
+        },
+        "iat": 1700000000,
+        "jti": "00112233445566778899aabbccddeeff",
+        "kind": "node",
+        "sub": "mac1",
+        "url": "https://coord.example:8443",
+        "v": 1
+      },
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEQCIEhjCW_XUYWs7Ty1JLy02DcNrKOa-G95TMcZPfaY-ZjYAiBw4hGsOTtLNbieOw99ui-ZP-IJ3vBC_bjTGuk66-T53w",
+      "verdict": "ok"
+    },
+    {
+      "description": "a server token: exact sans",
+      "name": "server_ok",
+      "now": 1700000100,
+      "payload": {
+        "ca": "bdcf9c74546d6e7e87e07dd659376205a18e79df36a20aab41dcfba4d6c06b82",
+        "days": 30,
+        "exp": 1700000600,
+        "iat": 1700000000,
+        "jti": "ff112233445566778899aabbccddeeff",
+        "kind": "server",
+        "sans": [
+          "127.0.0.1",
+          "ingress.example"
+        ],
+        "sub": "toolz2",
+        "v": 1
+      },
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjozMCwiZXhwIjoxNzAwMDAwNjAwLCJpYXQiOjE3MDAwMDAwMDAsImp0aSI6ImZmMTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZmIiwia2luZCI6InNlcnZlciIsInNhbnMiOlsiMTI3LjAuMC4xIiwiaW5ncmVzcy5leGFtcGxlIl0sInN1YiI6InRvb2x6MiIsInYiOjF9.MEQCIHpvFAYg8hafn6RkMiFi_7ze3pfzqoF5Lnsb5HeRktEUAiBSH-2CitRfZ2sn-0PBRfmXlLCyV_KIpE9W7Yyr2XPKgg",
+      "verdict": "ok"
+    },
+    {
+      "description": "url is optional",
+      "name": "node_no_url",
+      "now": 1700000100,
+      "payload": {
+        "ca": "bdcf9c74546d6e7e87e07dd659376205a18e79df36a20aab41dcfba4d6c06b82",
+        "days": 7,
+        "exp": 1700003600,
+        "grants": {
+          "credentials": false,
+          "engines": [
+            "williamtells"
+          ],
+          "runtimes": [
+            "seatbelt"
+          ],
+          "tiers": []
+        },
+        "iat": 1700000000,
+        "jti": "00112233445566778899aabbccddeeff",
+        "kind": "node",
+        "sub": "mac1",
+        "v": 1
+      },
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ2IjoxfQ.MEQCIGa1noARRU07rGOrxgyLltyJuw7GrojAEiKGWAnBh9gAAiAkRYX6-yUsPZixiCqRhM4fyebD5ZEqJDvR78xd-MziWQ",
+      "verdict": "ok"
+    },
+    {
+      "description": "verified one second after exp",
+      "name": "expired",
+      "now": 1700003601,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEQCIEhjCW_XUYWs7Ty1JLy02DcNrKOa-G95TMcZPfaY-ZjYAiBw4hGsOTtLNbieOw99ui-ZP-IJ3vBC_bjTGuk66-T53w",
+      "verdict": "expired"
+    },
+    {
+      "description": "exp itself is still valid",
+      "name": "at_exp",
+      "now": 1700003600,
+      "payload": {
+        "ca": "bdcf9c74546d6e7e87e07dd659376205a18e79df36a20aab41dcfba4d6c06b82",
+        "days": 7,
+        "exp": 1700003600,
+        "grants": {
+          "credentials": false,
+          "engines": [
+            "williamtells"
+          ],
+          "runtimes": [
+            "seatbelt"
+          ],
+          "tiers": []
+        },
+        "iat": 1700000000,
+        "jti": "00112233445566778899aabbccddeeff",
+        "kind": "node",
+        "sub": "mac1",
+        "url": "https://coord.example:8443",
+        "v": 1
+      },
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEQCIEhjCW_XUYWs7Ty1JLy02DcNrKOa-G95TMcZPfaY-ZjYAiBw4hGsOTtLNbieOw99ui-ZP-IJ3vBC_bjTGuk66-T53w",
+      "verdict": "ok"
+    },
+    {
+      "description": "grants widened after signing",
+      "name": "tampered_payload",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIiwiY2xhbWF2Il0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEQCIEhjCW_XUYWs7Ty1JLy02DcNrKOa-G95TMcZPfaY-ZjYAiBw4hGsOTtLNbieOw99ui-ZP-IJ3vBC_bjTGuk66-T53w",
+      "verdict": "signature"
+    },
+    {
+      "description": "signed over the payload without the domain prefix",
+      "name": "no_domain",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEYCIQD-jM-FHkKqu1aKJRcCXGV8HhOIGgSGZ-PXdZLlrXJv5gIhAJXILqn1E-tVRSvebcXGDuZh5NCm5HKN-uf4ScvWV75K",
+      "verdict": "signature"
+    },
+    {
+      "description": "signed by a key that is not the CA",
+      "name": "wrong_signer",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEYCIQDjL7JdrRnIu3tWdlU-E2mEuINKszapiTA7lyAwJ0ju8gIhAMbG-7i04Ycd3Exbu-qke_0oCeckeGvglxXOvD_RJCnO",
+      "verdict": "signature"
+    },
+    {
+      "description": "ca pin does not name the signing CA",
+      "name": "pin_mismatch",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEYCIQDDneUHQNcYQ3GIAZkxjlBcYw4rHPzLLym_4HTuFPUZqAIhAIgW61dA1JoXV63Fdb-JiDk3dX73nTiceN3u_6oma_jc",
+      "verdict": "pin"
+    },
+    {
+      "description": "unknown payload fields are refused",
+      "name": "unknown_field",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImV4dHJhIjoxLCJncmFudHMiOnsiY3JlZGVudGlhbHMiOmZhbHNlLCJlbmdpbmVzIjpbIndpbGxpYW10ZWxscyJdLCJydW50aW1lcyI6WyJzZWF0YmVsdCJdLCJ0aWVycyI6W119LCJpYXQiOjE3MDAwMDAwMDAsImp0aSI6IjAwMTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZmIiwia2luZCI6Im5vZGUiLCJzdWIiOiJtYWMxIiwidXJsIjoiaHR0cHM6Ly9jb29yZC5leGFtcGxlOjg0NDMiLCJ2IjoxfQ.MEUCIFdsDxGF_-MzW6tZ8vWMpwaDxexSI-_5f9ZMQG3eLAyxAiEAgNwZ0R9ujWg5vx_6LieroE-ChPxqLvyxPM716mrywpg",
+      "verdict": "malformed"
+    },
+    {
+      "description": "sub must be a node id",
+      "name": "bad_sub",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Ik1hYyAxIiwidXJsIjoiaHR0cHM6Ly9jb29yZC5leGFtcGxlOjg0NDMiLCJ2IjoxfQ.MEUCIQCAGehM0P9vDYCEFtNfDgAEqy06Ll2OP6CTUM13E6ulmgIgQp2nc3icOA73IXm78CMghw8HdNYUkxkXyslqA346sKo",
+      "verdict": "malformed"
+    },
+    {
+      "description": "unknown token prefix",
+      "name": "bad_prefix",
+      "now": 1700000100,
+      "token": "bbjt2.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEQCIEhjCW_XUYWs7Ty1JLy02DcNrKOa-G95TMcZPfaY-ZjYAiBw4hGsOTtLNbieOw99ui-ZP-IJ3vBC_bjTGuk66-T53w",
+      "verdict": "malformed"
+    },
+    {
+      "description": "base64url must be unpadded",
+      "name": "padded",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9=.MEQCIEhjCW_XUYWs7Ty1JLy02DcNrKOa-G95TMcZPfaY-ZjYAiBw4hGsOTtLNbieOw99ui-ZP-IJ3vBC_bjTGuk66-T53w",
+      "verdict": "malformed"
+    },
+    {
+      "description": "a node token carries no sans",
+      "name": "node_with_sans",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwMDM2MDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInNhbnMiOlsieCJdLCJzdWIiOiJtYWMxIiwidXJsIjoiaHR0cHM6Ly9jb29yZC5leGFtcGxlOjg0NDMiLCJ2IjoxfQ.MEQCIB0D63BDYoLdosi_U7txGQKVUHISkrMckUzYB2hG0vwuAiAM-D-u8sKZLZNrH6lRHFyqNIeLMf70QqiZWAs8atjf-g",
+      "verdict": "malformed"
+    },
+    {
+      "description": "token lifetime over 24 h",
+      "name": "ttl_too_long",
+      "now": 1700000100,
+      "token": "bbjt1.eyJjYSI6ImJkY2Y5Yzc0NTQ2ZDZlN2U4N2UwN2RkNjU5Mzc2MjA1YTE4ZTc5ZGYzNmEyMGFhYjQxZGNmYmE0ZDZjMDZiODIiLCJkYXlzIjo3LCJleHAiOjE3MDAwOTAwMDAsImdyYW50cyI6eyJjcmVkZW50aWFscyI6ZmFsc2UsImVuZ2luZXMiOlsid2lsbGlhbXRlbGxzIl0sInJ1bnRpbWVzIjpbInNlYXRiZWx0Il0sInRpZXJzIjpbXX0sImlhdCI6MTcwMDAwMDAwMCwianRpIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJraW5kIjoibm9kZSIsInN1YiI6Im1hYzEiLCJ1cmwiOiJodHRwczovL2Nvb3JkLmV4YW1wbGU6ODQ0MyIsInYiOjF9.MEQCIDZdrLmeYVCzctyojx-d-lbe190gpUR4Zlg-hGE33waxAiAcNsVI6k-MafzN3Sz2wHaNAtdFoWStxDwsePjSk3q1_Q",
+      "verdict": "malformed"
+    }
+  ],
+  "description": "join tokens: bbjt1.<b64url(payload)>.<b64url(DER ECDSA-P256-SHA256 over domain || 0x00 || payload bytes)>, unpadded; verdicts ok / malformed / signature / pin / expired at `now` against ca.crt",
+  "domain": "blastbox/join-token/v1",
+  "signed_message_hex": "626c617374626f782f6a6f696e2d746f6b656e2f7631007b226361223a2262646366396337343534366436653765383765303764643635393337363230356131386537396466333661323061616234316463666261346436633036623832222c2264617973223a372c22657870223a313730303030333630302c226772616e7473223a7b2263726564656e7469616c73223a66616c73652c22656e67696e6573223a5b2277696c6c69616d74656c6c73225d2c2272756e74696d6573223a5b227365617462656c74225d2c227469657273223a5b5d7d2c22696174223a313730303030303030302c226a7469223a223030313132323333343435353636373738383939616162626363646465656666222c226b696e64223a226e6f6465222c22737562223a226d616331222c2275726c223a2268747470733a2f2f636f6f72642e6578616d706c653a38343433222c2276223a317d"
+}

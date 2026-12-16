@@ -38,6 +38,7 @@ type InitOptions struct {
 	Seccomp    string // linux: seccomp policy ("" = detect)
 	NodeID     string // non-empty: also create node.key + node.csr in Dir, unless node.key exists
 	Force      bool   // replace an existing config (never an existing key)
+	Joined     bool   // the node was just enrolled with a join token: no CSR step to print
 
 	findNsjail func() string // test seam; nil = PATH, then nsjailCandidates
 }
@@ -116,6 +117,9 @@ func (o InitOptions) resolve() (InitOptions, error) {
 	}
 	return o, nil
 }
+
+// Resolved returns o with the per-OS defaults filled in (the paths init would use).
+func (o InitOptions) Resolved() (InitOptions, error) { return o.resolve() }
 
 // Render returns the commented agent.toml for o. It writes nothing.
 func Render(o InitOptions) (string, error) {
@@ -335,13 +339,15 @@ func Init(o InitOptions, w io.Writer) error {
 		fmt.Fprintf(w, "  %d. %s\n", n, fmt.Sprintf(format, a...))
 		n++
 	}
-	if !enrolled {
-		if _, err := os.Lstat(keyPath); err != nil {
-			step("create this node's key and CSR: blastbox-agent enrol --node-id <ID> --dir %s", o.Dir)
+	if !o.Joined {
+		if !enrolled {
+			if _, err := os.Lstat(keyPath); err != nil {
+				step("enrol this node: on the CA host `blastbox pki join-token create --node-id <ID> --engine <E> --url %s`, then here `blastbox-agent enrol --token-file - --dir %s` (or the manual path: blastbox-agent enrol --node-id <ID> --dir %s)", o.Ingress, o.Dir, o.Dir)
+			}
 		}
+		step("without a join token: have the CA host sign node.csr; put the certificate at %s and the CA at %s",
+			filepath.Join(o.Dir, "node.crt"), filepath.Join(o.Dir, "ca.crt"))
 	}
-	step("have the CA host sign node.csr; put the certificate at %s and the CA at %s",
-		filepath.Join(o.Dir, "node.crt"), filepath.Join(o.Dir, "ca.crt"))
 	if o.Ingress == PlaceholderIngress {
 		step("set ingress in %s", o.ConfigPath)
 	}
