@@ -197,7 +197,10 @@ def resolve_pepper(api_key: str | None) -> tuple[bytes | None, str]:
     """
     import stat as _stat
 
-    raw_path = os.environ.get(PEPPER_FILE_ENV, "").strip()
+    env = os.environ.get(PEPPER_FILE_ENV)
+    raw_path = (env or "").strip()
+    if env is not None and env != "" and not raw_path:
+        raise RuntimeError(f"{PEPPER_FILE_ENV} is set but blank; unset it or name the file")
     if raw_path:
         path = Path(raw_path)
         try:
@@ -234,11 +237,15 @@ def write_pepper(path: "Path | str") -> Path:
 
     p = Path(path)
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        os.fchmod(fh.fileno(), 0o600)
-        fh.write(secrets.token_hex(_MIN_PEPPER_BYTES) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    try:
+        with os.fdopen(fd, "w") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(secrets.token_hex(_MIN_PEPPER_BYTES) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        p.unlink(missing_ok=True)           # never leave a short file a re-run cannot replace
+        raise
     return p
 
 

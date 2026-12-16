@@ -101,3 +101,22 @@ def test_build_app_refuses_a_broken_pepper_file(tmp_path, monkeypatch):
     monkeypatch.setenv(PEPPER_FILE_ENV, str(_pepper(tmp_path, b"x")))
     with pytest.raises(RuntimeError, match="under 32 bytes"):
         _built_pepper(tmp_path, monkeypatch, "apikey")
+
+
+def test_a_blank_pepper_env_is_an_error_not_unset(monkeypatch):
+    monkeypatch.setenv(PEPPER_FILE_ENV, "   ")
+    with pytest.raises(RuntimeError, match="blank"):
+        resolve_pepper("k")
+
+
+def test_a_bad_pepper_file_fails_before_build_app_persists_anything(tmp_path, monkeypatch):
+    from blastbox.host import canary
+    from blastbox.host.ingress import app as app_mod
+
+    called = []
+    monkeypatch.setattr(canary, "check_blob_target_agreement", lambda *a, **k: called.append(1))
+    monkeypatch.setenv(PEPPER_FILE_ENV, str(_pepper(tmp_path, b"x")))
+    with pytest.raises(RuntimeError, match="under 32 bytes"):
+        app_mod.build_app(job_store=InMemoryJobStore(), job_root=tmp_path / "jobs",
+                          allowed_engines={"e"}, api_key="k")
+    assert called == []
