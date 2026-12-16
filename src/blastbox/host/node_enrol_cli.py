@@ -185,6 +185,12 @@ def _http_json(method: str, url: str, ctx: ssl.SSLContext, body: dict | None = N
         except ValueError:
             doc = {}
         return e.code, doc if isinstance(doc, dict) else {}
+    except urllib.error.URLError as e:
+        # urllib hides the TLS failure in .reason; surface it so callers can tell "not the
+        # pinned CA's ingress" (never retried) from "unreachable" (retried).
+        if isinstance(e.reason, ssl.SSLCertVerificationError):
+            raise e.reason from e
+        raise
 
 
 def _single_cert(raw: bytes) -> bytes:
@@ -209,8 +215,9 @@ def _pinned_ca(url: str, pin: str, ca_file: str | None) -> tuple[bytes, ssl.SSLC
         tls = ssl.create_default_context(cafile=ca_file)
         local = Path(ca_file).read_bytes()
         try:
-            if ca_sha256(_single_cert(local)) == pin:
-                return local, tls
+            single = _single_cert(local)
+            if ca_sha256(single) == pin:
+                return single, tls
         except (ValueError, RuntimeError):
             pass
         fetch_ctx = tls
@@ -320,6 +327,7 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, p["sub"])]))
            .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM).decode())
     deadline = time.monotonic() + args.wait
+    queued = False
     while True:
         try:
             status, doc = _http_json("POST", f"{url}/v1/nodes/enrol", tls,
@@ -332,12 +340,13 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
             status, doc = 0, {"detail": str(exc)}
         if status == 200:
             break
+        queued = queued or status == 202
         if status not in (202, 0, 502, 503, 504):
             print(f"error: enrolment refused (HTTP {status}): {doc.get('detail')}",
                   file=sys.stderr)
             return 1
         if time.monotonic() >= deadline:
-            if status == 0:                             # transport error: not "pending"
+            if status == 0 and not queued:              # never queued: not "pending"
                 print(f"error: cannot reach the ingress: {doc.get('detail')}", file=sys.stderr)
                 return 1
             print("still pending: the CA host signs on its next `renew-pending` run. Re-run "

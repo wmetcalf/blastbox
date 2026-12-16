@@ -1670,6 +1670,16 @@ def _pki_cmd(args: argparse.Namespace) -> int:
     if args.pki_action == "revoke-node":
         from blastbox.host.node_renew import revoke
         from blastbox.host.node_renew import PartialRevoke
+        # Join tokens FIRST: a partial or failed certificate revoke below must not leave a
+        # token that re-enrols the node on the next drain.
+        from blastbox.host.node_enrol import revoke_tokens_for
+        try:
+            tokens = revoke_tokens_for(pki_dir, args.node_id)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot revoke {args.node_id}'s join tokens: {exc}", file=sys.stderr)
+            return 1
+        for jti in tokens:
+            print(f"revoked join token {jti}")
         try:
             removed = revoke(pki_dir, args.node_id,
                              node_dirs=[Path(p) for p in args.node_dir] or None,
@@ -1684,15 +1694,6 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             return 1
         for path in removed:
             print(f"removed {path}")
-        from blastbox.host.node_enrol import revoke_tokens_for
-        try:
-            tokens = revoke_tokens_for(pki_dir, args.node_id)
-        except OSError as exc:
-            print(f"error: cannot revoke {args.node_id}'s unused join tokens: {exc}",
-                  file=sys.stderr)
-            return 1
-        for jti in tokens:
-            print(f"revoked unused join token {jti}")
         if not removed and not tokens:
             print(f"error: no certificate for {args.node_id} found; nothing revoked",
                   file=sys.stderr)

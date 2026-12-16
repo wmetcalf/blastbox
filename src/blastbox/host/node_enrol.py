@@ -516,13 +516,17 @@ def revoke_token(pki_dir: Path, jti: str) -> dict[str, Any]:
 
 
 def revoke_tokens_for(pki_dir: Path, sub: str) -> list[str]:
-    """Revoke every UNUSED node token for ``sub`` (``revoke-node`` calls this): a token minted
-    for a node the operator then revoked must not enrol it on the next drain."""
+    """Revoke every node token for ``sub`` that could still sign -- unused, or used but not
+    finished (a crash-window resume). ``revoke-node`` calls this BEFORE deleting certificates,
+    so neither a partial revoke nor a drain in between leaves one able to enrol the node."""
     out: list[str] = []
     with node_renew._locked([Path(pki_dir)]):
         for rec in list_ledger(pki_dir):
             p = rec.get("payload") or {}
-            if rec.get("state") == "issued" and p.get("kind") == "node" and p.get("sub") == sub:
+            unfinished = (rec.get("state") == "issued"
+                          or (rec.get("state") == "used"            # the crash window:
+                              and "serial" not in (rec.get("used") or {})))   # would resume
+            if unfinished and p.get("kind") == "node" and p.get("sub") == sub:
                 rec["state"] = "revoked"
                 rec["revoked"] = {"at": int(time.time()), "by": _whoami(), "via": "revoke-node"}
                 _write_ledger(pki_dir, rec)

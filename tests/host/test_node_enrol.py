@@ -470,7 +470,7 @@ def test_revoke_node_cli_revokes_unused_tokens(rig, capsys):
     ca, ca_dir, ing = rig
     _, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac9")
     rc = cli.main(["pki", "--dir", str(ca_dir), "revoke-node", "--node-id", "mac9"])
-    assert rc == 0 and f"revoked unused join token {p['jti']}" in capsys.readouterr().out
+    assert rc == 0 and f"revoked join token {p['jti']}" in capsys.readouterr().out
     assert node_enrol.read_ledger(ca_dir, p["jti"])["state"] == "revoked"
 
 
@@ -527,3 +527,17 @@ def test_default_drain_leaves_an_org_queue_named_like_an_entry(rig):
     (org_q / "keep").write_text("x")
     _drain(ca, ca_dir, ing)
     assert (org_q / "keep").exists()
+
+
+def test_revoke_node_revokes_a_crash_window_token(rig, monkeypatch):
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    node_enrol.present(ing, token, _csr(_key(), "mac1"))
+    monkeypatch.setattr(node_enrol, "_replace_file",
+                        lambda *a: (_ for _ in ()).throw(OSError(5, "disk")))
+    _drain(ca, ca_dir, ing)                             # marked used, nothing published
+    monkeypatch.undo()
+    assert node_enrol.revoke_tokens_for(ca_dir, "mac1") == [p["jti"]]
+    out = dict(_drain(ca, ca_dir, ing))
+    assert out[f"enrol {p['jti']} (node mac1)"] == "refused: join token was revoked"
+    assert not (ing / "node-mac1.crt").exists()

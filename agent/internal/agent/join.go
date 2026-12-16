@@ -500,7 +500,7 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 			said = true
 		}
 		if !o.Now().Before(deadline) {
-			if lastErr != nil { // never queued as far as we know: not "pending"
+			if lastErr != nil && !said { // never queued as far as we know: not "pending"
 				return nil, fmt.Errorf("cannot reach the ingress: %w", lastErr)
 			}
 			return nil, ErrJoinPending

@@ -118,9 +118,10 @@ ignored. Only the coordinator CA host ever holds the CA key.
 - **Node already enrolled**: the CA host refuses a node token for a node id that has a current
   certificate under its CA in any node dir. Re-enrolment is `revoke-node` first.
 - **Revocation of an unused token**: `blastbox pki join-token revoke --jti <jti>` marks it revoked
-  under the lock; a queued entry is then refused and its holder gets a 403. `revoke-node` also
-  revokes every unused node token for that node id, so a token minted (or queued) for a node the
-  operator then revokes cannot enrol it on the next drain.
+  under the lock; a queued entry is then refused and its holder gets a 403. `revoke-node` first
+  revokes every node token for that node id that could still sign (unused, or used but not
+  finished), so a token minted, queued or mid-crash for a node the operator then revokes cannot
+  enrol it on the next drain, even if the certificate deletion is partial.
 - **Discovery serves exactly one certificate**: the pin covers one CA certificate, so a served
   PEM with anything appended is refused (Python and Go) rather than trusted and written to
   ca.crt. A TLS verification failure against the pinned CA is never retried; an unreachable

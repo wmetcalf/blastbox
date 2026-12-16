@@ -318,3 +318,28 @@ def test_enrol_server_forged_token_is_an_error_not_a_traceback(coord, tmp_path, 
     assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
                  "--out-dir", str(tmp_path / "tls")]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_http_json_surfaces_a_tls_verification_failure(tmp_path):
+    """urllib wraps it in URLError; enrol-server must see the SSL error to stop retrying."""
+    import socket
+
+    other = pki.ensure_ca(tmp_path / "other")
+    issued = other.issue_server(["127.0.0.1"]).write(tmp_path, "srv")
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    sctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    sctx.load_cert_chain(*issued)
+
+    def serve():
+        c, _ = srv.accept()
+        try:
+            sctx.wrap_socket(c, server_side=True)
+        except OSError:
+            pass
+    threading.Thread(target=serve, daemon=True).start()
+    ca = pki.ensure_ca(tmp_path / "ca")
+    ctx = ssl.create_default_context(cadata=ca.cert_pem.decode())
+    with pytest.raises(ssl.SSLCertVerificationError):
+        node_enrol_cli._http_json("GET", f"https://127.0.0.1:{srv.getsockname()[1]}/x", ctx)

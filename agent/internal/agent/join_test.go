@@ -424,3 +424,21 @@ func TestJoinEnrolNeverRetriesATLSVerificationFailure(t *testing.T) {
 		t.Fatalf("posts = %d: the handshake should fail before any request", in.posts)
 	}
 }
+
+func TestJoinEnrolQueuedThenUnreachableIsStillPending(t *testing.T) {
+	ca := newPKI(t)
+	in := newJoinIngress(t, ca)
+	in.pending = 1
+	o := joinOpts(t, in, mintJoin(t, ca, nil))
+	now := time.Now()
+	o.Now = func() time.Time { now = now.Add(20 * time.Second); return now }
+	o.Sleep = func(context.Context, time.Duration) bool {
+		in.mu.Lock()
+		in.hangup = true
+		in.mu.Unlock()
+		return true
+	}
+	if _, err := JoinEnrol(context.Background(), o, &bytes.Buffer{}); !errors.Is(err, ErrJoinPending) {
+		t.Fatalf("err = %v, want pending (the enrolment was queued)", err)
+	}
+}
