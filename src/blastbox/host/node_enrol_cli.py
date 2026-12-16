@@ -292,9 +292,9 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     url = (args.url or p.get("url") or "").rstrip("/")
-    if not url.startswith("https://"):
-        print("error: no https:// ingress URL (pass --url or mint the token with --url)",
-              file=sys.stderr)
+    if not node_enrol._bare_https(url):
+        print("error: no bare https://host[:port] ingress URL (pass --url or mint the token "
+              "with --url)", file=sys.stderr)
         return 1
     out = Path(args.out_dir)
     try:
@@ -306,7 +306,13 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
         return 1
     out.mkdir(parents=True, exist_ok=True)
     existing_ca = out / "ca.crt"
-    if existing_ca.exists() and node_enrol.ca_sha256(existing_ca.read_bytes()) != p["ca"]:
+    try:
+        differs = existing_ca.exists() and node_enrol.ca_sha256(existing_ca.read_bytes()) != p["ca"]
+    except (OSError, ValueError) as exc:
+        print(f"error: {existing_ca} is not a readable certificate ({exc}); move it aside",
+              file=sys.stderr)
+        return 1
+    if differs:
         print(f"error: {existing_ca} is a different CA; refusing to replace it",
               file=sys.stderr)
         return 1
@@ -346,8 +352,10 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 1
         if time.monotonic() >= deadline:
-            if status == 0 and not queued:              # never queued: not "pending"
-                print(f"error: cannot reach the ingress: {doc.get('detail')}", file=sys.stderr)
+            if not queued:                              # never queued: not "pending"
+                why = (f"cannot reach the ingress: {doc.get('detail')}" if status == 0 else
+                       f"the ingress is unavailable (HTTP {status}): {doc.get('detail')}")
+                print(f"error: {why}", file=sys.stderr)
                 return 1
             print("still pending: the CA host signs on its next `renew-pending` run. Re-run "
                   "this command to resume (the same key is reused).", file=sys.stderr)

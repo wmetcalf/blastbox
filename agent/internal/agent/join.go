@@ -480,6 +480,7 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 	said := false
 	var doc map[string]any
 	var lastErr error
+	var lastStatus int
 	for {
 		st, hdr, d, err := getJSON(ctx, hc, http.MethodPost, ingress+"/v1/nodes/enrol", body)
 		doc = d
@@ -489,7 +490,7 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 		if err != nil && isCertError(err) {
 			return nil, fmt.Errorf("the ingress failed TLS verification against the pinned CA: %w", err)
 		}
-		lastErr = err
+		lastErr, lastStatus = err, st
 		retry := err != nil || st == http.StatusAccepted || st == 502 || st == 503 || st == 504
 		if !retry {
 			detail, _ := d["detail"].(string)
@@ -500,8 +501,11 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 			said = true
 		}
 		if !o.Now().Before(deadline) {
-			if lastErr != nil && !said { // never queued as far as we know: not "pending"
-				return nil, fmt.Errorf("cannot reach the ingress: %w", lastErr)
+			if !said { // never queued as far as we know: not "pending"
+				if lastErr != nil {
+					return nil, fmt.Errorf("cannot reach the ingress: %w", lastErr)
+				}
+				return nil, fmt.Errorf("the ingress is unavailable (HTTP %d)", lastStatus)
 			}
 			return nil, ErrJoinPending
 		}

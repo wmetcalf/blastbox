@@ -343,3 +343,29 @@ def test_http_json_surfaces_a_tls_verification_failure(tmp_path):
     ctx = ssl.create_default_context(cadata=ca.cert_pem.decode())
     with pytest.raises(ssl.SSLCertVerificationError):
         node_enrol_cli._http_json("GET", f"https://127.0.0.1:{srv.getsockname()[1]}/x", ctx)
+
+
+def test_enrol_server_persistent_503_is_an_error_not_pending(coord, tmp_path, monkeypatch,
+                                                             capsys):
+    ca, ca_dir, _, _ = coord
+    token = _server_token(ca, ca_dir)
+    real = node_enrol_cli._http_json
+
+    def full(method, url, ctx, body=None, timeout=30.0):
+        if method == "POST":
+            return 503, {"detail": "enrolment queue is full"}
+        return real(method, url, ctx, body, timeout)
+    monkeypatch.setattr(node_enrol_cli, "_http_json", full)
+    (tmp_path / "t").write_text(token)
+    assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
+                 "--out-dir", str(tmp_path / "tls"), "--wait", "0"]) == 1
+    assert "unavailable (HTTP 503)" in capsys.readouterr().err
+
+
+def test_enrol_server_refuses_a_url_with_a_path(coord, tmp_path, capsys):
+    ca, ca_dir, _, _ = coord
+    token, _ = node_enrol.create_token(ca, ca_dir, kind="server", sub="toolz2", sans=["a.lan"])
+    (tmp_path / "t").write_text(token)
+    assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
+                 "--url", "https://coord.lan/evil", "--out-dir", str(tmp_path / "tls")]) == 1
+    assert "bare https" in capsys.readouterr().err

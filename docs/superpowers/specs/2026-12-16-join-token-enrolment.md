@@ -100,14 +100,17 @@ ignored. Only the coordinator CA host ever holds the CA key.
   written, so a crash after that point resumes the same enrolment (same key) on the next run and
   never issues a second one. Once a certificate's serial is recorded the token is FINISHED and
   never signs again, even for the same key: re-queuing it (anyone who saw the token and CSR can)
-  after `revoke-node` or expiry is refused, so revocation sticks. A refusal never overwrites an
+  after `revoke-node` or expiry is refused, so revocation sticks. A resumed run whose
+  certificate already reached some dirs publishes THAT certificate to the rest and records its
+  serial (never a second serial, never left unfinished). A refusal never overwrites an
   `issued` outcome marker. A queued entry whose jti is unknown to the ledger is refused: a
   token signed by the CA but not minted through the ledger (a lost ledger, a token from another
   CA host sharing the key) enrols nothing.
 - **The ingress refuses replays it can see**: the queue entry is created exclusively per jti, so a
   second presentation with a different key is a 409 while the first is pending; once the node is
   enrolled, a presentation with a different key is a 409 ("already enrolled"). The same key gets
-  its certificate back (the POST is the poll).
+  its certificate back (the POST is the poll) only if that certificate carries the token's
+  grants; otherwise 409 (a new token must not hand back an old certificate with other grants).
 - **A stolen token race** (an attacker presents first) ends in a 409 for the real node and an
   enrolled impostor that the operator can see in the ledger (`join-token list` shows the key
   fingerprint) and remove with `revoke-node`. Short TTLs bound the window.

@@ -442,3 +442,16 @@ func TestJoinEnrolQueuedThenUnreachableIsStillPending(t *testing.T) {
 		t.Fatalf("err = %v, want pending (the enrolment was queued)", err)
 	}
 }
+
+func TestJoinEnrolPersistent503IsNotPending(t *testing.T) {
+	ca := newPKI(t)
+	in := newJoinIngress(t, ca)
+	in.status = 503
+	o := joinOpts(t, in, mintJoin(t, ca, nil))
+	now := time.Now()
+	o.Now = func() time.Time { now = now.Add(20 * time.Second); return now }
+	_, err := JoinEnrol(context.Background(), o, &bytes.Buffer{})
+	if err == nil || errors.Is(err, ErrJoinPending) || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("err = %v", err)
+	}
+}

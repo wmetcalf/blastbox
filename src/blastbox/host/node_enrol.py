@@ -506,6 +506,12 @@ def revoke_token(pki_dir: Path, jti: str) -> dict[str, Any]:
         if rec is None:
             raise ValueError(f"no join token {jti} in this CA host's ledger")
         if rec["state"] == "used":
+            if rec["payload"].get("kind") == "server":
+                raise ValueError(
+                    f"join token {jti} was already used; its server certificate "
+                    f"(serial {(rec.get('used') or {}).get('serial', '?')}) is valid until it "
+                    "expires -- there is no server-certificate revocation list, so remove it "
+                    "from the engine host and keep server tokens' --days short")
             raise ValueError(f"join token {jti} was already used; revoke the node instead "
                              f"(blastbox pki revoke-node --node-id {rec['payload']['sub']})")
         if rec["state"] == "issued":
@@ -619,6 +625,11 @@ def present(pki_dir: Path, token: str, csr_pem: bytes, *,
                 for path, pem in [(cur.path, cur.pem), *cur.others]:
                     if _cert_key_fp(pem.decode()) == fp:
                         ident = node_identity(TrustAnchor(ca_cert), pem) if ca_cert else None
+                        if ident is None or ident.grants != tok.grants:
+                            raise EnrolRefused(
+                                f"node {tok.sub} is already enrolled with this key under "
+                                "different grants; revoke it on the CA host first",
+                                status=409)
                         return EnrolResult("issued", pem.decode(),
                                            ident.not_after.isoformat() if ident else None,
                                            ca_pem)
@@ -827,6 +838,8 @@ def _enrol_one(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[
         token, csr_text = doc["token"], doc["csr_pem"]
         if not isinstance(token, str) or not isinstance(csr_text, str):
             raise TypeError
+        token.encode("ascii")
+        csr_text.encode("utf-8")                # a lone surrogate must not abort the run
     except (ValueError, KeyError, TypeError, RecursionError):
         return _refuse(label, "malformed queue entry")
     try:
@@ -868,11 +881,14 @@ def _enrol_one(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[
             return ((label, f"deferred: {bad_bound[0]} {node_renew.LINKS_REFUSED}"),
                     True, None)
         targets: list[Path] = []
+        published: bytes | None = None          # this enrolment's cert, already in some dir
         for d in bound:
             cur = node_renew._find_current(d, tok.sub, anchor=ca)   # OSError -> deferred
             if cur is not None:
-                if any(_cert_key_fp(p.decode()) == fp for _, p in [(cur.path, cur.pem),
-                                                                     *cur.others]):
+                mine = [p for _, p in [(cur.path, cur.pem), *cur.others]
+                        if _cert_key_fp(p.decode()) == fp]
+                if mine:
+                    published = published or mine[0]
                     continue                                    # already published here
                 return _refuse(label, f"node {tok.sub} is already enrolled; revoke-node first")
             if finished:
@@ -883,15 +899,22 @@ def _enrol_one(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[
             if slot is None:
                 return (label, f"deferred: {why}"), True, None
             targets.append(slot)
+        if not resume and published is not None:
+            # Current with this very key already, from outside this token: refuse BEFORE
+            # spending it, as for any already-enrolled node.
+            return _refuse(label, f"node {tok.sub} is already enrolled; revoke-node first")
         if not resume:
             _mark_used(ledger, rec, fp, qdir, now)
-        if not targets:                     # published everywhere already (a resumed run)
-            return (label, "issued"), False, {"outcome": "issued", "kind": "node"}
-        try:
-            cert_pem = ca.sign_node_csr(csr_text.encode("utf-8"), node_id=tok.sub,
-                                        grants=tok.grants, days=tok.days)
-        except ValueError as exc:       # never abort the run: refuse this one (token stays used)
-            return _refuse(label, f"cannot sign: {exc}")
+        if resume and published is not None:
+            # A resumed run whose certificate reached some dirs: publish THAT one to the rest
+            # and record it -- never a second serial, and never leave the token unfinished.
+            cert_pem = published
+        else:
+            try:
+                cert_pem = ca.sign_node_csr(csr_text.encode("utf-8"), node_id=tok.sub,
+                                            grants=tok.grants, days=tok.days)
+            except ValueError as exc:   # never abort the run: refuse this one (token stays used)
+                return _refuse(label, f"cannot sign: {exc}")
         for slot in targets:
             _replace_file(slot, cert_pem)
         _finish(ledger, jti, cert_pem)

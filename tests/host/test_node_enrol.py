@@ -541,3 +541,79 @@ def test_revoke_node_revokes_a_crash_window_token(rig, monkeypatch):
     out = dict(_drain(ca, ca_dir, ing))
     assert out[f"enrol {p['jti']} (node mac1)"] == "refused: join token was revoked"
     assert not (ing / "node-mac1.crt").exists()
+
+
+def test_used_server_token_revoke_explains_there_is_no_crl(rig):
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="server", sub="ing1", sans=["ing1.lan"])
+    node_enrol.present(ing, token, _csr(_key(), "ing1"))
+    _drain(ca, ca_dir, ing)
+    with pytest.raises(ValueError, match="no server-certificate revocation list"):
+        node_enrol.revoke_token(ca_dir, p["jti"])
+
+
+# ---------------------------------------------------------------- whole-PR sweep
+
+
+def test_a_crash_in_finish_is_recorded_on_resume(rig, monkeypatch):
+    """Published everywhere, then the ledger write failed: the next run must record the serial
+    (the token is finished), not answer "issued" and leave it resumable forever."""
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    csr = _csr(_key(), "mac1")
+    node_enrol.present(ing, token, csr)
+    real = node_enrol._finish
+    monkeypatch.setattr(node_enrol, "_finish",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError(28, "ENOSPC")))
+    _drain(ca, ca_dir, ing)
+    monkeypatch.setattr(node_enrol, "_finish", real)
+    assert "serial" not in node_enrol.read_ledger(ca_dir, p["jti"])["used"]
+    out = dict(_drain(ca, ca_dir, ing))
+    assert out[f"enrol {p['jti']} (node mac1)"] == "issued"
+    leaf = x509.load_pem_x509_certificate((ing / "node-mac1.crt").read_bytes())
+    assert node_enrol.read_ledger(ca_dir, p["jti"])["used"]["serial"] == format(
+        leaf.serial_number, "x")
+
+
+def test_a_partial_publish_resumes_with_the_same_certificate(rig, monkeypatch):
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    node_enrol.present(ing, token, _csr(_key(), "mac1"))
+    real = node_enrol._replace_file
+    calls = {"n": 0}
+
+    def second_fails(path, data):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(5, "disk")
+        return real(path, data)
+    monkeypatch.setattr(node_enrol, "_replace_file", second_fails)
+    _drain(ca, ca_dir, ing)
+    monkeypatch.setattr(node_enrol, "_replace_file", real)
+    _drain(ca, ca_dir, ing)
+    assert (ing / "node-mac1.crt").read_bytes() == (ca_dir / "node-mac1.crt").read_bytes()
+
+
+def test_a_lone_surrogate_csr_is_refused_not_fatal(rig):
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1")
+    q = ing / "enrol"
+    q.mkdir(mode=0o700)
+    (q / f"{p['jti']}.json").write_text(
+        '{"token": "%s", "csr_pem": "\\ud800", "received_at": 1}' % token)
+    out = dict(_drain(ca, ca_dir, ing))
+    assert out[f"enrol {p['jti']}"] == "refused: malformed queue entry"
+
+
+def test_a_new_token_never_returns_an_old_cert_with_other_grants(rig):
+    ca, ca_dir, ing = rig
+    k = _key()
+    t1, _ = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    node_enrol.present(ing, t1, _csr(k, "mac1"))
+    _drain(ca, ca_dir, ing)
+    other = pki.NodeGrants(engines=("clamav",))
+    t2, p2 = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=other)
+    with pytest.raises(EnrolRefused, match="different grants") as ei:
+        node_enrol.present(ing, t2, _csr(k, "mac1"))
+    assert ei.value.status == 409
+    assert node_enrol.read_ledger(ca_dir, p2["jti"])["state"] == "issued"
