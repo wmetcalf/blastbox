@@ -120,3 +120,9 @@ def test_a_bad_pepper_file_fails_before_build_app_persists_anything(tmp_path, mo
         app_mod.build_app(job_store=InMemoryJobStore(), job_root=tmp_path / "jobs",
                           allowed_engines={"e"}, api_key="k")
     assert called == []
+
+
+def test_an_oversized_file_with_whitespace_at_the_boundary_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv(PEPPER_FILE_ENV, str(_pepper(tmp_path, b"p" * 4096 + b"\nsecret-suffix")))
+    with pytest.raises(RuntimeError, match="over 4096"):
+        resolve_pepper("k")

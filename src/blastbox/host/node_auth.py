@@ -218,9 +218,9 @@ def resolve_pepper(api_key: str | None) -> tuple[bytes | None, str]:
             data = os.read(fd, _MAX_PEPPER_BYTES + 1)
         finally:
             os.close(fd)
-        data = data.strip()
-        if len(data) > _MAX_PEPPER_BYTES:
+        if len(data) > _MAX_PEPPER_BYTES:   # checked on the RAW read: nothing is ever ignored
             raise RuntimeError(f"{PEPPER_FILE_ENV}={path}: over {_MAX_PEPPER_BYTES} bytes")
+        data = data.strip()
         if len(data) < _MIN_PEPPER_BYTES:
             raise RuntimeError(
                 f"{PEPPER_FILE_ENV}={path}: under {_MIN_PEPPER_BYTES} bytes (a truncated "
