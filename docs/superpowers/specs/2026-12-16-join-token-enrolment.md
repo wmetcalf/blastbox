@@ -98,7 +98,10 @@ ignored. Only the coordinator CA host ever holds the CA key.
 - **Single use is enforced by the CA host**, in its own PKI dir (`join-tokens/<jti>.json`, 0600,
   under the same lock as renewals). The ledger moves `issued -> used` before the certificate is
   written, so a crash after that point resumes the same enrolment (same key) on the next run and
-  never issues a second one. A queued entry whose jti is unknown to the ledger is refused: a
+  never issues a second one. Once a certificate's serial is recorded the token is FINISHED and
+  never signs again, even for the same key: re-queuing it (anyone who saw the token and CSR can)
+  after `revoke-node` or expiry is refused, so revocation sticks. A refusal never overwrites an
+  `issued` outcome marker. A queued entry whose jti is unknown to the ledger is refused: a
   token signed by the CA but not minted through the ledger (a lost ledger, a token from another
   CA host sharing the key) enrols nothing.
 - **The ingress refuses replays it can see**: the queue entry is created exclusively per jti, so a
@@ -115,7 +118,13 @@ ignored. Only the coordinator CA host ever holds the CA key.
 - **Node already enrolled**: the CA host refuses a node token for a node id that has a current
   certificate under its CA in any node dir. Re-enrolment is `revoke-node` first.
 - **Revocation of an unused token**: `blastbox pki join-token revoke --jti <jti>` marks it revoked
-  under the lock; a queued entry is then refused and its holder gets a 403.
+  under the lock; a queued entry is then refused and its holder gets a 403. `revoke-node` also
+  revokes every unused node token for that node id, so a token minted (or queued) for a node the
+  operator then revokes cannot enrol it on the next drain.
+- **Discovery serves exactly one certificate**: the pin covers one CA certificate, so a served
+  PEM with anything appended is refused (Python and Go) rather than trusted and written to
+  ca.crt. A TLS verification failure against the pinned CA is never retried; an unreachable
+  ingress is an error, not "pending".
 - **Audit**: the ledger records who minted (OS user), when, the payload, and on use the key's
   SHA-256 fingerprint, the certificate serial and not_after, and the queue dir it came through;
   revocation records who and when. The ingress logs each presentation (jti, kind, sub, org,
@@ -137,7 +146,10 @@ ignored. Only the coordinator CA host ever holds the CA key.
 - The unverified discovery fetch is safe only because of the pin: a TLS interposer can serve
   the CA certificate but cannot complete the verified handshake that follows.
 - For a non-default org whose CA did not sign the ingress's TLS certificate, the node needs
-  `--ca-file` for the ingress's TLS CA; the pin still selects the node CA.
+  `--ca-file` (on `enrol` or `init`) for the ingress's TLS CA; the pin still selects the node CA,
+  written to `node-ca.crt` (and `init` sets `node_ca_file` to it).
+- `enrol-server` installs `server.crt` before `server.key`: a crash between the two leaves
+  `server.key.next`, and re-running finishes with the same key and certificate.
 - A fleet whose dispatchers use `client_ssl_context(verify_hostname=False)` trusts every
   `serverAuth` certificate this CA signs as any worker. Server tokens extend the set of such
   certificates; mint them only for hosts you would issue `issue-server` for.

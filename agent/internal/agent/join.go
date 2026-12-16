@@ -303,13 +303,32 @@ func getJSON(ctx context.Context, hc *http.Client, method, u string, body any) (
 	return resp.StatusCode, resp.Header, doc, nil
 }
 
+// pinOf hashes the ONE certificate in caPEM. More than one block (or trailing non-whitespace)
+// is refused: the pin covers one certificate, so anything appended to it -- an interposer's
+// own CA -- would otherwise be trusted and persisted alongside the pinned one.
 func pinOf(caPEM []byte) (string, error) {
-	blk, _ := pem.Decode(caPEM)
+	blk, rest := pem.Decode(caPEM)
 	if blk == nil || blk.Type != "CERTIFICATE" {
 		return "", errors.New("no CERTIFICATE PEM block")
 	}
+	if len(bytes.TrimSpace(rest)) != 0 {
+		return "", errors.New("more than one PEM block where exactly one CA certificate belongs")
+	}
+	if _, err := x509.ParseCertificate(blk.Bytes); err != nil {
+		return "", err
+	}
 	sum := sha256.Sum256(blk.Bytes)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// isCertError reports a TLS verification failure: never retried, because it means the
+// ingress is not the one the pinned CA vouches for.
+func isCertError(err error) bool {
+	var cv *tls.CertificateVerificationError
+	var ua x509.UnknownAuthorityError
+	var ci x509.CertificateInvalidError
+	var he x509.HostnameError
+	return errors.As(err, &cv) || errors.As(err, &ua) || errors.As(err, &ci) || errors.As(err, &he)
 }
 
 // pinnedCA returns the node CA (whose sha256 is the token's pin) and the TLS config for the
@@ -460,12 +479,17 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 	body := map[string]string{"token": strings.TrimSpace(o.Token), "csr_pem": string(csrPEM)}
 	said := false
 	var doc map[string]any
+	var lastErr error
 	for {
 		st, hdr, d, err := getJSON(ctx, hc, http.MethodPost, ingress+"/v1/nodes/enrol", body)
 		doc = d
 		if err == nil && st == http.StatusOK {
 			break
 		}
+		if err != nil && isCertError(err) {
+			return nil, fmt.Errorf("the ingress failed TLS verification against the pinned CA: %w", err)
+		}
+		lastErr = err
 		retry := err != nil || st == http.StatusAccepted || st == 502 || st == 503 || st == 504
 		if !retry {
 			detail, _ := d["detail"].(string)
@@ -476,6 +500,9 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 			said = true
 		}
 		if !o.Now().Before(deadline) {
+			if lastErr != nil { // never queued as far as we know: not "pending"
+				return nil, fmt.Errorf("cannot reach the ingress: %w", lastErr)
+			}
 			return nil, ErrJoinPending
 		}
 		if !o.Sleep(ctx, retryAfterOr(hdr, 15*time.Second)) {

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -218,3 +218,92 @@ def test_pinned_ca_over_real_tls(tmp_path):
             node_enrol_cli._pinned_ca(url, "0" * 64, None)
     finally:
         srv.shutdown()
+
+
+def test_enrol_server_refuses_a_pinned_ca_with_an_appended_cert(coord, tmp_path, monkeypatch,
+                                                                capsys):
+    """The pin covers ONE certificate: an interposer appending its own CA after the pinned one
+    must not have it trusted for the handshake or written to ca.crt."""
+    ca, ca_dir, _, _ = coord
+    token = _server_token(ca, ca_dir)
+    evil = pki.ensure_ca(tmp_path / "evil")
+    bundle = (ca.cert_pem + evil.cert_pem).decode()
+    monkeypatch.setattr(node_enrol_cli, "_http_json", lambda *a, **k: (200, {"ca_pem": bundle}))
+    (tmp_path / "t").write_text(token)
+    assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
+                 "--out-dir", str(tmp_path / "tls")]) == 1
+    assert "exactly one CA certificate" in capsys.readouterr().err
+    assert not (tmp_path / "tls" / "ca.crt").exists()
+
+
+def test_enrol_server_unreachable_ingress_is_an_error_not_pending(coord, tmp_path,
+                                                                 monkeypatch, capsys):
+    ca, ca_dir, _, _ = coord
+    token = _server_token(ca, ca_dir)
+    real = node_enrol_cli._http_json
+
+    def down(method, url, ctx, body=None, timeout=30.0):
+        if method == "POST":
+            raise ConnectionRefusedError(111, "Connection refused")
+        return real(method, url, ctx, body, timeout)
+    monkeypatch.setattr(node_enrol_cli, "_http_json", down)
+    (tmp_path / "t").write_text(token)
+    assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
+                 "--out-dir", str(tmp_path / "tls"), "--wait", "0"]) == 1
+    assert "cannot reach the ingress" in capsys.readouterr().err
+
+
+def test_enrol_server_tls_verification_failure_is_never_retried(coord, tmp_path, monkeypatch,
+                                                               capsys):
+    ca, ca_dir, _, _ = coord
+    token = _server_token(ca, ca_dir)
+    real = node_enrol_cli._http_json
+    posts = []
+
+    def mitm(method, url, ctx, body=None, timeout=30.0):
+        if method == "POST":
+            posts.append(1)
+            raise ssl.SSLCertVerificationError("certificate verify failed")
+        return real(method, url, ctx, body, timeout)
+    monkeypatch.setattr(node_enrol_cli, "_http_json", mitm)
+    (tmp_path / "t").write_text(token)
+    assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
+                 "--out-dir", str(tmp_path / "tls"), "--wait", "600"]) == 1
+    assert len(posts) == 1 and "TLS verification" in capsys.readouterr().err
+
+
+def test_check_server_cert_refuses_an_expired_certificate(tmp_path):
+    import datetime as dt
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+    ca = pki.ensure_ca(tmp_path / "ca")
+    k = ec.generate_private_key(ec.SECP256R1())
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "s")]))
+            .issuer_name(x509.load_pem_x509_certificate(ca.cert_pem).subject)
+            .public_key(k.public_key()).serial_number(1)
+            .not_valid_before(now - dt.timedelta(days=3))
+            .not_valid_after(now - dt.timedelta(days=1))
+            .sign(ca._key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+    with pytest.raises(ValueError, match="expired"):
+        node_enrol_cli._check_server_cert(cert, ca.cert_pem, k.public_key(), "s", ["s"])
+
+
+def test_enrol_server_crash_between_installs_recovers_on_rerun(coord, tmp_path, monkeypatch):
+    ca, ca_dir, _, _ = coord
+    (tmp_path / "t").write_text(_server_token(ca, ca_dir))
+    out = tmp_path / "tls"
+    real = node_enrol_cli.os.replace
+    def crash_second(src, dst, *a, **kw):
+        if str(dst).endswith("server.key"):           # after server.crt was installed
+            raise OSError(5, "power cut")
+        return real(src, dst, *a, **kw)
+    monkeypatch.setattr(node_enrol_cli.os, "replace", crash_second)
+    with pytest.raises(OSError):
+        main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"), "--out-dir", str(out)])
+    monkeypatch.setattr(node_enrol_cli.os, "replace", real)
+    assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
+                 "--out-dir", str(out)]) == 0
+    ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(
+        out / "server.crt", out / "server.key")

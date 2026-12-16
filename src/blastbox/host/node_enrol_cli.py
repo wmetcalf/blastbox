@@ -187,6 +187,18 @@ def _http_json(method: str, url: str, ctx: ssl.SSLContext, body: dict | None = N
         return e.code, doc if isinstance(doc, dict) else {}
 
 
+def _single_cert(raw: bytes) -> bytes:
+    """``raw`` re-serialised, refusing anything but exactly one certificate: the pin covers one,
+    so an extra one appended by an interposer must not be trusted or written to ca.crt."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    certs = x509.load_pem_x509_certificates(raw)
+    if len(certs) != 1:
+        raise RuntimeError(f"expected exactly one CA certificate, got {len(certs)}")
+    return certs[0].public_bytes(serialization.Encoding.PEM)
+
+
 def _pinned_ca(url: str, pin: str, ca_file: str | None) -> tuple[bytes, ssl.SSLContext]:
     """(node-CA PEM, TLS context for the coordinator). The CA is accepted only if its DER
     hashes to ``pin``; an interposer can serve it but cannot then complete the verified
@@ -197,9 +209,9 @@ def _pinned_ca(url: str, pin: str, ca_file: str | None) -> tuple[bytes, ssl.SSLC
         tls = ssl.create_default_context(cafile=ca_file)
         local = Path(ca_file).read_bytes()
         try:
-            if ca_sha256(local) == pin:
+            if ca_sha256(_single_cert(local)) == pin:
                 return local, tls
-        except ValueError:
+        except (ValueError, RuntimeError):
             pass
         fetch_ctx = tls
     else:
@@ -211,13 +223,13 @@ def _pinned_ca(url: str, pin: str, ca_file: str | None) -> tuple[bytes, ssl.SSLC
     if not isinstance(pem, str):
         raise RuntimeError(f"the ingress has no trust anchor matching the token's pin "
                            f"(HTTP {status})")
-    raw = pem.encode()
+    raw = _single_cert(pem.encode())
     if ca_sha256(raw) != pin:
         raise RuntimeError("the CA the ingress served does not match the token's pin; "
                            "refusing (wrong URL, or something is interposing)")
     if ca_file:
         return raw, fetch_ctx
-    return raw, ssl.create_default_context(cadata=pem)
+    return raw, ssl.create_default_context(cadata=raw.decode())
 
 
 def _check_server_cert(cert_pem: bytes, ca_pem: bytes, key_pub: Any, sub: str,
@@ -227,7 +239,12 @@ def _check_server_cert(cert_pem: bytes, ca_pem: bytes, key_pub: Any, sub: str,
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+    import datetime as _dt
+
     cert = x509.load_pem_x509_certificate(cert_pem)
+    if cert.not_valid_after_utc <= _dt.datetime.now(_dt.timezone.utc):
+        raise ValueError(f"it expired at {cert.not_valid_after_utc.isoformat()}; mint a new "
+                         "token")
     ca = x509.load_pem_x509_certificate(ca_pem)
     pub = ca.public_key()
     assert isinstance(pub, ec.EllipticCurvePublicKey)
@@ -307,6 +324,10 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
         try:
             status, doc = _http_json("POST", f"{url}/v1/nodes/enrol", tls,
                                      {"token": token, "csr_pem": csr})
+        except ssl.SSLCertVerificationError as exc:   # not the pinned CA's ingress: never retry
+            print(f"error: the ingress failed TLS verification against the pinned CA: {exc}",
+                  file=sys.stderr)
+            return 1
         except (OSError, ssl.SSLError) as exc:
             status, doc = 0, {"detail": str(exc)}
         if status == 200:
@@ -316,6 +337,9 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 1
         if time.monotonic() >= deadline:
+            if status == 0:                             # transport error: not "pending"
+                print(f"error: cannot reach the ingress: {doc.get('detail')}", file=sys.stderr)
+                return 1
             print("still pending: the CA host signs on its next `renew-pending` run. Re-run "
                   "this command to resume (the same key is reused).", file=sys.stderr)
             return 3
@@ -331,8 +355,11 @@ def enrol_server_cmd(args: argparse.Namespace) -> int:
     crt_next = out / "server.crt.next"
     crt_next.write_bytes(cert_pem)
     os.chmod(crt_next, 0o644)
-    os.replace(key_next, out / "server.key")
+    # Certificate FIRST, key last: a crash between the two leaves server.key.next in place, so
+    # re-running reuses that key, re-fetches the same certificate and finishes. Key first
+    # would consume server.key.next and a re-run would present a new key to a used token.
     os.replace(crt_next, out / "server.crt")
+    os.replace(key_next, out / "server.key")
     fp = hashlib.sha256(x509.load_pem_x509_certificate(cert_pem).public_bytes(
         serialization.Encoding.DER)).hexdigest()
     print(f"server certificate for {p['sub']} ({', '.join(p['sans'])}) -> {out / 'server.crt'}")

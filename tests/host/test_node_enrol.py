@@ -432,3 +432,82 @@ def test_a_signing_error_refuses_one_entry_and_never_aborts_the_run(rig, monkeyp
     out = dict(_drain(ca, ca_dir, ing))
     assert out[f"enrol {pb['jti']} (node bad)"] == "refused: cannot sign: simulated"
     assert out[f"enrol {pg['jti']} (node good)"] == "issued"
+
+
+# ---------------------------------------------------------------- review round 1
+
+
+def test_a_finished_token_never_signs_again_after_revoke_node(rig):
+    """Same key, same token, re-queued after `revoke-node` (e.g. by an ingress that saw the
+    token and CSR): the ledger says it already issued, so nothing is re-minted."""
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    csr = _csr(_key(), "mac1")
+    node_enrol.present(ing, token, csr)
+    _drain(ca, ca_dir, ing)
+    assert node_renew.revoke(ca_dir, "mac1", node_dirs=[ing])
+    (ing / "enrol" / f"{p['jti']}.json").write_text(json.dumps(
+        {"token": token, "csr_pem": csr.decode(), "received_at": 1}))
+    out = dict(_drain(ca, ca_dir, ing))
+    assert "already issued certificate serial" in out[f"enrol {p['jti']} (node mac1)"]
+    assert not (ing / "node-mac1.crt").exists() and not (ca_dir / "node-mac1.crt").exists()
+
+
+def test_revoke_node_revokes_its_unused_tokens(rig):
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1", grants=GRANTS)
+    _, other = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac2")
+    node_enrol.present(ing, token, _csr(_key(), "mac1"))           # queued, not yet drained
+    assert node_enrol.revoke_tokens_for(ca_dir, "mac1") == [p["jti"]]
+    assert node_enrol.read_ledger(ca_dir, other["jti"])["state"] == "issued"
+    out = dict(_drain(ca, ca_dir, ing))
+    assert out[f"enrol {p['jti']} (node mac1)"] == "refused: join token was revoked"
+    assert not (ing / "node-mac1.crt").exists()
+
+
+def test_revoke_node_cli_revokes_unused_tokens(rig, capsys):
+    from blastbox.host import cli
+    ca, ca_dir, ing = rig
+    _, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac9")
+    rc = cli.main(["pki", "--dir", str(ca_dir), "revoke-node", "--node-id", "mac9"])
+    assert rc == 0 and f"revoked unused join token {p['jti']}" in capsys.readouterr().out
+    assert node_enrol.read_ledger(ca_dir, p["jti"])["state"] == "revoked"
+
+
+def test_a_refusal_never_overwrites_an_issued_outcome(rig):
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="server", sub="ing1",
+                                       sans=["ing1.example"])
+    k = _key()
+    node_enrol.present(ing, token, _csr(k, "ing1"))
+    _drain(ca, ca_dir, ing)
+    (ing / "enrol" / f"{p['jti']}.json").write_text(json.dumps(
+        {"token": token, "csr_pem": _csr(_key(), "ing1").decode(), "received_at": 1}))
+    _drain(ca, ca_dir, ing)
+    assert json.loads((ing / "enrol" / f"{p['jti']}.done").read_text())["outcome"] == "issued"
+    assert node_enrol.present(ing, token, _csr(k, "ing1")).status == "issued"
+
+
+@pytest.mark.parametrize("mutate,msg", [
+    (lambda p: p.update(sub="mac1\n"), "sub must be"),
+    (lambda p: p.update(jti=p["jti"] + "\n"), "jti"),
+    (lambda p: p["grants"].update(engines=["williamtells\n"]), "name"),
+    (lambda p: p.update(url="https://h:1/"), "bare"),
+])
+def test_trailing_newline_and_slash_are_refused_like_go(rig, mutate, msg):
+    ca, _, _ = rig
+    _, payload = node_enrol.mint_token(ca, kind="node", sub="mac1", grants=GRANTS)
+    p = json.loads(json.dumps(payload))
+    mutate(p)
+    with pytest.raises(TokenInvalid, match=msg):
+        node_enrol.verify_token(ca, _resign(ca, p))
+
+
+def test_an_unreadable_existing_entry_does_not_recurse(rig):
+    ca, ca_dir, ing = rig
+    token, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1")
+    q = ing / "enrol"
+    q.mkdir(mode=0o700)
+    os.symlink("/nonexistent", q / f"{p['jti']}.json")
+    with pytest.raises(OSError, match="unreadable"):
+        node_enrol.present(ing, token, _csr(_key(), "mac1"))

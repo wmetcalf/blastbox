@@ -39,6 +39,7 @@ type InitOptions struct {
 	NodeID     string // non-empty: also create node.key + node.csr in Dir, unless node.key exists
 	Force      bool   // replace an existing config (never an existing key)
 	Joined     bool   // the node was just enrolled with a join token: no CSR step to print
+	CAFile     string // non-empty: the ingress TLS CA (ca_file); the node CA is then Dir/node-ca.crt
 
 	findNsjail func() string // test seam; nil = PATH, then nsjailCandidates
 }
@@ -127,10 +128,14 @@ func Render(o InitOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	caPath, nodeCAPrefix := filepath.Join(o.Dir, "ca.crt"), "# "
+	if o.CAFile != "" {
+		caPath, nodeCAPrefix = o.CAFile, ""
+	}
 	q := map[string]string{}
 	for k, v := range map[string]string{
 		"ingress": o.Ingress, "state": o.StateDir, "config": o.ConfigPath,
-		"ca": filepath.Join(o.Dir, "ca.crt"), "nodeca": filepath.Join(o.Dir, "node-ca.crt"),
+		"ca": caPath, "nodeca": filepath.Join(o.Dir, "node-ca.crt"),
 		"cert": filepath.Join(o.Dir, "node.crt"), "key": filepath.Join(o.Dir, "node.key"),
 	} {
 		if q[k], err = tomlString(v); err != nil {
@@ -153,7 +158,7 @@ ca_file = %[4]s
 
 # Optional. PEM CA the node certificate must chain to, when the node PKI is a different CA from
 # the one that signed the ingress certificate. Absent = ca_file. A blank value is refused.
-# node_ca_file = %[5]s
+%[9]snode_ca_file = %[5]s
 
 # REQUIRED. This node's certificate, signed by the CA host from node.csr. It names the node and
 # carries its grants (the engines it may serve). It is short-lived (7 days by default); the
@@ -176,7 +181,7 @@ claim = false
 # naming the likely cause. Minimum 15.
 # ingress_unreachable_after_s = 90
 
-`, o.GOOS, o.ConfigPath, q["ingress"], q["ca"], q["nodeca"], q["cert"], q["key"], q["state"])
+`, o.GOOS, o.ConfigPath, q["ingress"], q["ca"], q["nodeca"], q["cert"], q["key"], q["state"], nodeCAPrefix)
 
 	sandbox := "seatbelt"
 	if o.GOOS == "linux" {

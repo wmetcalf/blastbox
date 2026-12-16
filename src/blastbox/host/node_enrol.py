@@ -182,7 +182,7 @@ def _names(v: object, what: str, *, allowed: tuple[str, ...] | None = None) -> l
         if allowed is not None:
             if x not in allowed:
                 raise ValueError(f"{what}: unknown name {x!r}")
-        elif not _GRANT_NAME_RE.match(x):
+        elif not _GRANT_NAME_RE.fullmatch(x):
             raise ValueError(f"{what}: invalid name {x!r}")
     return list(v)
 
@@ -192,7 +192,7 @@ def _valid_san(s: str) -> bool:
         ipaddress.ip_address(s)
         return True
     except ValueError:
-        return bool(_DNS_RE.match(s))
+        return bool(_DNS_RE.fullmatch(s))
 
 
 def _bare_https(url: str) -> bool:
@@ -205,7 +205,7 @@ def _bare_https(url: str) -> bool:
         _ = u.port
     except ValueError:
         return False
-    return u.scheme == "https" and bool(u.hostname) and u.path in ("", "/")
+    return u.scheme == "https" and bool(u.hostname) and u.path == ""
 
 
 def check_payload(p: object) -> dict[str, Any]:
@@ -226,9 +226,9 @@ def check_payload(p: object) -> dict[str, Any]:
         raise ValueError(f"missing payload field(s) {sorted(missing)}")
     if p["v"] != 1 or not _is_int(p["v"]):
         raise ValueError("unsupported token version")
-    if not isinstance(p["jti"], str) or not _JTI_RE.match(p["jti"]):
+    if not isinstance(p["jti"], str) or not _JTI_RE.fullmatch(p["jti"]):
         raise ValueError("jti must be 32 lowercase hex characters")
-    if not isinstance(p["sub"], str) or not _NODE_ID_RE.match(p["sub"]):
+    if not isinstance(p["sub"], str) or not _NODE_ID_RE.fullmatch(p["sub"]):
         raise ValueError("sub must be a node id (lowercase letters, digits, . _ -; 1-63)")
     iat, exp = p["iat"], p["exp"]
     if not (_is_int(iat) and _is_int(exp) and 0 < iat < exp < 2 ** 63):
@@ -237,7 +237,7 @@ def check_payload(p: object) -> dict[str, Any]:
         raise ValueError(f"token lifetime must be {MIN_TTL_S}..{MAX_TTL_S} s")
     if not _is_int(p["days"]) or not 1 <= p["days"] <= MAX_NODE_CERT_DAYS:
         raise ValueError(f"days must be 1..{MAX_NODE_CERT_DAYS}")
-    if not isinstance(p["ca"], str) or not _SHA256_RE.match(p["ca"]):
+    if not isinstance(p["ca"], str) or not _SHA256_RE.fullmatch(p["ca"]):
         raise ValueError("ca must be a lowercase sha256 hex digest")
     if "url" in p:
         url = p["url"]
@@ -405,7 +405,7 @@ def _ledger_dir(pki_dir: Path, *, create: bool = False) -> Path:
 
 
 def _ledger_path(pki_dir: Path, jti: str) -> Path:
-    if not _JTI_RE.match(jti):
+    if not _JTI_RE.fullmatch(jti):
         raise ValueError("invalid jti")
     return _ledger_dir(pki_dir) / f"{jti}.json"
 
@@ -483,7 +483,7 @@ def list_ledger(pki_dir: Path) -> list[dict[str, Any]]:
     except FileNotFoundError:
         return out
     for n in names:
-        if n.startswith(".") or not n.endswith(".json") or not _JTI_RE.match(n[:-5]):
+        if n.startswith(".") or not n.endswith(".json") or not _JTI_RE.fullmatch(n[:-5]):
             continue
         try:
             rec = read_ledger(pki_dir, n[:-5])
@@ -512,6 +512,21 @@ def revoke_token(pki_dir: Path, jti: str) -> dict[str, Any]:
             rec["revoked"] = {"at": int(time.time()), "by": _whoami()}
             _write_ledger(pki_dir, rec)
         return rec
+
+
+def revoke_tokens_for(pki_dir: Path, sub: str) -> list[str]:
+    """Revoke every UNUSED node token for ``sub`` (``revoke-node`` calls this): a token minted
+    for a node the operator then revoked must not enrol it on the next drain."""
+    out: list[str] = []
+    with node_renew._locked([Path(pki_dir)]):
+        for rec in list_ledger(pki_dir):
+            p = rec.get("payload") or {}
+            if rec.get("state") == "issued" and p.get("kind") == "node" and p.get("sub") == sub:
+                rec["state"] = "revoked"
+                rec["revoked"] = {"at": int(time.time()), "by": _whoami(), "via": "revoke-node"}
+                _write_ledger(pki_dir, rec)
+                out.append(rec["jti"])
+    return out
 
 
 # ---------------------------------------------------------------------------------------
@@ -567,7 +582,7 @@ def _cert_key_fp(cert_pem: str) -> str | None:
 
 
 def present(pki_dir: Path, token: str, csr_pem: bytes, *,
-            now: float | None = None) -> EnrolResult:
+            now: float | None = None, _raced: bool = False) -> EnrolResult:
     """The ingress half: verify, then answer from what is already known, else queue.
 
     Idempotent for the holder of the token AND its key: presenting again is the poll. Raises
@@ -647,8 +662,13 @@ def present(pki_dir: Path, token: str, csr_pem: bytes, *,
         try:
             os.link(tmp, entry_path)        # create-only: the first presentation wins
         except FileExistsError:
-            # A concurrent presentation got there first: answer as if we had read it.
-            return present(pki_dir, token, csr_pem, now=now)
+            # A concurrent presentation got there first: answer as if we had read it -- once.
+            # An entry that exists yet does not read back (a link, a FIFO, garbage) would
+            # otherwise recurse forever.
+            if _raced:
+                raise OSError(errno.EIO, f"{entry_path}: queue entry exists but is unreadable"
+                              ) from None
+            return present(pki_dir, token, csr_pem, now=now, _raced=True)
     finally:
         Path(tmp).unlink(missing_ok=True)
     return EnrolResult("pending")
@@ -710,6 +730,16 @@ def _cert_slot(ca: CertAuthority, d: Path, sub: str) -> tuple[Path | None, str |
 
 
 def _done(dfd: int, jti: str, doc: dict[str, Any]) -> None:
+    """Record the outcome. A refusal never replaces an ``issued`` outcome: a re-queued entry
+    for a used jti (another key) must not take the certificate away from its holder."""
+    if doc.get("outcome") != "issued":
+        try:
+            prior = json.loads(_read_capped(Path(f"{jti}.done"), MAX_ENTRY_BYTES * 2,
+                                            dir_fd=dfd))
+        except (OSError, _Unreadable, ValueError, RecursionError):
+            prior = None
+        if isinstance(prior, dict) and prior.get("outcome") == "issued":
+            return
     _write_at(dfd, f"{jti}.done", json.dumps(doc, sort_keys=True).encode())
 
 
@@ -741,7 +771,7 @@ def drain(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[Path]
                 continue
             jti = name[:-len(".json")]
             label = f"enrol {jti}"
-            if not _JTI_RE.match(jti):
+            if not _JTI_RE.fullmatch(jti):
                 node_renew._discard(name, dfd)
                 out.append((label, "refused: not a join-token queue entry"))
                 continue
@@ -810,8 +840,14 @@ def _enrol_one(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[
         return _refuse(label, str(exc))
     fp = key_fingerprint(pub)
     resume = rec["state"] == "used"
-    if resume and (rec.get("used") or {}).get("key_sha256") != fp:
+    used = rec.get("used") or {}
+    if resume and used.get("key_sha256") != fp:
         return _refuse(label, "join token was already used")
+    # A FINISHED token (a serial recorded) never signs again: re-presenting it -- by anyone
+    # who saw it and the CSR, e.g. a hostile ingress, after `revoke-node` or expiry -- would
+    # otherwise mint a fresh certificate with the original grants. Only the crash window
+    # (marked used, nothing recorded) resumes.
+    finished = resume and "serial" in used
     if not resume and now > tok.exp:
         return _refuse(label, "join token expired before the CA host signed it")
 
@@ -831,6 +867,10 @@ def _enrol_one(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[
                                                                      *cur.others]):
                     continue                                    # already published here
                 return _refuse(label, f"node {tok.sub} is already enrolled; revoke-node first")
+            if finished:
+                return _refuse(label, f"join token already issued certificate serial "
+                                      f"{used['serial']}; it has since been revoked or "
+                                      f"removed: mint a new token")
             slot, why = _cert_slot(ca, d, tok.sub)
             if slot is None:
                 return (label, f"deferred: {why}"), True, None
@@ -855,6 +895,8 @@ def _enrol_one(ca: CertAuthority, qdir: Path, every: list[Path], bad: frozenset[
         rec = read_ledger(ledger, jti) or rec
     cert_pem_s = (rec.get("used") or {}).get("cert_pem")
     if not isinstance(cert_pem_s, str) or _cert_key_fp(cert_pem_s) != fp:
+        if finished:
+            return _refuse(label, "join token already issued its certificate: mint a new token")
         try:
             cert = ca.sign_server_csr(csr_text.encode("utf-8"), cn=tok.sub,
                                       sans=list(tok.sans), days=tok.days)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -27,16 +28,29 @@ func cmdInit(args []string, w io.Writer) int {
 	print := fs.Bool("print", false, "print the config to stdout and write nothing")
 	tokenFile := fs.String("token-file", "", "also enrol this node with a join token from the CA host (file, or - for stdin); --ingress defaults to the token's")
 	wait := fs.Duration("wait", 10*time.Minute, "with --token-file: how long to wait for the CA host to sign")
+	fs.StringVar(&o.CAFile, "ca-file", "", "with --token-file: CA for the ingress's TLS certificate, when it is not the node CA (the node CA is then written to DIR/node-ca.crt)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: blastbox-agent init [--ingress URL] [--node-id ID | --token-file F|-] [--dir DIR] [--config PATH] [--state-dir DIR] [--force] [--print]")
+		fmt.Fprintln(os.Stderr, "usage: blastbox-agent init [--ingress URL] [--node-id ID | --token-file F|- [--ca-file F]] [--dir DIR] [--config PATH] [--state-dir DIR] [--force] [--print]")
 		return 2
 	}
 	o.GOOS = runtime.GOOS
 	o.Home, _ = os.UserHomeDir()
 	o.Root = os.Geteuid() == 0
+	if o.CAFile != "" && *tokenFile == "" {
+		fmt.Fprintln(os.Stderr, "blastbox-agent init: --ca-file is for --token-file enrolment")
+		return 2
+	}
+	if o.CAFile != "" {
+		abs, err := filepath.Abs(o.CAFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "blastbox-agent init: --ca-file:", err)
+			return 2
+		}
+		o.CAFile = abs
+	}
 	if *print {
 		text, err := setup.Render(o)
 		if err != nil {
@@ -72,7 +86,7 @@ func cmdInit(args []string, w io.Writer) int {
 			fmt.Fprintf(os.Stderr, "blastbox-agent init: %s already exists; pass --force to replace it, or use `blastbox-agent enrol --token-file`\n", r.ConfigPath)
 			return 1
 		}
-		if rc := runJoin(agent.JoinOptions{Token: tok, Ingress: o.Ingress, Dir: r.Dir, Wait: *wait}, w); rc != 0 {
+		if rc := runJoin(agent.JoinOptions{Token: tok, Ingress: o.Ingress, Dir: r.Dir, CAFile: o.CAFile, Wait: *wait}, w); rc != 0 {
 			return rc
 		}
 		o.Joined = true

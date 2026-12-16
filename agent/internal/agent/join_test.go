@@ -98,7 +98,9 @@ type joinIngress struct {
 	pending int // 202s before the cert is "signed"
 	posts   int
 	csrs    []string
-	status  int // force a status
+	status  int    // force a status
+	extra   []byte // appended to the served CA PEM
+	hangup  bool   // drop the connection on POST (a transport error)
 }
 
 func mintJoin(t *testing.T, ca *pki, mut func(p map[string]any)) string {
@@ -136,9 +138,14 @@ func (in *joinIngress) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
 	case "/v1/nodes/ca":
-		json.NewEncoder(w).Encode(map[string]string{"ca_pem": string(in.ca.pem)})
+		json.NewEncoder(w).Encode(map[string]string{"ca_pem": string(in.ca.pem) + string(in.extra)})
 	case "/v1/nodes/enrol":
 		in.posts++
+		if in.hangup {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		}
 		var body struct{ Token, CSR string }
 		var raw map[string]string
 		json.NewDecoder(r.Body).Decode(&raw)
@@ -370,5 +377,50 @@ func TestParseJoinTokenStrictness(t *testing.T) {
 		if _, err := ParseJoinToken(mintJoin(t, ca, mut)); !errors.Is(err, ErrTokenMalformed) {
 			t.Errorf("%s: err = %v", name, err)
 		}
+	}
+}
+
+func TestJoinEnrolRefusesAPinnedCAWithAnAppendedCert(t *testing.T) {
+	ca, evil := newPKI(t), newPKI(t)
+	in := newJoinIngress(t, ca)
+	in.extra = evil.pem
+	o := joinOpts(t, in, mintJoin(t, ca, nil))
+	_, err := JoinEnrol(context.Background(), o, &bytes.Buffer{})
+	if err == nil || in.posts != 0 {
+		t.Fatalf("err = %v, posts = %d: an appended CA must not be trusted", err, in.posts)
+	}
+	if _, serr := os.Stat(filepath.Join(o.Dir, "ca.crt")); serr == nil {
+		t.Fatal("wrote ca.crt from a bundle")
+	}
+}
+
+func TestJoinEnrolUnreachableIngressIsNotPending(t *testing.T) {
+	ca := newPKI(t)
+	in := newJoinIngress(t, ca)
+	in.hangup = true
+	o := joinOpts(t, in, mintJoin(t, ca, nil))
+	now := time.Now()
+	o.Now = func() time.Time { now = now.Add(20 * time.Second); return now }
+	_, err := JoinEnrol(context.Background(), o, &bytes.Buffer{})
+	if err == nil || errors.Is(err, ErrJoinPending) || !strings.Contains(err.Error(), "cannot reach") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestJoinEnrolNeverRetriesATLSVerificationFailure(t *testing.T) {
+	ca, other := newPKI(t), newPKI(t)
+	in := &joinIngress{ca: ca}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(in.serve))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{other.serverCert(t)}} // not the pinned CA's
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	in.srv = srv
+	o := joinOpts(t, in, mintJoin(t, ca, nil))
+	_, err := JoinEnrol(context.Background(), o, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "TLS verification") {
+		t.Fatalf("err = %v", err)
+	}
+	if in.posts != 0 {
+		t.Fatalf("posts = %d: the handshake should fail before any request", in.posts)
 	}
 }

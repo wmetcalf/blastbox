@@ -1684,7 +1684,16 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             return 1
         for path in removed:
             print(f"removed {path}")
-        if not removed:
+        from blastbox.host.node_enrol import revoke_tokens_for
+        try:
+            tokens = revoke_tokens_for(pki_dir, args.node_id)
+        except OSError as exc:
+            print(f"error: cannot revoke {args.node_id}'s unused join tokens: {exc}",
+                  file=sys.stderr)
+            return 1
+        for jti in tokens:
+            print(f"revoked unused join token {jti}")
+        if not removed and not tokens:
             print(f"error: no certificate for {args.node_id} found; nothing revoked",
                   file=sys.stderr)
             return 1

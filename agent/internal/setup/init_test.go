@@ -306,3 +306,16 @@ func TestInitNextSteps(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderWithASeparateIngressCA(t *testing.T) {
+	text, err := Render(InitOptions{GOOS: "darwin", Home: "/Users/w", Ingress: "https://i.example",
+		CAFile: "/etc/ingress-ca.crt", Joined: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := decode(t, text)
+	dir := "/Users/w/.config/blastbox-agent"
+	if c.CAFile != "/etc/ingress-ca.crt" || c.NodeCAFile != dir+"/node-ca.crt" {
+		t.Fatalf("ca_file %q node_ca_file %v", c.CAFile, c.NodeCAFile)
+	}
+}
