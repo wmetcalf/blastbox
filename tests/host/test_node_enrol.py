@@ -617,3 +617,11 @@ def test_a_new_token_never_returns_an_old_cert_with_other_grants(rig):
         node_enrol.present(ing, t2, _csr(k, "mac1"))
     assert ei.value.status == 409
     assert node_enrol.read_ledger(ca_dir, p2["jti"])["state"] == "issued"
+
+
+def test_an_oversized_token_is_refused_at_mint_and_never_recorded(rig):
+    ca, ca_dir, _ = rig
+    sans = [("a" * 60 + ".") * 3 + f"x{i}" for i in range(16)]
+    with pytest.raises(ValueError, match="characters"):
+        node_enrol.create_token(ca, ca_dir, kind="server", sub="ing", sans=sans)
+    assert node_enrol.list_ledger(ca_dir) == []

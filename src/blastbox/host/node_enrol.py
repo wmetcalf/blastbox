@@ -297,7 +297,12 @@ def mint_token(ca: CertAuthority, *, kind: str, sub: str, days: int = 7,
     raw = json.dumps(p, separators=(",", ":"), sort_keys=True).encode()
     key = ca._key
     sig = key.sign(_signed_message(raw), ec.ECDSA(hashes.SHA256()))
-    return f"{TOKEN_PREFIX}.{_b64e(raw)}.{_b64e(sig)}", p
+    token = f"{TOKEN_PREFIX}.{_b64e(raw)}.{_b64e(sig)}"
+    if len(token) > MAX_TOKEN_CHARS:        # refuse at mint, not at the ingress, unrecorded
+        raise ValueError(f"the token would be {len(token)} characters, over the "
+                         f"{MAX_TOKEN_CHARS} every parser accepts; use fewer or shorter "
+                         "SANs/grants")
+    return token, p
 
 
 def split_token(token: str) -> tuple[bytes, dict[str, Any], bytes]:
