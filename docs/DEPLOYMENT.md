@@ -1059,6 +1059,40 @@ rather than trust in a string an operator retyped. Grants default to **nothing**
 issued without them produces an idle node rather than an unrestricted one, and revocation is
 "stop renewing" — which is why the default lifetime is a week.
 
+**Enrolment with a join token (one command on each side).** Instead of the CSR round trip
+(`enrol` → copy the CSR → `sign-node-csr` → copy the cert back), the CA host mints a single-use,
+short-lived token that binds the node id and its exact grants, and the node does the rest:
+
+```sh
+# CA host (holds ca.key; grants are explicit: none given = authorised for nothing)
+blastbox pki join-token create --node-id mac-1 --engine williamtells --runtime seatbelt \
+  --url https://coordinator:8443 [--ttl 1h] [--days 7]
+blastbox pki join-token list            # ledger: jti, kind, subject, state, key fingerprint
+blastbox pki join-token revoke --jti <jti>
+# node (token on stdin; the key is generated here and never leaves)
+blastbox-agent init --token-file -      # or: blastbox-agent enrol --token-file -
+```
+
+The token is `bbjt1.<payload>.<signature>`, signed by the CA key under a private domain prefix,
+so every ingress verifies it with the `ca.crt` (or `anchors/<org>.crt`) it already has. The
+ingress (`POST /v1/nodes/enrol`, self-authenticating like the rest of `/v1/nodes/`) only checks
+and queues it under `<pki>/enrol/` (`enrol/<org>/` for another org); the CA host's existing
+`renew-pending` timer verifies it again against its own CA, checks its ledger
+(`<pki>/join-tokens/<jti>.json`, 0600: single use, revocation, audit), marks it used before
+signing, and publishes the certificate to every `--node-dir` that trusts it. A token is refused
+after its expiry (keep `--ttl` above the timer period), once used, once revoked, if the CA host has
+no record of minting it, or if the node already has a current certificate (`revoke-node` first).
+The ingress also serves `GET /v1/nodes/ca?sha256=<pin>` so a node can fetch the CA it then pins.
+
+**An engine host's ingress TLS certificate, the same way.** On the CA host,
+`blastbox pki join-token create --server --name toolz2 --san 172.18.101.15 --san toolz2.lan
+--url https://coordinator:8443`; on the engine host,
+`blastbox pki enrol-server --token-file - --out-dir /etc/blastbox/tls` generates the key there,
+and writes `server.key` (0600), `server.crt` (exactly the token's SANs, `serverAuth` only) and
+`ca.crt`; serve with `--tls-cert`/`--tls-key`. The CA key never reaches the engine host. There
+is no online renewal for server certificates yet: re-run with a fresh token before expiry and
+restart `serve`.
+
 **Node certificate renewal.** A node holding a valid session renews online: it POSTs a fresh
 CSR to `/v1/nodes/renew` (202), then polls `GET /v1/nodes/cert` for the new certificate. The
 session is a bearer token, so it is not what authorises a new key: the request also carries the

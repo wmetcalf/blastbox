@@ -599,3 +599,24 @@ def test_v2_transcript_shape():
         ("GET", 200), ("POST", 200), ("POST", 200), ("POST", 200), ("GET", 200), ("PUT", 202)]
     assert "x-blastbox-node-observation" in steps[-1]["req"]["headers_present"]
     assert steps[3]["req"]["path"] == "/v1/nodes/heartbeat"
+
+
+def test_join_token_vectors_match_generator():
+    assert gen.check(gen.version_dir(gen.JOIN_TOKEN)) == []
+
+
+def test_join_token_vectors_replay_through_the_reference():
+    from cryptography import x509
+
+    from blastbox.host import node_enrol, pki
+
+    root = gen.version_dir(gen.JOIN_TOKEN)
+    doc = json.loads((root / "join_token.json").read_text())
+    anchor = pki.TrustAnchor(x509.load_pem_x509_certificate((root / doc["ca"]).read_bytes()))
+    verdicts = {c["name"]: c["verdict"] for c in doc["cases"]}
+    assert {"ok", "malformed", "signature", "pin", "expired"} <= set(verdicts.values())
+    for c in doc["cases"]:
+        assert gen._jt_verdict(anchor, c["token"], c["now"]) == c["verdict"], c["name"]
+        if c["verdict"] == "ok":
+            assert node_enrol.verify_token(anchor, c["token"], now=c["now"]).payload == \
+                c["payload"]

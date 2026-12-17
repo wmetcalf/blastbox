@@ -98,13 +98,28 @@ for _ in $(seq 1 60); do
 done
 curl -sS -o /dev/null --cacert "$CA" "$BASE/v1/healthz" || fail "serve did not come up"
 
-# 4. Enrol: the node key never leaves $T/node; the CA host signs the CSR.
-"$AGENT_BIN" enrol --node-id "$NODE" --dir "$T/node" >/dev/null
-"$BLASTBOX" pki --dir "$T/pki" sign-node-csr --csr "$T/node/node.csr" --node-id "$NODE" \
-  --engine e2e --tier none --days 7 --out "$T/pki/node-$NODE.crt" >/dev/null
-cp "$T/pki/node-$NODE.crt" "$T/node/node.crt"
-cp "$CA" "$T/node/ca.crt"
-chmod 600 "$T/node/node.key"
+# 4. Enrol with a join token: the CA host mints it (grants bound in), the agent generates its
+#    key in $T/node (it never leaves), fetches the CA by the token's pin, and POSTs a CSR; the
+#    CA host's renew-pending signs it and the agent's next poll installs the certificate.
+"$BLASTBOX" pki --dir "$T/pki" join-token create --node-id "$NODE" --engine e2e --tier none \
+  --ttl 10m --url "$BASE" >"$T/join.token" 2>"$T/join.err" || { cat "$T/join.err" >&2; fail "mint"; }
+"$AGENT_BIN" enrol --token-file - --dir "$T/node" --wait 2m <"$T/join.token" >"$T/enrol.log" 2>&1 &
+ENROL_PID=$!
+for _ in $(seq 1 60); do
+  ls "$T/pki/enrol/"*.json >/dev/null 2>&1 && break
+  kill -0 "$ENROL_PID" 2>/dev/null || { cat "$T/enrol.log" >&2; fail "enrol exited before queueing"; }
+  sleep 0.5
+done
+"$BLASTBOX" pki --dir "$T/pki" renew-pending >"$T/enrol-sign.out" 2>&1 || true
+grep -q ': issued$' "$T/enrol-sign.out" || { cat "$T/enrol-sign.out" >&2; fail "CA host did not issue"; }
+wait "$ENROL_PID" || { cat "$T/enrol.log" >&2; fail "agent enrol failed"; }
+[ "$(stat -c %a "$T/node/node.key" 2>/dev/null || stat -f %Lp "$T/node/node.key")" = 600 ] || fail "node.key not 0600"
+cmp -s "$T/node/ca.crt" "$CA" || fail "agent's ca.crt is not the CA"
+# single use: the same token cannot enrol a second key
+"$AGENT_BIN" enrol --token-file - --dir "$T/node2" --wait 1s <"$T/join.token" >"$T/enrol2.log" 2>&1 \
+  && fail "a used join token enrolled a second key"
+grep -q '409' "$T/enrol2.log" || { cat "$T/enrol2.log" >&2; fail "replay was not a 409"; }
+log "enrolled $NODE with a join token"
 
 # 5. Agent config.
 NSJAIL_TABLE=""

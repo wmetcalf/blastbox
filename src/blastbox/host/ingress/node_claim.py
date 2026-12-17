@@ -475,6 +475,13 @@ def terminal_writes_open_message(mode: str) -> "str | None":
             f"deployments must set {TERMINAL_WRITES_ENV}={TERMINAL_WRITES_FINALIZER_ONLY}.")
 
 
+class EnrolRequest(BaseModel):
+    """A join token and a CSR for the key the enrollee generated. See ``node_enrol``."""
+
+    token: str = Field(..., max_length=4096, description="bbjt1.<payload>.<signature>")
+    csr_pem: str = Field(..., max_length=16384, description="the enrollee's CSR, PEM")
+
+
 class RenewRequest(BaseModel):
     """A fresh CSR, and proof that the holder of the node's current cert's key asked.
 
@@ -1094,6 +1101,59 @@ def register_node_claim_routes(
             _log.warning("node_claim: renew queue write failed: %s", exc)
             raise HTTPException(status_code=503, detail="renewal queue unavailable") from None
         return {"queued": True}
+
+    @router.get("/ca")
+    def node_ca(sha256: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")) -> dict[str, Any]:
+        """A trust anchor's certificate: public material, so unauthenticated.
+
+        With ``sha256`` (a join token's ``ca`` pin) the anchor whose DER hashes to it, else
+        ``ca.crt``. The enrollee fetches this before it can verify TLS and accepts it only if
+        the hash matches its pin; see ``node_enrol``."""
+        from cryptography.hazmat.primitives import serialization as _ser
+        try:
+            anchors = _anchors()
+        except Exception as exc:        # noqa: BLE001 - a broken anchor set serves nothing
+            _log.warning("node_claim: /ca unavailable, trust anchors unusable: %s", exc)
+            raise HTTPException(status_code=503, detail="trust anchors unavailable") from None
+        org = DEFAULT_ORG if sha256 is None else next(
+            (o for o in anchors.orgs() if anchors.anchor_sha256(o) == sha256), None)
+        cert = anchors.anchor_cert(org) if org is not None else None
+        if cert is None:
+            raise HTTPException(status_code=404, detail="no trust anchor with that sha256")
+        return {"ca_pem": cert.public_bytes(_ser.Encoding.PEM).decode(),
+                "sha256": anchors.anchor_sha256(org)}
+
+    @router.post("/enrol", response_model=None)
+    def enrol(req: EnrolRequest, request: Request) -> Any:
+        """Present a join token and a CSR; 202 while the CA host has not signed, then 200
+        with the certificate. Presenting again IS the poll. Self-authenticating: the token
+        is CA-signed, single-use (enforced by the CA host's ledger) and short-lived."""
+        from fastapi.responses import JSONResponse
+
+        from blastbox.host import node_enrol
+        peer = request.client.host if request.client else "-"
+        try:
+            res = node_enrol.present(resolved, req.token, req.csr_pem.encode("utf-8"))
+        except node_enrol.EnrolRefused as exc:
+            _log.warning("node_claim: enrol refused (%s) from %s: %s", exc.status, peer, exc)
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        except node_renew.NonRegularEntries as exc:
+            _log.warning("node_claim: %s", exc)
+            raise HTTPException(status_code=503, detail=_LINKS_REFUSED) from None
+        except OSError as exc:
+            _log.warning("node_claim: enrolment store unavailable: %s", exc)
+            raise HTTPException(status_code=503, detail="enrolment queue unavailable") from None
+        try:
+            _p = node_enrol.split_token(req.token)[1]
+            what = f"jti={_p['jti']} kind={_p['kind']} sub={_p['sub']}"
+        except node_enrol.EnrolRefused:
+            what = "?"
+        _log.info("node_claim: enrol %s %s from %s", what, res.status, peer)
+        if res.status == "pending":
+            return JSONResponse(status_code=202, headers={"Retry-After": "15"},
+                                content={"status": "pending", "retry_after": 15})
+        return {"status": "issued", "cert_pem": res.cert_pem, "not_after": res.not_after,
+                "ca_pem": res.ca_pem}
 
     @router.get("/cert")
     def current_node_cert(x_blastbox_node_session: str | None = Header(None)) -> dict[str, Any]:

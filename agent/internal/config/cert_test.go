@@ -120,6 +120,7 @@ type certOpts struct {
 	rsaKey     bool
 	cns        []string
 	infoNodeID string
+	info       string // overrides the node-info JSON
 }
 
 func okOpts() certOpts {
@@ -167,6 +168,9 @@ func issue(t *testing.T, o certOpts) (certPEM, caPEM []byte, now time.Time) {
 		t.Fatal(err)
 	}
 	info := []byte(`{"v":2,"node_id":"` + o.infoNodeID + `","engines":[],"tiers":[],"credentials":false}`)
+	if o.info != "" {
+		info = []byte(o.info)
+	}
 	tpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{ExtraNames: names},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour * 24 * 30),
@@ -218,5 +222,31 @@ func TestGoOnlyStrictness(t *testing.T) {
 				t.Fatal("accepted")
 			}
 		})
+	}
+}
+
+// TestNodeInfoV3 mirrors pki.py: v3 (the runtimes grant) is what the CA host issues whenever
+// a node is granted a runtime, so the agent must accept it -- with a non-empty, distinct list.
+func TestNodeInfoV3(t *testing.T) {
+	v3 := func(rt string) certOpts {
+		o := okOpts()
+		o.info = `{"v":3,"node_id":"node-x","engines":["e"],"tiers":[],"credentials":false,"runtimes":` + rt + `}`
+		return o
+	}
+	c, ca, now := issue(t, v3(`["seatbelt"]`))
+	if id, _, err := config.CheckNodeCert(c, ca, now); err != nil || id != "node-x" {
+		t.Fatalf("v3 refused: %v", err)
+	}
+	for _, rt := range []string{`[]`, `null`, `["seatbelt","seatbelt"]`, `[1]`, `"seatbelt"`, `[""]`} {
+		c, ca, now := issue(t, v3(rt))
+		if _, _, err := config.CheckNodeCert(c, ca, now); err == nil {
+			t.Errorf("v3 runtimes %s accepted", rt)
+		}
+	}
+	o := okOpts()
+	o.info = `{"v":3,"node_id":"node-x","engines":[],"tiers":[],"credentials":false}`
+	c, ca, now = issue(t, o)
+	if _, _, err := config.CheckNodeCert(c, ca, now); err == nil {
+		t.Error("v3 without runtimes accepted")
 	}
 }

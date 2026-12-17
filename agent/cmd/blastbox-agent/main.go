@@ -13,14 +13,18 @@ import (
 var version = "dev"
 
 const usage = `usage: blastbox-agent <command>
-  init   [--ingress URL] [--node-id ID] [--dir DIR] [--force]
-                                    write a commented agent.toml with this OS's defaults
+  init   [--ingress URL] [--node-id ID | --token-file F|-] [--dir DIR] [--force]
+                                    write a commented agent.toml with this OS's defaults;
+                                    with --token-file, enrol first (one command)
   run    --config P                 run the agent
   probe  --config P                 probe and self-test every engine; exit 1 if any is red
   doctor --config P [--offline]     check config, key and certificate files, certificate chain
                                     and expiry, ingress TLS, session, grants, sandbox
                                     prerequisites; one line each, exit 1 if any fails
-  enrol  --node-id ID --dir DIR     create node.key + node.csr for the CA host to sign
+  enrol  --token-file F|- [--dir DIR] [--ingress URL]
+                                    enrol with a join token from the CA host: key generated
+                                    here, certificate installed; exit 3 if still pending
+  enrol  --node-id ID --dir DIR     manual path: create node.key + node.csr for the CA host
   renew  --config P                 request a certificate renewal now
   install-service --config P [--install] [--scope user|system]
                                     print, or with --install install and start, a launchd

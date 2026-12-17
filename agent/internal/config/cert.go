@@ -81,15 +81,31 @@ func CheckNodeCert(certPEM, caPEM []byte, now time.Time) (nodeID string, notAfte
 		return "", time.Time{}, errors.New("node cert has no node-info extension")
 	}
 	var info struct {
-		V      int             `json:"v"`
-		NodeID string          `json:"node_id"`
-		WG     json.RawMessage `json:"wg"`
+		V        int             `json:"v"`
+		NodeID   string          `json:"node_id"`
+		WG       json.RawMessage `json:"wg"`
+		Runtimes json.RawMessage `json:"runtimes"`
 	}
 	if err := json.Unmarshal(infoRaw, &info); err != nil {
 		return "", time.Time{}, fmt.Errorf("node-info is not valid JSON: %w", err)
 	}
-	if info.V != 1 && info.V != 2 {
+	if info.V != 1 && info.V != 2 && info.V != 3 {
 		return "", time.Time{}, fmt.Errorf("unsupported node-info version %d", info.V)
+	}
+	// v3 = v2 + the runtimes grant (pki.py issues it whenever a runtime is granted): a
+	// non-empty list of distinct names. The name set is the CA host's to police.
+	if info.V == 3 {
+		var rts []string
+		if err := json.Unmarshal(info.Runtimes, &rts); err != nil || len(rts) == 0 {
+			return "", time.Time{}, errors.New("node-info v3 runtimes must be a non-empty list")
+		}
+		seen := map[string]bool{}
+		for _, r := range rts {
+			if r == "" || seen[r] {
+				return "", time.Time{}, errors.New("node-info v3 runtimes must be distinct names")
+			}
+			seen[r] = true
+		}
 	}
 	// Mirror pki.py: v1 requires a WireGuard key, v2 may omit it, and a key that is present
 	// must be exactly 32 bytes of canonically padded base64 whatever the version.

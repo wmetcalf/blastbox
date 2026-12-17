@@ -401,6 +401,28 @@ class CertAuthority:
         cert = self._build_node_cert(node_id, pub, wg_pubkey, grants, days)
         return cert.public_bytes(serialization.Encoding.PEM)
 
+    def sign_server_csr(self, csr_pem: bytes, *, cn: str, sans: list[str],
+                        days: int = 30) -> bytes:
+        """Sign a CSR into a SERVER cert whose CN and SANs come from the caller, never the CSR.
+
+        The join-token path (:mod:`blastbox.host.node_enrol`): the CA side decided the names
+        when it minted the token, and the CSR only proves possession of the key. EC P-256
+        only; ``serverAuth`` only, never ``clientAuth`` (a server key must not pose as the
+        dispatcher to a worker). Returns PEM."""
+        csr = x509.load_pem_x509_csr(csr_pem)
+        if not csr.is_signature_valid:
+            raise ValueError("CSR signature is invalid")
+        pub = csr.public_key()
+        if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(
+                pub.curve, ec.SECP256R1):
+            raise ValueError("CSR key must be EC P-256")
+        if not sans:
+            raise ValueError("a server certificate needs at least one SAN")
+        if not 1 <= days <= MAX_NODE_CERT_DAYS:
+            raise ValueError(f"server cert lifetime must be 1..{MAX_NODE_CERT_DAYS} days")
+        cert = self._sign(cn, pub, list(sans), server=True, client=False, days=days)
+        return cert.public_bytes(serialization.Encoding.PEM)
+
     def sign_csr(self, csr_pem: bytes, *, days: int = 2) -> bytes:
         """Sign a worker-generated CSR (Phase 2: the worker's key never leaves the box). SANs are taken
         from the CSR; a bad signature is rejected. Returns the server cert PEM."""

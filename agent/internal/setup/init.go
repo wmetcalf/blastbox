@@ -38,6 +38,8 @@ type InitOptions struct {
 	Seccomp    string // linux: seccomp policy ("" = detect)
 	NodeID     string // non-empty: also create node.key + node.csr in Dir, unless node.key exists
 	Force      bool   // replace an existing config (never an existing key)
+	Joined     bool   // the node was just enrolled with a join token: no CSR step to print
+	CAFile     string // non-empty: the ingress TLS CA (ca_file); the node CA is then Dir/node-ca.crt
 
 	findNsjail func() string // test seam; nil = PATH, then nsjailCandidates
 }
@@ -117,16 +119,23 @@ func (o InitOptions) resolve() (InitOptions, error) {
 	return o, nil
 }
 
+// Resolved returns o with the per-OS defaults filled in (the paths init would use).
+func (o InitOptions) Resolved() (InitOptions, error) { return o.resolve() }
+
 // Render returns the commented agent.toml for o. It writes nothing.
 func Render(o InitOptions) (string, error) {
 	o, err := o.resolve()
 	if err != nil {
 		return "", err
 	}
+	caPath, nodeCAPrefix := filepath.Join(o.Dir, "ca.crt"), "# "
+	if o.CAFile != "" {
+		caPath, nodeCAPrefix = o.CAFile, ""
+	}
 	q := map[string]string{}
 	for k, v := range map[string]string{
 		"ingress": o.Ingress, "state": o.StateDir, "config": o.ConfigPath,
-		"ca": filepath.Join(o.Dir, "ca.crt"), "nodeca": filepath.Join(o.Dir, "node-ca.crt"),
+		"ca": caPath, "nodeca": filepath.Join(o.Dir, "node-ca.crt"),
 		"cert": filepath.Join(o.Dir, "node.crt"), "key": filepath.Join(o.Dir, "node.key"),
 	} {
 		if q[k], err = tomlString(v); err != nil {
@@ -149,7 +158,7 @@ ca_file = %[4]s
 
 # Optional. PEM CA the node certificate must chain to, when the node PKI is a different CA from
 # the one that signed the ingress certificate. Absent = ca_file. A blank value is refused.
-# node_ca_file = %[5]s
+%[9]snode_ca_file = %[5]s
 
 # REQUIRED. This node's certificate, signed by the CA host from node.csr. It names the node and
 # carries its grants (the engines it may serve). It is short-lived (7 days by default); the
@@ -172,7 +181,7 @@ claim = false
 # naming the likely cause. Minimum 15.
 # ingress_unreachable_after_s = 90
 
-`, o.GOOS, o.ConfigPath, q["ingress"], q["ca"], q["nodeca"], q["cert"], q["key"], q["state"])
+`, o.GOOS, o.ConfigPath, q["ingress"], q["ca"], q["nodeca"], q["cert"], q["key"], q["state"], nodeCAPrefix)
 
 	sandbox := "seatbelt"
 	if o.GOOS == "linux" {
@@ -335,13 +344,15 @@ func Init(o InitOptions, w io.Writer) error {
 		fmt.Fprintf(w, "  %d. %s\n", n, fmt.Sprintf(format, a...))
 		n++
 	}
-	if !enrolled {
-		if _, err := os.Lstat(keyPath); err != nil {
-			step("create this node's key and CSR: blastbox-agent enrol --node-id <ID> --dir %s", o.Dir)
+	if !o.Joined {
+		if !enrolled {
+			if _, err := os.Lstat(keyPath); err != nil {
+				step("enrol this node: on the CA host `blastbox pki join-token create --node-id <ID> --engine <E> --url %s`, then here `blastbox-agent enrol --token-file - --dir %s` (or the manual path: blastbox-agent enrol --node-id <ID> --dir %s)", o.Ingress, o.Dir, o.Dir)
+			}
 		}
+		step("without a join token: have the CA host sign node.csr; put the certificate at %s and the CA at %s",
+			filepath.Join(o.Dir, "node.crt"), filepath.Join(o.Dir, "ca.crt"))
 	}
-	step("have the CA host sign node.csr; put the certificate at %s and the CA at %s",
-		filepath.Join(o.Dir, "node.crt"), filepath.Join(o.Dir, "ca.crt"))
 	if o.Ingress == PlaceholderIngress {
 		step("set ingress in %s", o.ConfigPath)
 	}

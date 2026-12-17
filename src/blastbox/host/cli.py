@@ -1624,6 +1624,13 @@ def _pki_cmd(args: argparse.Namespace) -> int:
     from blastbox.host.pki import ensure_ca, import_ca
 
     pki_dir = Path(args.dir)
+    if args.pki_action in ("join-token", "enrol-server"):
+        # Before ensure_ca: neither may ever generate a CA (create LOADS one; enrol-server
+        # runs on an engine host that must not hold one at all).
+        from blastbox.host import node_enrol_cli
+        if args.pki_action == "join-token":
+            return node_enrol_cli.join_token_cmd(args, pki_dir)
+        return node_enrol_cli.enrol_server_cmd(args)
     if args.pki_action == "import-ca":
         # install a pre-generated CA (BEFORE ensure_ca, which would otherwise mint a fresh one) so
         # several hosts / a shared worker pool trust one root -- the multi-dispatcher failover case.
@@ -1663,6 +1670,19 @@ def _pki_cmd(args: argparse.Namespace) -> int:
     if args.pki_action == "revoke-node":
         from blastbox.host.node_renew import revoke
         from blastbox.host.node_renew import PartialRevoke
+        # Join tokens FIRST: a partial or failed certificate revoke below must not leave a
+        # token that re-enrols the node on the next drain.
+        # A failure here never blocks the certificate removal below (emergency revocation
+        # must not wait on the renewal lock); it is reported and fails the command.
+        from blastbox.host.node_enrol import revoke_tokens_for
+        token_error: str | None = None
+        tokens: list[str] = []
+        try:
+            tokens = revoke_tokens_for(pki_dir, args.node_id)
+        except Exception as exc:  # noqa: BLE001 - lock timeout, I/O: report, keep revoking
+            token_error = f"cannot revoke {args.node_id}'s join tokens: {exc}"
+        for jti in tokens:
+            print(f"revoked join token {jti}")
         try:
             removed = revoke(pki_dir, args.node_id,
                              node_dirs=[Path(p) for p in args.node_dir] or None,
@@ -1671,13 +1691,19 @@ def _pki_cmd(args: argparse.Namespace) -> int:
             for path in exc.removed:
                 print(f"removed {path}")
             print(f"error: {exc}", file=sys.stderr)
+            if token_error:
+                print(f"error: {token_error}", file=sys.stderr)
             return 1
         except (OSError, ValueError) as exc:   # bad id, unreadable CA
             print(f"error: {exc}", file=sys.stderr)
             return 1
         for path in removed:
             print(f"removed {path}")
-        if not removed:
+        if token_error:
+            print(f"error: {token_error} (certificates above were still removed; re-run "
+                  "once the renewal lock is free)", file=sys.stderr)
+            return 1
+        if not removed and not tokens:
             print(f"error: no certificate for {args.node_id} found; nothing revoked",
                   file=sys.stderr)
             return 1
@@ -2600,7 +2626,8 @@ def build_parser() -> argparse.ArgumentParser:
     pk_rp = pks.add_parser(
         "renew-pending",
         help="sign the CSRs nodes queued through POST /v1/nodes/renew, with the grants of "
-             "each node's CURRENT cert (CA host only; run from a timer)")
+             "each node's CURRENT cert, and the join-token enrolments queued through POST "
+             "/v1/nodes/enrol (CA host only; run from a timer)")
     pk_rp.add_argument("--days", type=int, default=7)
     pk_rp.add_argument(
         "--receipt-signer", action="append", default=[], metavar="PATH",
@@ -2652,6 +2679,8 @@ def build_parser() -> argparse.ArgumentParser:
     pk_imp.add_argument(
         "--ca-key", required=True, help="path to the pre-generated CA private key PEM"
     )
+    from blastbox.host.node_enrol_cli import add_parsers as _add_enrol_parsers
+    _add_enrol_parsers(pks)
     pk.set_defaults(func=_pki_cmd)
 
     # version
