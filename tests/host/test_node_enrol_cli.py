@@ -369,3 +369,32 @@ def test_enrol_server_refuses_a_url_with_a_path(coord, tmp_path, capsys):
     assert main(["pki", "enrol-server", "--token-file", str(tmp_path / "t"),
                  "--url", "https://coord.lan/evil", "--out-dir", str(tmp_path / "tls")]) == 1
     assert "bare https" in capsys.readouterr().err
+
+
+def test_http_json_never_follows_a_redirect(tmp_path):
+    ca = pki.ensure_ca(tmp_path / "ca")
+    crt, key = ca.issue_server(["127.0.0.1"]).write(tmp_path, "srv")
+    hits = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):                               # noqa: N802
+            hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(crt, key)
+    srv.socket = sctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        ctx = ssl.create_default_context(cadata=ca.cert_pem.decode())
+        status, _ = node_enrol_cli._http_json(
+            "GET", f"https://127.0.0.1:{srv.server_address[1]}/x", ctx)
+        assert status == 302 and hits == ["/x"]
+    finally:
+        srv.shutdown()

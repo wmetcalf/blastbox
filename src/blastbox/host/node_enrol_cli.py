@@ -176,8 +176,12 @@ def _http_json(method: str, url: str, ctx: ssl.SSLContext, body: dict | None = N
     req = urllib.request.Request(url, data=data, method=method,
                                  headers={"Content-Type": "application/json",
                                           "User-Agent": "blastbox-enrol-server"})
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a: Any, **k: Any) -> None:
+            return None                     # never follow: the token goes nowhere else
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect)
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:  # noqa: S310
+        with opener.open(req, timeout=timeout) as r:  # noqa: S310
             return r.status, json.loads(r.read(1 << 20) or b"{}")
     except urllib.error.HTTPError as e:
         try:

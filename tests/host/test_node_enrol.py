@@ -673,3 +673,12 @@ def test_revoke_tokens_for_without_a_ledger_takes_no_lock(tmp_path, monkeypatch)
         raise AssertionError("locked with no ledger")
     monkeypatch.setattr(node_renew, "_locked", boom)
     assert node_enrol.revoke_tokens_for(tmp_path, "mac1") == []
+
+
+def test_revoke_tokens_for_fails_closed_on_an_unreadable_record(rig):
+    ca, ca_dir, _ = rig
+    _, p = node_enrol.create_token(ca, ca_dir, kind="node", sub="mac1")
+    (ca_dir / "join-tokens" / f"{p['jti']}.json").write_text("{garbage")
+    with pytest.raises(OSError):
+        node_enrol.revoke_tokens_for(ca_dir, "mac1")
+    assert node_enrol.list_ledger(ca_dir) == []          # listing still tolerates it

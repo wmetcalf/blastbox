@@ -480,8 +480,9 @@ def create_token(ca: CertAuthority, pki_dir: Path, **kw: Any) -> tuple[str, dict
     return token, payload
 
 
-def list_ledger(pki_dir: Path) -> list[dict[str, Any]]:
-    """Every ledger record, oldest first. Unreadable records are skipped."""
+def list_ledger(pki_dir: Path, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Every ledger record, oldest first. Unreadable records are skipped, or with ``strict``
+    raise (a revocation must not pass over a record it could not read)."""
     d = _ledger_dir(pki_dir)
     out: list[dict[str, Any]] = []
     try:
@@ -494,6 +495,8 @@ def list_ledger(pki_dir: Path) -> list[dict[str, Any]]:
         try:
             rec = read_ledger(pki_dir, n[:-5])
         except OSError:
+            if strict:
+                raise
             continue
         if rec is not None:
             out.append(rec)
@@ -534,7 +537,7 @@ def revoke_tokens_for(pki_dir: Path, sub: str) -> list[str]:
     if not _ledger_dir(pki_dir).is_dir():
         return out                          # never minted a token here: nothing to lock for
     with node_renew._locked([Path(pki_dir)]):
-        for rec in list_ledger(pki_dir):
+        for rec in list_ledger(pki_dir, strict=True):
             p = rec.get("payload") or {}
             unfinished = (rec.get("state") == "issued"
                           or (rec.get("state") == "used"            # the crash window:
