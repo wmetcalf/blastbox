@@ -420,6 +420,16 @@ def build_app(
 
     # Bearer auth (requirement 4)
     _api_key = api_key if api_key is not None else os.environ.get("BLASTBOX_API_KEY", "").strip()
+    # The pepper for the store-held node signing key: BLASTBOX_CLAIM_PEPPER_FILE if set, else
+    # the API key (every ingress host already has it and a queue reader does not). A configured
+    # pepper file that cannot be used raises HERE, early: before anything below persists state
+    # (the blob-target claim), so a bad file never half-boots an ingress. See node_auth.resolve_pepper.
+    from blastbox.host.node_auth import resolve_pepper
+
+    _pepper, _pepper_src = resolve_pepper(_api_key or None)
+    if _pepper_src == "api-key":
+        _log.info("node_claim: the node signing key is peppered with BLASTBOX_API_KEY; set "
+                  "BLASTBOX_CLAIM_PEPPER_FILE on every ingress to decouple them")
     _metrics_public = (
         metrics_public
         if metrics_public is not None
@@ -1610,11 +1620,8 @@ def build_app(
     # for why a route that waves everyone through would be worse than no route.
     from blastbox.host.ingress.node_claim import register_node_claim_routes
 
-    # The API key doubles as the pepper for the store-held node signing key: every ingress
-    # host already has it and a queue reader does not. See node_auth.resolve_claim_secret.
     register_node_claim_routes(app, job_store=_job_store, job_root=_job_root,
-                               blob_store=_blob_store, limits=_limits,
-                               pepper=_api_key.encode() if _api_key else None)
+                               blob_store=_blob_store, limits=_limits, pepper=_pepper)
 
     # Liveness gauges are computed at scrape time (the monitor re-evaluates), on the same
     # per-app registry /metrics already serves. Present only when the node routes are.

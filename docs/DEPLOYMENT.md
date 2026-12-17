@@ -769,12 +769,23 @@ fingerprint (never the key) so two hosts can confirm they agree. To rotate: stop
 invalidated and nodes re-handshake on their own. `BLASTBOX_CLAIM_SECRET_FILE` remains as an
 explicit override for a store that cannot record it.
 
-**If you set `BLASTBOX_API_KEY`, it must be the SAME on every ingress host.** It is the pepper
-for the queue-held signing key, so two hosts with different keys derive different signing keys
-and a node's handshake fails whenever its challenge and session land on different hosts — with
-the deliberately opaque `not authorised to claim this work`, which reads like a certificate
-problem. `blastbox claim-key show` fingerprints the **effective** key, so differing fingerprints
-across hosts is exactly this fault.
+**The pepper: a file of its own (recommended), else `BLASTBOX_API_KEY`.** The effective signing
+key is HMAC(pepper, the queue-held value), so a queue reader (replica, backup, reporting login)
+cannot mint node sessions. Create a pepper with `blastbox claim-key pepper-init --out
+/etc/blastbox/claim-pepper` (0600, never printed), copy it to the same path on every ingress
+host, set `BLASTBOX_CLAIM_PEPPER_FILE` to it on all of them and restart them together. Then
+rotating the API key no longer moves the node signing key, and holding the API key is no longer
+half of it. A configured pepper file that is missing, a link, shorter than 32 bytes or readable
+by group/other stops `serve` rather than falling back to the API key (that would split the
+fleet). Without the file the API key is the pepper, as before.
+
+**Whatever the pepper is, it must be the SAME on every ingress host.** Two hosts with different
+peppers derive different signing keys and a node's handshake fails whenever its challenge and
+session land on different hosts — with the deliberately opaque `not authorised to claim this
+work`, which reads like a certificate problem. `blastbox claim-key show` fingerprints the
+**effective** key and says which pepper it used, so differing fingerprints across hosts is
+exactly this fault. Switching from the API key to a pepper file changes the effective key once:
+in-flight node sessions (10 min) become invalid and nodes re-handshake on their own.
 
 **TLS.** This protocol authenticates the node but assumes the channel is server-authenticated.
 `blastbox serve` now issues its own certificate from the local CA when a PKI is present, so
