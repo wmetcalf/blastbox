@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,8 +17,9 @@ import (
 
 // Config is the agent configuration.
 type Config struct {
-	Ingress string `toml:"ingress"`
-	CAFile  string `toml:"ca_file"` // verifies the ingress TLS certificate
+	Ingress          string `toml:"ingress"`
+	IngressInterface string `toml:"ingress_interface"`
+	CAFile           string `toml:"ca_file"` // verifies the ingress TLS certificate
 	// NodeCAFile is the node-PKI CA that node certificates must chain to. Optional: unset means
 	// ca_file, for deployments where one CA signs both the ingress and the node certificates.
 	NodeCAFile string   `toml:"node_ca_file"`
@@ -185,6 +187,13 @@ func CheckIngress(ingress string) error {
 func (c *Config) validate(goos string) error {
 	if err := CheckIngress(c.Ingress); err != nil {
 		return err
+	}
+	if c.IngressInterface != "" {
+		u, _ := url.Parse(c.Ingress)
+		ip, err := netip.ParseAddr(u.Hostname())
+		if goos != "darwin" || err != nil || !ip.Is4() || !ip.IsPrivate() || !regexp.MustCompile(`^[a-zA-Z0-9._-]{1,15}$`).MatchString(c.IngressInterface) {
+			return fmt.Errorf("ingress_interface requires macOS, a private IPv4 ingress and a valid interface name")
+		}
 	}
 	if c.IngressUnreachableAfterS != nil && *c.IngressUnreachableAfterS < 15 {
 		return fmt.Errorf("ingress_unreachable_after_s must be >= 15, got %d", *c.IngressUnreachableAfterS)

@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -310,7 +309,7 @@ func ingressCheck(ctx context.Context, cfg *config.Config, o DoctorOptions) Chec
 		Transport: &http.Transport{
 			Proxy:               nil,
 			TLSClientConfig:     &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
-			DialContext:         (&net.Dialer{Timeout: o.Timeout}).DialContext,
+			DialContext:         wire.IngressDialer(cfg.IngressInterface, o.Timeout).DialContext,
 			TLSHandshakeTimeout: o.Timeout,
 			DisableKeepAlives:   true,
 		},

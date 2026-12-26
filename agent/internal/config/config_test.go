@@ -296,3 +296,19 @@ func TestNodeCAFileFallsBackToCAFile(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateIngressInterface(t *testing.T) {
+	f := newFixture(t)
+	body := "ingress_interface = \"en0\"\n" + f.toml(eng("sandbox = \"seatbelt\"\n"), "")
+	if _, err := load(write(t, f, body), "darwin"); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"example.org", "203.0.113.2", "127.0.0.1", "[::1]"} {
+		if _, err := load(write(t, f, strings.Replace(body, "172.18.101.15", host, 1)), "darwin"); err == nil {
+			t.Fatal(host)
+		}
+	}
+	if _, err := load(write(t, f, body), "linux"); err == nil || !strings.Contains(err.Error(), "ingress_interface") {
+		t.Fatal(err)
+	}
+}

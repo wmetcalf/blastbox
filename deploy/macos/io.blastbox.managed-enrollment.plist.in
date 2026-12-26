@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.blastbox.managed-enrollment</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>@HOME@/.local/blastbox-agent/recover-agent.sh</string>
+    <string>@HOME@/Library/Application Support/blastbox-agent</string>
+    <string>mac-wt1</string>
+    <string>@CA_HOST@</string>
+    <string>williamtells-bb/recovery/enroll-on-ca.sh</string>
+    <string>io.blastbox.pull-agent</string>
+    <string>node-issuer.pem</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>StandardErrorPath</key><string>@HOME@/Library/Logs/blastbox-enrollment.log</string>
+</dict>
+</plist>
