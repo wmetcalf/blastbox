@@ -251,7 +251,7 @@ func New(cfg *config.Config, ua string) (*Client, error) {
 	tr := &http.Transport{
 		Proxy:                 nil,
 		TLSClientConfig:       &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, ServerName: base.Hostname()},
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		DialContext:           IngressDialer(cfg.IngressInterface, 10*time.Second).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 		MaxIdleConnsPerHost:   2,
