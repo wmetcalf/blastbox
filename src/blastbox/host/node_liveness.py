@@ -303,11 +303,15 @@ class LivenessConfig:
     #: Engines watched for ``engine_orphaned``. Empty = every engine granted to at least one
     #: enrolled node, so a pure push-path deployment (dispatchers, no nodes) never alarms.
     orphaned_engines: tuple[str, ...] = ()
+    # Desired inventory survives certificate expiry. Never grants execution rights.
+    expected_nodes: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "LivenessConfig":
         raw = os.environ.get("BLASTBOX_ENGINE_ORPHANED_ENGINES", "")
+        nodes = os.environ.get("BLASTBOX_EXPECTED_NODES", "")
         return cls(
+            expected_nodes=tuple(sorted({n.strip() for n in nodes.split(",") if n.strip()})),
             # §10: silent after 3 x heartbeat_s (90 s at the default 30 s interval).
             silent_after_s=_env_float("BLASTBOX_NODE_SILENT_AFTER_S",
                                       3.0 * heartbeat_interval_s()),
@@ -387,6 +391,9 @@ def evaluate(*, now: float, enrolled: "Mapping[str, NodeIdentity]", live: dict[s
     An unexpired node is expected to be alive; an expired one raises ``cert_expired`` instead of
     vanishing (a dead node whose cert lapsed is still a dead node)."""
     alerts: list[Alert] = []
+    for node_id in sorted(set(cfg.expected_nodes).difference(enrolled)):
+        alerts.append(Alert("node_unhealthy", node_id, now,
+                            "expected worker has no verified enrollment; check certificate and trust"))
     for node_id in sorted(enrolled):
         ident = enrolled[node_id]
         lv = live.get(node_id)

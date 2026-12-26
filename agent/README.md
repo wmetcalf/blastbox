@@ -202,3 +202,12 @@ reconnects after a network drop or on session renewal.
   uses `/usr/bin/afplay`; Linux uses `paplay` if on PATH, else `aplay -q`, else nothing. The
   player runs with an explicit argv, a minimal environment and no shell, is killed after 10 s,
   and a failure is logged at DEBUG only.
+
+### Monitoring expected pull workers
+
+On the ingress, set `BLASTBOX_EXPECTED_NODES` to a comma-separated list of
+node IDs that should remain enrolled, for example `mac-wt1`. A missing verified
+enrollment raises `node_unhealthy` even after the expired certificate leaves
+the one-day alert window. Remove a retired node from this list. This setting
+never grants claims or extends a credential. Set `BLASTBOX_ENGINE_ORPHANED_ENGINES`
+separately to monitor specific backlogged queues.

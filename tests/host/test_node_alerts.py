@@ -496,3 +496,15 @@ def test_enrolled_scan_never_blocks_on_a_fifo_named_crt(tmp_path):
         t.join(5)
         raise AssertionError("enrolled_nodes blocked on a FIFO named *.crt")
     assert set(got[0]) == {"alpha"}
+
+
+def test_expected_worker_survives_expiry_without_conferring_grants(monkeypatch):
+    monkeypatch.setenv("BLASTBOX_EXPECTED_NODES", " n, n , ")
+    cfg = LivenessConfig.from_env()
+    assert cfg.expected_nodes == ("n",)
+    live = {"n": lv(T0)}
+    assert kinds(run(T0, {}, live, cfg=cfg)) == [("node_unhealthy", "n")]
+    expired = {"n": ident(not_after=T0 - 1)}
+    assert kinds(run(T0, expired, live, cfg=cfg)) == [("cert_expired", "n")]
+    assert run(T0, {"n": ident()}, live, cfg=cfg) == []
+    assert run(T0, {}, live) == []  # explicitly retired
