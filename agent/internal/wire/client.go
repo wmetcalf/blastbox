@@ -127,6 +127,7 @@ type Outcome struct {
 
 // Heartbeat is the body of POST /v1/nodes/heartbeat.
 type Heartbeat struct {
+	Resources    *HostResources    `json:"resources,omitempty"`
 	AgentVersion string            `json:"agent_version"`
 	BinarySHA256 string            `json:"binary_sha256"`
 	GOOS         string            `json:"goos"`
@@ -1073,4 +1074,15 @@ func (c *Client) Disposition(ctx context.Context, jobID string) (string, error) 
 func certDigest(der []byte) string {
 	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:])
+}
+
+// HostResources is a host-wide snapshot. Disk usage is for the state volume.
+// No paths, process details, addresses or other host identifiers are sent.
+type HostResources struct {
+	CPUPercent       float64 `json:"cpu_percent"`
+	CPUCount         int     `json:"cpu_count"`
+	MemoryPercent    float64 `json:"memory_percent"`
+	MemoryTotalBytes uint64  `json:"memory_total_bytes"`
+	DiskPercent      float64 `json:"disk_percent"`
+	DiskTotalBytes   uint64  `json:"disk_total_bytes"`
 }

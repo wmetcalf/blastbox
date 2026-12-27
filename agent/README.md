@@ -211,3 +211,15 @@ enrollment raises `node_unhealthy` even after the expired certificate leaves
 the one-day alert window. Remove a retired node from this list. This setting
 never grants claims or extends a credential. Set `BLASTBOX_ENGINE_ORPHANED_ENGINES`
 separately to monitor specific backlogged queues.
+
+### macOS resource reporting
+
+The macOS pull agent adds an optional `resources` object to its normal authenticated
+heartbeat. It samples host CPU usage, logical CPU count, memory and the filesystem
+containing `state_dir`. Memory usage excludes free and inactive pages. Disk usage
+counts space unavailable to the agent. The report contains percentages and byte
+capacities only, with no paths, process lists or filenames.
+
+Sampling runs in the background. The first heartbeat can precede the first sample.
+Unavailable samples are omitted. The controller drops resource readings when a
+node goes silent. Only the operator view shows them. They do not affect scheduling.

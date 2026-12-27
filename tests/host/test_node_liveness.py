@@ -130,3 +130,27 @@ def test_sql_store_survives_a_failed_table_create_and_retries(tmp_path):
     assert isinstance(s, SqlLivenessStore)
     s.record_heartbeat("a", {"x": 1}, 5.0)
     assert s.snapshot()["a"].last_heartbeat_at == 5.0
+
+
+def test_resource_samples_are_optional_bounded_and_expire(tmp_path):
+    from pydantic import ValidationError
+
+    from blastbox.host.ingress.node_claim import HeartbeatBody
+    from blastbox.host.node_liveness import LivenessConfig, LivenessMonitor
+
+    assert HeartbeatBody().resources is None
+    metrics = dict(cpu_percent=12.3, cpu_count=12, memory_percent=60, memory_total_bytes=2**34,
+                   disk_percent=50, disk_total_bytes=2**40)
+    for invalid in (dict(cpu_percent=float("nan")), dict(disk_percent=105), dict(cpu_count=True),
+                    dict(memory_total_bytes=-1)):
+        with pytest.raises(ValidationError):
+            HeartbeatBody(resources={**metrics, **invalid})
+    store = InMemoryLivenessStore()
+    store.record_heartbeat("mac", HeartbeatBody(resources=metrics).model_dump(), 100.0)
+    now = 101.0
+    monitor = LivenessMonitor(liveness=store, job_store=InMemoryJobStore(), pki_dir=tmp_path,
+                              cfg=LivenessConfig(silent_after_s=90),
+                              clock=lambda: now)
+    assert monitor.as_json()["nodes"][0]["resources"] == metrics
+    now += 100
+    assert "resources" not in monitor.as_json()["nodes"][0]

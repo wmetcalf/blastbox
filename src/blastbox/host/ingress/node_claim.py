@@ -582,11 +582,27 @@ class HeartbeatLease(BaseModel):
     receipt: Annotated[str, StringConstraints(max_length=128)] = ""
 
 
+_Percent = Annotated[float, Field(strict=True, ge=0, le=100, allow_inf_nan=False)]
+_TotalBytes = Annotated[StrictInt, Field(gt=0, le=2**63 - 1)]
+
+
+class HeartbeatResources(BaseModel):
+    """Advisory host samples for operators only. Never used for claim authorization."""
+
+    cpu_percent: _Percent
+    cpu_count: Annotated[StrictInt, Field(gt=0, le=65536)]
+    memory_percent: _Percent
+    memory_total_bytes: _TotalBytes
+    disk_percent: _Percent
+    disk_total_bytes: _TotalBytes
+
+
 class HeartbeatBody(BaseModel):
     """What a node SAYS about itself. A claim, never consulted for authorisation: unknown
     fields are ignored so a newer agent stays compatible, but everything is bounded."""
 
     model_config = {"extra": "ignore"}
+    resources: HeartbeatResources | None = None
     agent_version: _Str = ""
     binary_sha256: _Str = ""
     goos: _Str = ""
