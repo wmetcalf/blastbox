@@ -642,6 +642,8 @@ class LivenessMonitor:
                 "last_heartbeat_at": lv.last_heartbeat_at if lv else None,
                 "last_claim_at": lv.last_claim_at if lv else None,
                 "agent_version": body.get("agent_version") or None,
+                **({"resources": body["resources"]} if lv and body.get("resources")
+                   and _within(lv.last_heartbeat_at, v.now, v.cfg) else {}),
                 "engines": _engines_of(lv),
                 "cert_not_after": ident.not_after.timestamp() if ident else None,
             })

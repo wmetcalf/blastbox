@@ -46,12 +46,14 @@ type JobRunner interface {
 
 // Agent is one node agent. The exported fields are injection points; New fills the defaults.
 type Agent struct {
-	Cfg     *config.Config
-	Version string
-	Host    sandbox.Host
-	Runner  JobRunner
-	Log     *slog.Logger
-	Modem   *modem.Notifier // optional connect sound; nil/disabled = silent
+	resources *wire.HostResources // immutable snapshot protected by mu
+	sampledAt time.Time
+	Cfg       *config.Config
+	Version   string
+	Host      sandbox.Host
+	Runner    JobRunner
+	Log       *slog.Logger
+	Modem     *modem.Notifier // optional connect sound; nil/disabled = silent
 
 	KillRunFn  func(sandbox.RunRecord) error // recovery's kill of a left-behind run; default sandbox.KillRun
 	ProbeFn    func(context.Context, config.Engine) sandbox.ProbeResult
@@ -398,6 +400,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	var bgWG, slotWG sync.WaitGroup
 	spawn := func(wg *sync.WaitGroup, f func()) { wg.Add(1); go func() { defer wg.Done(); f() }() }
 	spawn(&bgWG, func() { a.heartbeatLoop(bg) })
+	spawn(&bgWG, func() { a.resourceLoop(bg) })
 	spawn(&bgWG, func() { a.reprobeLoop(bg) })
 	spawn(&bgWG, func() { a.certLoop(bg) })
 	spawn(&bgWG, func() { a.recoverLoop(bg) })
@@ -472,6 +475,9 @@ func (a *Agent) buildHeartbeat() wire.Heartbeat {
 		StartedAt: rfc3339(a.startedAt),
 	}
 	a.mu.Lock()
+	if time.Since(a.sampledAt) < 60*time.Second {
+		hb.Resources = a.resources
+	}
 	hb.CertNotAfter = rfc3339(a.notAfter)
 	for _, j := range a.inflight {
 		hb.InFlight = append(hb.InFlight, j)
