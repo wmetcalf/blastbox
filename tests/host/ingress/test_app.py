@@ -325,6 +325,24 @@ def _make_done_job(
 
 
 class TestJobSubmission:
+    def test_placed_job_requires_valid_fence(self, tmp_path):
+        client, store = _make_client(tmp_path, api_key="secret")
+        url = "/v1/placed-jobs"
+        headers = {"Authorization": "Bearer secret"}
+        files = {"file": ("check.txt", b"test")}
+        data = {"engine": "clippyshot"}
+        assert client.post(url, data=data, files=files).status_code == 401
+        for field in ({}, {"placement": " "}, {"placement": "null"}):
+            response = client.post(url, headers=headers, files=files, data={**data, **field})
+            assert response.status_code == 400
+        assert not store.list()
+        data["placement"] = '{"orgs":["loadout"],"nodes":["offline"]}'
+        response = client.post(url, headers=headers, files=files, data=data)
+        assert response.status_code == 202
+        job = store.get(response.json()["job_id"])
+        assert job is not None
+        assert job.placement == {"orgs": ["loadout"], "nodes": ["offline"]}
+
     def test_post_creates_queued_job_202(self, tmp_path):
         client, store = _make_client(tmp_path)
         resp = client.post(
