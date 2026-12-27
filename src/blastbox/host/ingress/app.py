@@ -35,7 +35,7 @@ import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry
 
@@ -860,8 +860,12 @@ def build_app(
     # Job submission
     # -------------------------------------------------------------------
 
+    # Clients requiring placement use a distinct URL. A legacy FastAPI server
+    # silently ignores unknown multipart fields on /v1/jobs.
+    @app.post("/v1/placed-jobs", status_code=202)
     @app.post("/v1/jobs", status_code=202)
     async def submit_job(
+        request: Request,
         file: UploadFile = File(...),
         engine: str = Form(...),
         params: list[str] = Form(default=[]),
@@ -962,6 +966,8 @@ def build_app(
         # submitter whose restriction was silently ignored would have their sample run on
         # hardware they excluded. Length-capped before parsing (the largest valid value is
         # ~19 KiB: 32 orgs + 256 node ids of 63 chars).
+        if request.scope["route"].path == "/v1/placed-jobs" and not (placement or "").strip():
+            raise HTTPException(400, "placement is required")
         if placement is not None and placement.strip():
             if len(placement) > _MAX_PLACEMENT_LEN:
                 raise HTTPException(400, f"placement too long (max {_MAX_PLACEMENT_LEN} chars)")
