@@ -26,15 +26,16 @@ def integrate(package):
             return read_status(self.endpoint_path)
         connection = None''')],
         'app.py': [
+            ("args.endpoint or discover_endpoints()", "args.endpoint or [p for p in discover_endpoints() if Path(p).is_file()]"),
             ('start_polling=not args.demo)', """start_polling=not args.demo)
     window.discover_pull = not args.endpoint and not args.demo""")],
         'widgets.py': [
             ('    def poll(self):', """    def poll(self):
         if getattr(self, 'discover_pull', False):
             from pathlib import Path
-            from .pull_status import profiles
-            for path in profiles(Path.home()):
-                if str(path) not in self.endpoints:
+            from .discovery import discover_endpoints
+            for path in discover_endpoints():
+                if path not in self.endpoints and Path(path).is_file():
                     self.endpoints.append(str(path))
                     self.freshness[str(path)] = 'connecting'"""),
             ('        self.snapshots[endpoint] = data', '''        if endpoint.endswith('/operator-status.json') and endpoint not in self.snapshots and data.get('engines'):
