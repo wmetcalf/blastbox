@@ -19,7 +19,11 @@ if openssl x509 -in node.crt -checkend 0 -noout >/dev/null; then
 fi
 # A valid staged pair belongs to the agent's crash-safe RecoverPair.
 start_agent() {
-    launchctl kickstart "gui/$(id -u)/$label"
+    case $(uname -s) in
+        Darwin) launchctl kickstart "gui/$(id -u)/$label" ;;
+        Linux) systemctl --user start "$label" ;;
+        *) exit 2 ;;
+    esac
 }
 if [[ -f node.crt.next ]] && openssl x509 -in node.crt.next -noout -checkend 0 >/dev/null; then
     start_agent
@@ -37,7 +41,12 @@ fi
 openssl req -new -key node.key.next -subj "/CN=$node" -out "$tmp/request"
 # This deployment reaches the private CA only through its local interface.
 iface=${7:-en0}
-ssh -B "$iface" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no \
+if [[ $iface == default ]]; then
+    set --
+else
+    set -- -B "$iface"
+fi
+ssh "$@" -o ClearAllForwardings=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no \
     -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
     "$host" "$command" <"$tmp/request" >"$tmp/cert" || {
     rc=$?

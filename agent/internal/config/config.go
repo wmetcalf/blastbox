@@ -185,6 +185,29 @@ func CheckIngress(ingress string) error {
 }
 
 func (c *Config) validate(goos string) error {
+	if err := c.ValidateProfile(goos); err != nil {
+		return err
+	}
+	for name, f := range map[string]string{"ca_file": c.CAFile, "cert_file": c.CertFile} {
+		st, err := os.Stat(f)
+		if err != nil || !st.Mode().IsRegular() {
+			return fmt.Errorf("%s %q is missing or not a regular file", name, f)
+		}
+	}
+	if c.NodeCAFile != "" {
+		if st, err := os.Stat(c.NodeCAFile); err != nil || !st.Mode().IsRegular() {
+			return fmt.Errorf("node_ca_file %q is missing or not a regular file", c.NodeCAFile)
+		}
+	}
+	if err := checkKeyFile(c.KeyFile, fileOwner, os.Getuid()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateProfile checks the engine package before an invitation is consumed.
+// Call Load before use to also verify identity file requirements.
+func (c *Config) ValidateProfile(goos string) error {
 	if err := CheckIngress(c.Ingress); err != nil {
 		return err
 	}
@@ -200,20 +223,6 @@ func (c *Config) validate(goos string) error {
 	}
 	if c.Sound.OnConnect != "" && c.Sound.OnConnect != "modem" {
 		return fmt.Errorf(`[sound] on_connect must be "modem" or empty, got %q`, c.Sound.OnConnect)
-	}
-	for name, f := range map[string]string{"ca_file": c.CAFile, "cert_file": c.CertFile} {
-		st, err := os.Stat(f)
-		if err != nil || !st.Mode().IsRegular() {
-			return fmt.Errorf("%s %q is missing or not a regular file", name, f)
-		}
-	}
-	if c.NodeCAFile != "" {
-		if st, err := os.Stat(c.NodeCAFile); err != nil || !st.Mode().IsRegular() {
-			return fmt.Errorf("node_ca_file %q is missing or not a regular file", c.NodeCAFile)
-		}
-	}
-	if err := checkKeyFile(c.KeyFile, fileOwner, os.Getuid()); err != nil {
-		return err
 	}
 	if c.StateDir == "" || !filepath.IsAbs(c.StateDir) {
 		return fmt.Errorf("state_dir must be an absolute path, got %q", c.StateDir)

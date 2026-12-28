@@ -13,6 +13,9 @@ import (
 var version = "dev"
 
 const usage = `usage: blastbox-agent <command>
+  connect [--profile worker.toml] [--token-file join.token] [--repair|--rejoin]
+                                    enroll, test confinement and start a pull service
+  status                            show last local heartbeat and engine readiness
   init   [--ingress URL] [--node-id ID | --token-file F|-] [--dir DIR] [--force]
                                     write a commented agent.toml with this OS's defaults;
                                     with --token-file, enrol first (one command)
@@ -44,6 +47,10 @@ func main() {
 	switch os.Args[1] {
 	case "version":
 		fmt.Printf("blastbox-agent %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+	case "connect":
+		os.Exit(cmdConnect(args))
+	case "status":
+		os.Exit(cmdStatus(args))
 	case "init":
 		os.Exit(cmdInit(args, os.Stdout))
 	case "run":

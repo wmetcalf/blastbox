@@ -68,7 +68,7 @@ CA="$T/pki/ca.crt"
 api() { curl -sS --fail-with-body --cacert "$CA" -H "Authorization: Bearer $KEY" "$@"; }
 
 # 1. PKI. `serve` auto-issues an ingress server cert (SAN 127.0.0.1) from this CA.
-mkdir -p "$T/jobs" "$T/node"
+mkdir -p "$T/jobs"
 "$BLASTBOX" pki --dir "$T/pki" init >/dev/null
 
 export BLASTBOX_DATABASE_URL="sqlite:///$T/jobs.db"
@@ -99,29 +99,11 @@ done
 curl -sS -o /dev/null --cacert "$CA" "$BASE/v1/healthz" || fail "serve did not come up"
 
 # 4. Enrol with a join token: the CA host mints it (grants bound in), the agent generates its
-#    key in $T/node (it never leaves), fetches the CA by the token's pin, and POSTs a CSR; the
+#    key in the isolated home (it never leaves), fetches the CA by the token's pin, and POSTs a CSR; the
 #    CA host's renew-pending signs it and the agent's next poll installs the certificate.
 "$BLASTBOX" pki --dir "$T/pki" join-token create --node-id "$NODE" --engine e2e --tier none \
   --ttl 10m --url "$BASE" >"$T/join.token" 2>"$T/join.err" || { cat "$T/join.err" >&2; fail "mint"; }
-"$AGENT_BIN" enrol --token-file - --dir "$T/node" --wait 2m <"$T/join.token" >"$T/enrol.log" 2>&1 &
-ENROL_PID=$!
-for _ in $(seq 1 60); do
-  ls "$T/pki/enrol/"*.json >/dev/null 2>&1 && break
-  kill -0 "$ENROL_PID" 2>/dev/null || { cat "$T/enrol.log" >&2; fail "enrol exited before queueing"; }
-  sleep 0.5
-done
-"$BLASTBOX" pki --dir "$T/pki" renew-pending >"$T/enrol-sign.out" 2>&1 || true
-grep -q ': issued$' "$T/enrol-sign.out" || { cat "$T/enrol-sign.out" >&2; fail "CA host did not issue"; }
-wait "$ENROL_PID" || { cat "$T/enrol.log" >&2; fail "agent enrol failed"; }
-[ "$(stat -c %a "$T/node/node.key" 2>/dev/null || stat -f %Lp "$T/node/node.key")" = 600 ] || fail "node.key not 0600"
-cmp -s "$T/node/ca.crt" "$CA" || fail "agent's ca.crt is not the CA"
-# single use: the same token cannot enrol a second key
-"$AGENT_BIN" enrol --token-file - --dir "$T/node2" --wait 1s <"$T/join.token" >"$T/enrol2.log" 2>&1 \
-  && fail "a used join token enrolled a second key"
-grep -q '409' "$T/enrol2.log" || { cat "$T/enrol2.log" >&2; fail "replay was not a 409"; }
-log "enrolled $NODE with a join token"
-
-# 5. Agent config.
+# Trusted engine package supplied by the operator.
 NSJAIL_TABLE=""
 if [ "$SANDBOX" = nsjail ]; then
   NSJAIL=${NSJAIL:-$(command -v nsjail)}
@@ -131,14 +113,9 @@ sha256 = \"$(sha256_of "$NSJAIL")\"
 seccomp_policy = \"$REPO/deploy/seccomp/blastbox.seccomp.policy\"
 apparmor_profile = \"${AA_PROFILE:-blastbox-sandbox}\""
 fi
-cat >"$T/agent.toml" <<TOML
-ingress = "$BASE"
-ca_file = "$T/node/ca.crt"
-cert_file = "$T/node/node.crt"
-key_file = "$T/node/node.key"
-state_dir = "$T/state"
-claim = true
-
+# Windows tooling may prefix a UTF-8 profile with a byte order mark.
+printf '\357\273\277' >"$T/worker.toml"
+cat >>"$T/worker.toml" <<TOML
 [[engine]]
 name = "e2e"
 argv = ["$HERE/engine.sh", "{input}", "{out}"]
@@ -149,16 +126,40 @@ slots = 1
 
 $NSJAIL_TABLE
 TOML
-mkdir -p "$T/state"
+export HOME="$T/home"
+mkdir -p "$HOME/.config/blastbox-agent"
+
+"$AGENT_BIN" connect --prepare-only --profile "$T/worker.toml" --token-file - <"$T/join.token" >"$T/enrol.log" 2>&1 &
+ENROL_PID=$!
+for _ in $(seq 1 60); do
+  ls "$T/pki/enrol/"*.json >/dev/null 2>&1 && break
+  kill -0 "$ENROL_PID" 2>/dev/null || { cat "$T/enrol.log" >&2; fail "enrol exited before queueing"; }
+  sleep 0.5
+done
+"$BLASTBOX" pki --dir "$T/pki" renew-pending >"$T/enrol-sign.out" 2>&1 || true
+grep -q ': issued$' "$T/enrol-sign.out" || { cat "$T/enrol-sign.out" >&2; fail "CA host did not issue"; }
+wait "$ENROL_PID" || { cat "$T/enrol.log" >&2; fail "agent enrol failed"; }
+[ "$(stat -c %a "$HOME/.config/blastbox-agent/node.key" 2>/dev/null || stat -f %Lp "$HOME/.config/blastbox-agent/node.key")" = 600 ] || fail "node.key not 0600"
+cmp -s "$HOME/.config/blastbox-agent/ca.crt" "$CA" || fail "agent's ca.crt is not the CA"
+# single use: the same token cannot enrol a second key
+"$AGENT_BIN" enrol --token-file - --dir "$T/node2" --wait 1s <"$T/join.token" >"$T/enrol2.log" 2>&1 \
+  && fail "a used join token enrolled a second key"
+grep -q '409' "$T/enrol2.log" || { cat "$T/enrol2.log" >&2; fail "replay was not a 409"; }
+log "enrolled $NODE with a join token"
 
 start_agent() {
-  "$AGENT_BIN" run --config "$T/agent.toml" >>"$T/agent.log" 2>&1 &
+  "$AGENT_BIN" run --config "$HOME/.config/blastbox-agent/agent.toml" >>"$T/agent.log" 2>&1 &
   AGENT_PID=$!
   PIDS+=("$AGENT_PID")
 }
 start_agent
 sleep 1
 kill -0 "$AGENT_PID" 2>/dev/null || fail "agent exited at start"
+for _ in $(seq 1 45); do
+  "$AGENT_BIN" status >/dev/null 2>&1 && break
+  sleep 1
+done
+"$AGENT_BIN" status || fail "service did not report a heartbeat and poll"
 
 head -c 4096 /dev/urandom >"$T/sample.bin"
 SAMPLE_SHA=$(sha256_of "$T/sample.bin")
@@ -212,7 +213,7 @@ print("[e2e] receipt ok (signature valid):",
       {k: d[k] for k in ("node_id", "node_cert_sha256", "worker_tier", "worker_runtime") if k in d})
 PY
 }
-check_receipt "$T/receipt.json" "$T/node/node.crt" || fail "receipt check failed"
+check_receipt "$T/receipt.json" "$HOME/.config/blastbox-agent/node.crt" || fail "receipt check failed"
 
 # 7b. A run long enough for the memory and disk watchdogs to sample it many times under the
 # real sandbox (and, on linux, the enforced AppArmor child profile) must still finish DONE,
@@ -261,15 +262,15 @@ log "slow job failed with: $err (record unchanged after 8s: $after)"
 # 10. Renewal round trip with proof of possession: the agent queues a CSR signed by its CURRENT
 # key, the CA host signs it (`pki renew-pending`), and the agent adopts the new cert.
 if [ "${E2E_RENEW:-1}" = 1 ]; then
-  old_sha=$(sha256_of "$T/node/node.crt")
-  "$AGENT_BIN" renew --config "$T/agent.toml" >"$T/renew.out" 2>&1 || { cat "$T/renew.out" >&2; fail "renew request refused"; }
+  old_sha=$(sha256_of "$HOME/.config/blastbox-agent/node.crt")
+  "$AGENT_BIN" renew --config "$HOME/.config/blastbox-agent/agent.toml" >"$T/renew.out" 2>&1 || { cat "$T/renew.out" >&2; fail "renew request refused"; }
   log "renew: $(tr '\n' ' ' <"$T/renew.out")"
-  [ -f "$T/node/node.key.next.csr" ] || fail "no persisted renewal CSR"
+  [ -f "$HOME/.config/blastbox-agent/node.key.next.csr" ] || fail "no persisted renewal CSR"
   "$BLASTBOX" pki --dir "$T/pki" renew-pending >"$T/renew-pending.out" 2>&1 \
     || { cat "$T/renew-pending.out" >&2; fail "renew-pending failed"; }
   log "renew-pending: $(tr '\n' ' ' <"$T/renew-pending.out")"
   grep -q renewed "$T/renew-pending.out" || fail "renew-pending renewed nothing"
-  adopted() { [ "$(sha256_of "$T/node/node.crt")" != "$old_sha" ] && [ ! -e "$T/node/node.key.next" ]; }
+  adopted() { [ "$(sha256_of "$HOME/.config/blastbox-agent/node.crt")" != "$old_sha" ] && [ ! -e "$HOME/.config/blastbox-agent/node.key.next" ]; }
   deadline=$((SECONDS + ${E2E_RENEW_LIVE_WAIT:-0}))
   while [ $SECONDS -lt $deadline ] && ! adopted; do sleep 2; done
   how="by the running agent"
@@ -283,11 +284,11 @@ if [ "${E2E_RENEW:-1}" = 1 ]; then
   fi
   adopted || fail "agent did not adopt the renewed cert"
   grep -q "renewed certificate installed" "$T/agent.log" || fail "agent log does not show the install"
-  log "renewed cert adopted $how: $old_sha -> $(sha256_of "$T/node/node.crt")"
+  log "renewed cert adopted $how: $old_sha -> $(sha256_of "$HOME/.config/blastbox-agent/node.crt")"
   JOB2=$(submit)
   st=$(wait_status "$JOB2" done) || fail "post-renewal job $JOB2 ended as $st"
   api "$BASE/v1/jobs/$JOB2/attestation" >"$T/receipt2.json" || fail "no receipt for $JOB2"
-  check_receipt "$T/receipt2.json" "$T/node/node.crt" || fail "post-renewal receipt check failed"
+  check_receipt "$T/receipt2.json" "$HOME/.config/blastbox-agent/node.crt" || fail "post-renewal receipt check failed"
   log "post-renewal job $JOB2 done under the renewed cert"
 fi
 

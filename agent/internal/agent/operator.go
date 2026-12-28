@@ -88,7 +88,7 @@ func (a *Agent) writeOperatorStatus(stopped bool) error {
 		}
 	}
 	data, err := json.Marshal(map[string]any{
-		"schema": 1, "at": now.Unix(), "connection": state, "last_heartbeat": o.lastBeat.Unix(),
+		"schema": 1, "started_ns": a.startedAt.UnixNano(), "at": now.Unix(), "connection": state, "last_heartbeat": o.lastBeat.Unix(),
 		"draining": o.draining.Load(), "claim": a.Cfg.Claim, "update_required": a.tooOld.Load(), "certificate_expires": hb.CertNotAfter,
 		"engines": hb.Engines, "resources": hb.Resources, "polls": o.polls, "events": o.events,
 	})

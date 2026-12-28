@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -240,13 +239,15 @@ func (t *JoinToken) Verify(caPEM []byte, now time.Time) error {
 
 // JoinOptions are the inputs of JoinEnrol.
 type JoinOptions struct {
-	Token   string        // the token text
-	Ingress string        // "" = the token's url
-	Dir     string        // node.key, node.csr, node.crt and ca.crt (or node-ca.crt) go here
-	CAFile  string        // "" = the pinned CA verifies the ingress's TLS too
-	Wait    time.Duration // how long to wait for the CA host to sign
-	Now     func() time.Time
-	Sleep   func(context.Context, time.Duration) bool
+	next             bool // RejoinExpired holds the certificate lock
+	IngressInterface string
+	Token            string        // the token text
+	Ingress          string        // "" = the token's url
+	Dir              string        // node.key, node.csr, node.crt and ca.crt (or node-ca.crt) go here
+	CAFile           string        // "" = the pinned CA verifies the ingress's TLS too
+	Wait             time.Duration // how long to wait for the CA host to sign
+	Now              func() time.Time
+	Sleep            func(context.Context, time.Duration) bool
 	// Insecure is the transport for the ONE unverified request (fetching the pinned CA); tests
 	// replace it. nil = a TLS client that skips verification (the pin is the check).
 	Insecure *http.Client
@@ -261,13 +262,13 @@ type JoinResult struct {
 	NotAfter                                               time.Time
 }
 
-func httpClient(tlsCfg *tls.Config) *http.Client {
+func (o JoinOptions) httpClient(tlsCfg *tls.Config) *http.Client {
 	return &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
 			Proxy:               nil,
 			TLSClientConfig:     tlsCfg,
-			DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+			DialContext:         wire.IngressDialer(o.IngressInterface, 10*time.Second).DialContext,
 			TLSHandshakeTimeout: 10 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return wire.ErrRedirect },
@@ -351,11 +352,11 @@ func pinnedCA(ctx context.Context, o JoinOptions, ingress, pin string, host stri
 		if p, err := pinOf(local); err == nil && p == pin {
 			return local, tlsCfg, nil
 		}
-		fetch = httpClient(tlsCfg)
+		fetch = o.httpClient(tlsCfg)
 	} else {
 		fetch = o.Insecure
 		if fetch == nil {
-			fetch = httpClient(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // checked by the pin
+			fetch = o.httpClient(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // checked by the pin
 		}
 	}
 	st, _, doc, err := getJSON(ctx, fetch, http.MethodGet, ingress+"/v1/nodes/ca?sha256="+pin, nil)
@@ -438,6 +439,9 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 		return nil, errors.New("--dir must be an absolute path")
 	}
 	certPath := filepath.Join(o.Dir, "node.crt")
+	if o.next {
+		certPath += ".next"
+	}
 	if _, err := os.Lstat(certPath); err == nil {
 		return nil, fmt.Errorf("%s already exists: this node is enrolled. Renewal is automatic; to re-enrol, have the CA host revoke the node, then remove node.crt and node.key", certPath)
 	}
@@ -455,6 +459,9 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 		return nil, err
 	}
 	keyPath := filepath.Join(o.Dir, "node.key")
+	if o.next {
+		keyPath += ".next"
+	}
 	k, reused, err := loadOrCreateKey(keyPath)
 	if err != nil {
 		return nil, err
@@ -474,7 +481,7 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 	if err := writeFileAtomic(filepath.Join(o.Dir, "node.csr"), csrPEM, 0o644); err != nil {
 		return nil, err
 	}
-	hc := httpClient(tlsCfg)
+	hc := o.httpClient(tlsCfg)
 	deadline := o.Now().Add(o.Wait)
 	body := map[string]string{"token": strings.TrimSpace(o.Token), "csr_pem": string(csrPEM)}
 	said := false
