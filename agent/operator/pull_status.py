@@ -78,3 +78,23 @@ def project(snapshot, now):
 def read_status(path):
     from .private_files import read_private_json
     return project(read_private_json(Path(path), maximum=262144), time.time())
+
+
+def mixed_service_summary(snapshots, freshness):
+    """Name both sides of a partial outage involving a ready pull agent."""
+    active = []
+    down = []
+    for path, data in snapshots.items():
+        if freshness.get(path) != 'fresh':
+            continue
+        for engine in data.get('engines') or []:
+            name = ' '.join(str(engine.get('name') or 'Engine').split())[:48]
+            if engine.get('state') == 'unavailable':
+                down.append(name)
+            elif (str(path).endswith('/operator-status.json')
+                  and engine.get('connection') == 'connected'
+                  and engine.get('state') in ('idle', 'running')):
+                active.append(name)
+    if active and down:
+        return f"{active[0]} online · {down[0]} unavailable"
+    return None

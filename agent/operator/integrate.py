@@ -30,6 +30,11 @@ def integrate(package):
             ('start_polling=not args.demo)', """start_polling=not args.demo)
     window.discover_pull = not args.endpoint and not args.demo""")],
         'widgets.py': [
+            ("    if counts['unavailable']:", """    from .pull_status import mixed_service_summary
+    mixed = mixed_service_summary(snapshots, freshness)
+    if mixed:
+        return WARNING, mixed + ' · ' + summary
+    if counts['unavailable']:"""),
             ('    def poll(self):', """    def poll(self):
         if getattr(self, 'discover_pull', False):
             from pathlib import Path
