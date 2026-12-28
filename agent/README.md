@@ -229,7 +229,7 @@ node goes silent. Only the operator view shows them. They do not affect scheduli
 The pull service atomically publishes a private `operator-status.json` in its state directory every
 three seconds. It contains heartbeat and claim health, certificate expiry, resource samples, engine
 checks and up to 32 recent job IDs and outcomes from this process. The file has no credentials or
-job payloads. Treat observations older than twelve seconds as stale.
+job payloads. Treat observations older than eight seconds as stale.
 
 To build the optional desktop adapter, copy the native BlastboxOperator source tree to a staging
 directory and run `python3 operator/integrate.py /path/to/staging/desktop/operator_app/blastbox_operator`
