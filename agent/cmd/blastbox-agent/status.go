@@ -101,12 +101,12 @@ func cmdStatus(args []string) int {
 	path := filepath.Join(d, "agent.toml")
 	if len(args) == 2 && args[0] == "--recovery-interface" {
 		cfg, err := config.Load(path)
-		if err != nil || cfg.NodeCAFile != "" || cfg.CertFile != filepath.Join(d, "node.crt") || cfg.CAFile != filepath.Join(d, "ca.crt") || cfg.KeyFile != filepath.Join(d, "node.key") {
-			fmt.Fprintln(os.Stderr, "Managed recovery requires a standard shared-CA configuration")
+		if err != nil || cfg.CertFile != filepath.Join(d, "node.crt") || (cfg.NodeCA() != filepath.Join(d, "ca.crt") && cfg.NodeCA() != filepath.Join(d, "node-ca.crt")) || cfg.KeyFile != filepath.Join(d, "node.key") {
+			fmt.Fprintln(os.Stderr, "Managed recovery requires standard node identity paths")
 			return 1
 		}
 		cert, _ := os.ReadFile(cfg.CertFile)
-		ca, _ := os.ReadFile(cfg.CAFile)
+		ca, _ := os.ReadFile(cfg.NodeCA())
 		id, _, err := config.CheckNodeCert(cert, ca, time.Now())
 		if err != nil || id != args[1] {
 			fmt.Fprintln(os.Stderr, "Recovery node does not match the installed identity")
@@ -116,7 +116,7 @@ func cmdStatus(args []string) int {
 		if iface == "" {
 			iface = "default"
 		}
-		fmt.Println(iface)
+		fmt.Println(iface, filepath.Base(cfg.NodeCA()))
 		return 0
 	}
 	if len(args) == 2 && args[0] == "--config" {
