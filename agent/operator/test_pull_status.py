@@ -21,3 +21,20 @@ class PullStatusTests(unittest.TestCase):
     def test_stale(self):
         row = project(self.sample, 36)["engines"][0]
         self.assertEqual((row["connection"], row["state"]), ("stale", "unavailable"))
+
+    def test_liveness(self):
+        self.assertFalse(project(self.sample, 35)['pull_fresh'])
+        self.sample['connection'] = 'stopped'
+        self.assertFalse(project(self.sample, 21)['pull_fresh'])
+        self.sample.update(connection='connected', draining=True)
+        self.assertEqual(project(self.sample, 21)['engines'][0]['state'], 'draining')
+
+    def test_old_lock(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from pull_status import profiles
+        with TemporaryDirectory() as home:
+            root = Path(home) / '.local/state/blastbox-agent'
+            root.mkdir(parents=True)
+            (root / 'agent.lock').touch()
+            self.assertEqual(profiles(Path(home)), [])

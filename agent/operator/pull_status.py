@@ -10,7 +10,16 @@ def profiles(home):
     roots = (home / 'Library/Application Support/blastbox-agent/state',
              home / '.local/state/blastbox-agent')
     return [root / 'operator-status.json' for root in roots
-            if (root / 'operator-status.json').is_file() or (root / 'agent.lock').is_file()]
+            if (root / 'operator-status.json').is_file()]
+
+
+def serves_williamtells(path):
+    try:
+        status = read_status(path)
+        return status['pull_fresh'] and any(e['id'] == 'williamtells' for e in status['engines'])
+    except Exception:
+        # A failed read must never hide a working legacy endpoint.
+        return False
 
 
 def project(snapshot, now):
@@ -47,6 +56,8 @@ def project(snapshot, now):
             reason = 'Waiting for a coordinator heartbeat. Check the network.'
         elif snapshot['update_required']:
             reason = 'Update the agent to resume pulling jobs.'
+        elif snapshot.get('draining'):
+            state, reason = 'draining', 'Stopping after active jobs finish.'
         elif not snapshot['claim']:
             state, reason = 'paused', 'Observation only. Job claiming is disabled.'
         elif not entry['selftest_ok']:
@@ -56,7 +67,7 @@ def project(snapshot, now):
         elif (snapshot.get('polls') or {}).get(name) is False:
             connection, reason = 'reconnecting', 'Job poll failed. Retrying automatically.'
         elif not (snapshot.get('polls') or {}).get(name):
-            state, reason = 'connecting', 'Heartbeat received. Waiting for the first job poll.'
+            state, reason = 'connecting', 'Heartbeat received. Waiting for a recent job poll.'
         else:
             state, reason = 'idle', 'Connected and polling for jobs.'
         if snapshot['last_heartbeat'] > 0:
@@ -69,7 +80,8 @@ def project(snapshot, now):
         engines.append(dict(id=name, name='William Tells' if name == 'williamtells' else name,
                             state=state, connection=connection, reason=reason,
                             backend=entry['sandbox'], capabilities=[]))
-    return dict(host=host, engines=engines, events=events, policy={'mode': 'Read only'})
+    return dict(pull_fresh=link not in ('stale', 'stopped'), pull_age=max(0, now - snapshot['at']),
+                host=host, engines=engines, events=events, policy={'mode': 'Read only'})
 
 
 def read_status(path):

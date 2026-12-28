@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wmetcalf/blastbox/agent/internal/wire"
@@ -13,6 +14,8 @@ import (
 // Local read model. Never serialize a config, claim, raw error, token or job payload.
 type operatorState struct {
 	mu         sync.Mutex
+	draining   atomic.Bool
+	pollTime   map[string]time.Time
 	lastBeat   time.Time
 	failed     bool
 	validUntil time.Time
@@ -34,7 +37,7 @@ func (o *operatorState) heartbeat(ok bool, interval time.Duration) {
 	if ok {
 		o.lastBeat = time.Now()
 		// Include room for the next server-selected heartbeat and a slow response.
-		o.validUntil = o.lastBeat.Add(max(interval, time.Duration(maxHeartbeat)*time.Second) + 30*time.Second)
+		o.validUntil = o.lastBeat.Add(interval + 30*time.Second)
 	}
 }
 
@@ -43,8 +46,10 @@ func (o *operatorState) poll(name string, ok bool) {
 	defer o.mu.Unlock()
 	if o.polls == nil {
 		o.polls = make(map[string]bool)
+		o.pollTime = make(map[string]time.Time)
 	}
 	o.polls[name] = ok
+	o.pollTime[name] = time.Now()
 }
 
 func (o *operatorState) finished(engine, id, outcome string) {
@@ -77,9 +82,14 @@ func (a *Agent) writeOperatorStatus(stopped bool) error {
 	} else if !o.lastBeat.IsZero() {
 		state = "connected"
 	}
+	for name, at := range o.pollTime {
+		if now.Sub(at) > time.Minute {
+			delete(o.polls, name)
+		}
+	}
 	data, err := json.Marshal(map[string]any{
 		"schema": 1, "at": now.Unix(), "connection": state, "last_heartbeat": o.lastBeat.Unix(),
-		"claim": a.Cfg.Claim, "update_required": a.tooOld.Load(), "certificate_expires": hb.CertNotAfter,
+		"draining": o.draining.Load(), "claim": a.Cfg.Claim, "update_required": a.tooOld.Load(), "certificate_expires": hb.CertNotAfter,
 		"engines": hb.Engines, "resources": hb.Resources, "polls": o.polls, "events": o.events,
 	})
 	o.mu.Unlock()

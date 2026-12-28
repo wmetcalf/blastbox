@@ -418,6 +418,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	<-ctx.Done()
+	a.operator.draining.Store(true)
 	a.Log.Info("shutting down: no new claims; draining in-flight jobs")
 	a.drain(&slotWG, killJobs)
 	stopBG()
@@ -503,7 +504,9 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		sent := a.Now()
 		resp, err := a.client().Heartbeat(ctx, a.buildHeartbeat())
-		a.operator.heartbeat(err == nil, interval)
+		if err != nil {
+			a.operator.heartbeat(false, interval)
+		}
 		wait := interval
 		if err != nil {
 			if ctx.Err() != nil {
@@ -516,6 +519,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 		} else {
 			attempt = 0
 			interval = clampHeartbeat(resp.HeartbeatS)
+			a.operator.heartbeat(true, interval)
 			wait = interval
 			if resp.ServerTime > 0 {
 				skew := time.Duration(resp.ServerTime*1e9)*time.Nanosecond - time.Duration(sent.UnixNano())
@@ -805,7 +809,9 @@ func (a *Agent) runClaim(ctx, jobsCtx context.Context, es *engState, c *wire.Cla
 	a.mu.Lock()
 	delete(a.inflight, c.JobID)
 	a.mu.Unlock()
-	a.operator.finished(es.eng.Name, c.JobID, res.Outcome)
+	if !res.Keep && !res.Unrecorded {
+		a.operator.finished(es.eng.Name, c.JobID, res.Outcome)
+	}
 	a.Log.Info("job finished", "job", c.JobID, "engine", es.eng.Name, "outcome", res.Outcome)
 	if res.Unswept {
 		a.mu.Lock()

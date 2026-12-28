@@ -9,10 +9,12 @@ def integrate(package):
     for name, replacements in {
         'discovery.py': [
             ("    return [str(path) for path in profiles if path.is_file()] or [str(path) for path in profiles]",
-             """    from .pull_status import profiles as pull_profiles
+             """    from .pull_status import profiles as pull_profiles, serves_williamtells
     pull = pull_profiles(home)
     if pull:
-        profiles = pull + [p for p in profiles if 'williamtells' not in p.parts]
+        if any(serves_williamtells(p) for p in pull):
+            profiles = [p for p in profiles if 'williamtells' not in p.parts]
+        profiles = pull + profiles
         return [str(p) for p in profiles if p in pull or p.is_file()]
     return [str(path) for path in profiles if path.is_file()] or [str(path) for path in profiles]""")],
         'client.py': [
@@ -29,6 +31,13 @@ def integrate(package):
             ('        self.snapshots[endpoint] = data', '''        if endpoint.endswith('/operator-status.json') and endpoint not in self.snapshots and data.get('engines'):
             self.selected = (endpoint, data['engines'][0]['id'])
         self.snapshots[endpoint] = data'''),
+            ("        self.freshness[endpoint] = 'fresh'\n        self.received[endpoint] = time.monotonic()",
+             """        self.freshness[endpoint] = 'fresh'
+        self.received[endpoint] = time.monotonic()
+        if endpoint.endswith('/operator-status.json'):
+            self.received[endpoint] -= data['pull_age']
+            if not data['pull_fresh']:
+                self.freshness[endpoint] = 'stale'"""),
             ('        self.save_policy.setEnabled(usable', '''        if endpoint and endpoint.endswith('/operator-status.json'):
             self.policy_label.setText('Read-only pull agent')
             self.control_note.setText('This agent reports activity here. Local controls are unavailable.')
