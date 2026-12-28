@@ -76,12 +76,12 @@ func cmdConnect(args []string) int {
 		if err != nil {
 			return fail(err)
 		}
-		data, err := setup.WorkerProfile(raw, o, t.Grants.Engines)
+		data, iface, err := setup.WorkerProfile(raw, o, t.Grants.Engines)
 		if err != nil {
 			return fail(err)
 		}
 		fmt.Println("Enrolling with the coordinator…")
-		if rc := runJoin(agent.JoinOptions{Token: tok, Ingress: o.Ingress, Dir: o.Dir, CAFile: o.CAFile, Wait: 10 * time.Minute}, os.Stdout); rc != 0 {
+		if rc := runJoin(agent.JoinOptions{IngressInterface: iface, Token: tok, Ingress: o.Ingress, Dir: o.Dir, CAFile: o.CAFile, Wait: 10 * time.Minute}, os.Stdout); rc != 0 {
 			return rc
 		}
 		if err := setup.PublishProfile(o.ConfigPath, data); err != nil {
@@ -101,10 +101,11 @@ func startChecked(svc setup.ServiceOptions, prepare bool) int {
 		fmt.Println("Verified. Start the worker with run --config", svc.Config)
 		return 0
 	}
+	since := time.Now().UnixNano()
 	if err := setup.InstallService(svc, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "Service installation failed. Fix the error and rerun connect --repair:", err)
 		return 1
 	}
 	fmt.Println("Service installed. Waiting for a heartbeat and a successful poll…")
-	return reportStatus(svc.Config, time.Now().Unix(), 90*time.Second)
+	return reportStatus(svc.Config, since, 90*time.Second)
 }

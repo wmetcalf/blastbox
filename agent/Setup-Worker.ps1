@@ -14,9 +14,7 @@ $kernel = & $wsl @base uname -r
 if ($LASTEXITCODE -ne 0 -or "$kernel" -notmatch 'WSL2') { throw 'Choose an installed WSL 2 distribution.' }
 $init = & $wsl @base cat /proc/1/comm
 if ($LASTEXITCODE -ne 0 -or "$init" -ne 'systemd') { throw 'Enable systemd in the worker distribution first.' }
-$kit = & $wsl @base wslpath -a -u $PSScriptRoot
-if ($LASTEXITCODE -ne 0 -or !$kit) { throw 'Cannot open the worker kit from WSL.' }
-& $wsl @base /bin/bash "$kit/setup-worker.command" $Action
+& $wsl --distribution $Distribution --cd $PSScriptRoot --exec /bin/bash ./setup-worker.command $Action
 if ($LASTEXITCODE -ne 0) { throw "Worker $Action failed. See the checks above." }
 if ($Action -eq 'status') { return }
 
@@ -37,4 +35,6 @@ if (Test-Path $path) {
     $link.WindowStyle = 7
     $link.Save()
 }
-Start-Process -WindowStyle Hidden -FilePath $wsl -ArgumentList $arguments
+$running = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" |
+    Where-Object { $_.CommandLine -and $_.CommandLine.EndsWith(" $arguments") }
+if (!$running) { Start-Process -WindowStyle Hidden -FilePath $wsl -ArgumentList $arguments }

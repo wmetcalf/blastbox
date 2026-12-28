@@ -5,6 +5,7 @@ umask 077
 cd "$(dirname "$0")"
 node=$(cat recovery-node.txt)
 [[ $node =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]] || { echo "Invalid recovery node" >&2; exit 1; }
+iface=$("$HOME/.local/blastbox-agent/current/blastbox-agent" status --recovery-interface "$node")
 cfg="$HOME/.config/blastbox-agent"
 [[ -f "$cfg/node.crt" && -f "$cfg/ca.crt" ]] || exit 1
 # Use the issuer of the installed certificate, never an issuer from the response.
@@ -34,7 +35,7 @@ if [[ $(uname -s) == Darwin ]]; then
     plutil -insert StartInterval -integer 300 "$tmp"
     plutil -insert ProgramArguments -array "$tmp"
     i=0
-    for arg in /bin/bash "$dest" "$cfg" "$node" blastbox-recovery recover io.blastbox.pull-agent ca.crt default; do
+    for arg in /bin/bash "$dest" "$cfg" "$node" blastbox-recovery recover io.blastbox.pull-agent ca.crt "$iface"; do
         plutil -insert "ProgramArguments.$i" -string "$arg" "$tmp"
         i=$((i+1))
     done

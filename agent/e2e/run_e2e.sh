@@ -113,7 +113,9 @@ sha256 = \"$(sha256_of "$NSJAIL")\"
 seccomp_policy = \"$REPO/deploy/seccomp/blastbox.seccomp.policy\"
 apparmor_profile = \"${AA_PROFILE:-blastbox-sandbox}\""
 fi
-cat >"$T/worker.toml" <<TOML
+# Windows tooling may prefix a UTF-8 profile with a byte order mark.
+printf '\357\273\277' >"$T/worker.toml"
+cat >>"$T/worker.toml" <<TOML
 [[engine]]
 name = "e2e"
 argv = ["$HERE/engine.sh", "{input}", "{out}"]

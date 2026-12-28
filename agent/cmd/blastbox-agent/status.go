@@ -12,6 +12,7 @@ import (
 )
 
 type localStatus struct {
+	Started         int64 `json:"started_ns"`
 	Schema          int
 	At              int64
 	LastHeartbeat   int64 `json:"last_heartbeat"`
@@ -24,7 +25,7 @@ type localStatus struct {
 }
 
 func readiness(c *config.Config, s localStatus, now time.Time, since int64) (string, bool) {
-	if s.Schema != 1 || s.At < since || s.At > now.Unix()+3 || now.Unix()-s.At > 8 {
+	if s.Schema != 1 || s.Started < since || s.At > now.Unix()+3 || now.Unix()-s.At > 8 {
 		return "No recent service update. Check the service or run connect --repair.", false
 	}
 	if !s.Expires.After(now) {
@@ -39,7 +40,7 @@ func readiness(c *config.Config, s localStatus, now time.Time, since int64) (str
 	if !s.Claim || !c.Claim {
 		return "Job polling disabled.", false
 	}
-	if s.Connection != "connected" || s.LastHeartbeat < since || s.LastHeartbeat <= 0 {
+	if s.Connection != "connected" || s.LastHeartbeat < since/int64(time.Second) || s.LastHeartbeat <= 0 {
 		return "Waiting for coordinator. Check the network and run doctor.", false
 	}
 	if len(c.Engines) == 0 || len(c.Engines) != len(s.Engines) {
@@ -98,6 +99,26 @@ func cmdStatus(args []string) int {
 		return 1
 	}
 	path := filepath.Join(d, "agent.toml")
+	if len(args) == 2 && args[0] == "--recovery-interface" {
+		cfg, err := config.Load(path)
+		if err != nil || cfg.NodeCAFile != "" || cfg.CertFile != filepath.Join(d, "node.crt") || cfg.CAFile != filepath.Join(d, "ca.crt") || cfg.KeyFile != filepath.Join(d, "node.key") {
+			fmt.Fprintln(os.Stderr, "Managed recovery requires a standard shared-CA configuration")
+			return 1
+		}
+		cert, _ := os.ReadFile(cfg.CertFile)
+		ca, _ := os.ReadFile(cfg.CAFile)
+		id, _, err := config.CheckNodeCert(cert, ca, time.Now())
+		if err != nil || id != args[1] {
+			fmt.Fprintln(os.Stderr, "Recovery node does not match the installed identity")
+			return 1
+		}
+		iface := cfg.IngressInterface
+		if iface == "" {
+			iface = "default"
+		}
+		fmt.Println(iface)
+		return 0
+	}
 	if len(args) == 2 && args[0] == "--config" {
 		path = args[1]
 	} else if len(args) != 0 {

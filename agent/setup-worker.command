@@ -9,24 +9,28 @@ fail() { echo "$*" >&2; exit 1; }
 [[ $EUID != 0 ]] || fail "Run as the worker user without sudo."
 case ${1:-connect} in
     status) exec "$bin" status ;;
-    repair) "$bin" connect --repair; if [[ -f recovery-node.txt ]]; then bash install-recovery.sh; fi; exit 0 ;;
+    repair) ;;
     connect) ;;
     *) fail "Use connect, status or repair." ;;
 esac
-[[ -f worker.toml && -f join.token ]] || fail "Place the private join.token next to the engine package's worker.toml."
-[[ ! -e "$dir/agent.toml" && ! -e "$dir/node.crt" &&
-   ! -e "$HOME/Library/LaunchAgents/io.blastbox.pull-agent.plist" &&
-   ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/blastbox-agent.service" ]] ||
-    fail "A worker is already configured. Run status or repair."
+if [[ ${1:-connect} == repair ]]; then
+    "$bin" connect --repair
+else
+    [[ -f worker.toml && -f join.token ]] || fail "Place the private join.token next to the engine package's worker.toml."
+    [[ ! -e "$dir/agent.toml" && ! -e "$dir/node.crt" &&
+       ! -e "$HOME/Library/LaunchAgents/io.blastbox.pull-agent.plist" &&
+       ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/blastbox-agent.service" ]] ||
+        fail "A worker is already configured. Run status or repair."
+    if [[ $(uname -s) == Linux ]]; then
+        systemctl --user show-environment >/dev/null || fail "Start a login session with systemd user services enabled."
+    fi
+    if [[ ! -x $bin ]]; then
+        [[ -f version.txt && -f agent.sha256 ]] || fail "Missing installer version or checksum. Get the full signed worker kit."
+        bash install.sh --from "$PWD" --version "$(cat version.txt)" --sha256 "$(cat agent.sha256)"
+    fi
+    "$bin" connect
+fi
 if [[ $(uname -s) == Linux ]]; then
-    systemctl --user show-environment >/dev/null || fail "Start a login session with systemd user services enabled."
+    loginctl enable-linger "$(id -un)" || echo "Ready at login. Ask your administrator to enable lingering for start at boot." >&2
 fi
-if [[ ! -x $bin ]]; then
-    [[ -f version.txt && -f agent.sha256 ]] || fail "Missing installer version or checksum. Get the full signed worker kit."
-    bash install.sh --from "$PWD" --version "$(cat version.txt)" --sha256 "$(cat agent.sha256)"
-fi
-"$bin" connect
 if [[ -f recovery-node.txt ]]; then bash install-recovery.sh; fi
-if [[ $(uname -s) == Linux ]]; then
-    loginctl enable-linger "$USER" || echo "Ready at login. Ask your administrator to enable lingering for start at boot." >&2
-fi
