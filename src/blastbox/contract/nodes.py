@@ -3,17 +3,36 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Callable, Literal, Union, get_args
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter
+from pydantic import BeforeValidator, ConfigDict, Field, TypeAdapter
 
-from .leaf import ArtifactRef, Dimensions, Hash, Lang
+from .leaf import ArtifactRef, Dimensions, Hash, Lang, _max_length, _WellFormed, written_out
 
 Scalar = Union[str, int, float, bool, None]
 # A Record field value is a scalar, a list of scalars, or a nested Record.
 RecordValue = Union[Scalar, list[Scalar], "Record"]
 
 
-class _Node(BaseModel):
+class _Node(_WellFormed):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+def write_out_tree(node: Any) -> None:
+    """:func:`written_out` for a built payload tree, in place: an engine may set a field, or an
+    entry of ``Record.fields``, after the node was validated."""
+    stack: list[Any] = [node]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, _Node):
+            for name in type(v).model_fields:
+                old = getattr(v, name)
+                new = written_out(old, _max_length(type(v), name))
+                if new is not old:
+                    setattr(v, name, new)
+                stack.append(new)
+        elif isinstance(v, (list, tuple)):
+            stack.extend(v)
+        elif isinstance(v, dict):
+            stack.extend(v.values())
 
 
 def _parse_children(value: Any) -> Any:

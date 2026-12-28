@@ -10,11 +10,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .leaf import Detection, Warning
-from .nodes import ChildNode, _Node, _REBUILD_CALLBACKS, parse_node
+from .leaf import Detection, Warning, _WellFormed
+from .nodes import ChildNode, _Node, _REBUILD_CALLBACKS, parse_node, write_out_tree
 
 
-class DeclaredArtifact(BaseModel):
+class DeclaredArtifact(_WellFormed):
     """What an engine declares; the SDK turns it into a sealed Artifact."""
     model_config = ConfigDict(frozen=True, extra="forbid")
     id: str = Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")
@@ -367,6 +367,7 @@ def seal_envelope(*, engine: str, outdir: Path, input_sha256: str,
         finally:
             os.close(fd)
         artifacts.append(Artifact(id=d.id, path=d.path, kind=d.kind, sha256=sha256, bytes=n))
+    write_out_tree(payload)      # what is serialized, hashed and signed is the written-out text
     unresolved = _collect_refs(payload) - declared_ids
     if unresolved:
         raise ValueError(f"payload has unresolved ArtifactRef(s): {sorted(unresolved)}")

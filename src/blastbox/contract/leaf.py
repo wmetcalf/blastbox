@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _HEX_RE = re.compile(r"\A[0-9a-fA-F]+\Z")
 _SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
@@ -14,7 +14,57 @@ _HASH_HEXLEN: dict[str, int | None] = {
 }
 
 
-class _Frozen(BaseModel):
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def written_out(value: Any, limit: int | None = None) -> Any:
+    """``value`` with every lone surrogate in its text written out as visible text (``\\udcff``).
+
+    No UTF-8 JSON can carry one, and hostile input can put one anywhere an engine quotes it (a
+    ``&#xD800;`` in a title, a file name that is not UTF-8), so refusing it let a sample suppress
+    the whole result. ``limit`` is the field's length bound: where the longer spelling would break
+    it, each surrogate becomes one U+FFFD instead. Returns ``value`` itself if nothing changed."""
+    if isinstance(value, str):
+        if not _LONE_SURROGATE_RE.search(value):
+            return value
+        out = value.encode("utf-8", "backslashreplace").decode("utf-8")
+        return out if limit is None or len(out) <= limit else _LONE_SURROGATE_RE.sub("\ufffd", value)
+    if isinstance(value, (list, tuple)):
+        items = [written_out(v) for v in value]
+        return value if all(a is b for a, b in zip(value, items)) else type(value)(items)
+    if isinstance(value, dict):
+        fields: dict[Any, Any] = {}
+        changed = False
+        for k, v in value.items():
+            key, item = written_out(k), written_out(v)
+            changed |= key is not k or item is not v
+            while key is not k and (key in value or key in fields):
+                key += "'"                  # another entry has this name: both stay
+            fields[key] = item
+        return fields if changed else value
+    return value
+
+
+def _max_length(model: type[BaseModel], name: str) -> int | None:
+    # By field name only: the one aliased field, `type` (`_type`), is a Literal without a bound.
+    field = model.model_fields.get(name)
+    return next((m.max_length for m in field.metadata if hasattr(m, "max_length")), None) if field else None
+
+
+class _WellFormed(BaseModel):
+    """Text a contract model is given is written out before any bound looks at it: a bounded
+    string refuses a lone surrogate outright."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _write_out(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = {k: written_out(v, _max_length(cls, k)) for k, v in data.items()}
+        return out if any(out[k] is not v for k, v in data.items()) else data
+
+
+class _Frozen(_WellFormed):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 

@@ -163,7 +163,7 @@ def _engine_error_envelope(
         input_sha256=input_sha256,
         detected=det,
         declared=[],
-        warnings=[Warning(code="engine_error", message=scrubbed)],
+        warnings=[Warning(code="engine_error", message=scrubbed[:2000])],   # its bound
         payload=Record(fields={"error": scrubbed}),
         status="engine_error",
     )
@@ -295,8 +295,19 @@ def _write_meta(output_dir: Path, env: Any) -> int:
     # name, which replaces a planted link instead of writing through it. 0o644 as the host's
     # own metadata writes: the API may serve it from another uid.
     try:
-        atomic_write_confined(output_dir, "metadata.json",
-                              env.model_dump_json(by_alias=True).encode("utf-8"), mode=0o644)
+        data = env.model_dump_json(by_alias=True).encode("utf-8")
+    except Exception as exc:  # noqa: BLE001 -- a result that cannot be written is still a result
+        # Never the payload's own text: the exception quotes it. The type names the cause.
+        reason = f"result could not be serialized ({type(exc).__name__})"
+        logger.error("%s", reason)
+        data = seal_envelope(
+            engine=env.engine, outdir=output_dir, input_sha256=env.input_sha256,
+            detected=_synthetic_detection(), declared=[],
+            warnings=[Warning(code="engine_error", message=reason)],
+            payload=Record(fields={"error": reason}), status="engine_error",
+        ).model_dump_json(by_alias=True).encode("utf-8")
+    try:
+        atomic_write_confined(output_dir, "metadata.json", data, mode=0o644)
     except OSError as write_exc:
         logger.critical("failed to write metadata.json: %s", write_exc)
         return 1
