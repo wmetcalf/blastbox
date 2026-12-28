@@ -43,7 +43,9 @@ The invitation grants engine names. It cannot install programs or supply command
 Use the actual version and a platform such as linux-amd64. Deliver this kit through
 your trusted software channel. Provide the token separately. Use a release containing
 `connect` and operator status. Upgrade older binaries with install.sh before setup.
-For separate ingress TLS roots use `blastbox-agent connect --ca-file /installed/ca.pem`.
+For separate ingress TLS roots include ingress-ca-path.txt containing the absolute
+installed CA path (inside the distro on WSL). The CLI equivalent is
+`blastbox-agent connect --ca-file /installed/ca.pem`.
 External supervisors can use `connect --prepare-only` then run the verified configuration.
 The desktop and CLI read the same private status snapshot.
 
@@ -52,7 +54,7 @@ For optional expiry recovery, follow
 node on the CA host. Provision an SSH alias called blastbox-recovery with a pinned
 host key and a dedicated credential restricted to that node's enrollment command.
 Put just the node ID in recovery-node.txt in that worker's kit. This installs a
-five-minute launchd or systemd timer. For separate CAs run install-recovery.sh after connect. Never give a worker general CA shell access.
+five-minute launchd or systemd timer.  Never give a worker general CA shell access.
 
 
 ## One-command enrolment: a join token

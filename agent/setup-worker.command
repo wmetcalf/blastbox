@@ -13,8 +13,22 @@ case ${1:-connect} in
     connect) ;;
     *) fail "Use connect, status, repair or rejoin." ;;
 esac
+# The trusted kit can name a permanent, separately managed TLS root.
+# Keep the node issuer pinned by the invitation.
+connect_worker() {
+    if [[ -f ingress-ca-path.txt ]]; then
+        local ca
+        ca=$(cat ingress-ca-path.txt)
+        ca=${ca%$'\r'}
+        ca=${ca#$'\xef\xbb\xbf'}
+        [[ $ca == /* && -f $ca ]] || fail "Install the ingress CA at the path specified by the engine administrator."
+        "$bin" connect --ca-file "$ca" "$@"
+    else
+        "$bin" connect "$@"
+    fi
+}
 if [[ ${1:-connect} != connect ]]; then
-    "$bin" connect "--$1"
+    connect_worker "--$1"
 else
     [[ -f worker.toml && -f join.token ]] || fail "Place the private join.token next to the engine package's worker.toml."
     [[ ! -e "$dir/agent.toml" && ! -e "$dir/node.crt" &&
@@ -28,7 +42,7 @@ else
         [[ -f version.txt && -f agent.sha256 ]] || fail "Missing installer version or checksum. Get the full signed worker kit."
         bash install.sh --from "$PWD" --version "$(cat version.txt)" --sha256 "$(cat agent.sha256)"
     fi
-    "$bin" connect
+    connect_worker
 fi
 if [[ $(uname -s) == Linux ]]; then
     loginctl enable-linger "$(id -un)" || echo "Ready at login. Ask your administrator to enable lingering for start at boot." >&2
