@@ -292,3 +292,15 @@ It supports the November 2026 Qt layout and refuses unfamiliar source. The adapt
 per-user state location or the macOS Application Support location. It adds no network listener.
 It reports status only and leaves service management to the installed supervisor.
 Run `python3 -m unittest discover -s operator` to test the projection.
+
+### Execution OS
+
+Each engine heartbeat reports its execution OS separately from the agent host.
+Native engines default to the host OS. For a Linux adapter already configured
+to run a Windows guest, set `execution_os = "windows"` in its engine table
+and supply `selftest_argv` that exercises the guest. The setting does not
+provision or start a VM. Authenticode requires Windows execution. WilliamTells
+requires a native Mac. Install adapters only on their authorized workers.
+
+Update the host liveness service to expose per-engine claim times. A claim
+for one engine does not imply the worker is polling for its other engines.

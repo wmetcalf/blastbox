@@ -560,6 +560,7 @@ class HeartbeatEngine(BaseModel):
     floor: _Floor = ""
     slots: int = Field(0, ge=0, le=1_000_000)
     busy: int = Field(0, ge=0, le=1_000_000)
+    execution_os: _Str = ""
     selftest_ok: bool = False
     selftest_at: _Ts = ""
 
