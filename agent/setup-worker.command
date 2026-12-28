@@ -9,18 +9,18 @@ fail() { echo "$*" >&2; exit 1; }
 [[ $EUID != 0 ]] || fail "Run as the worker user without sudo."
 case ${1:-connect} in
     status) exec "$bin" status ;;
-    repair) ;;
+    repair|rejoin) ;;
     connect) ;;
-    *) fail "Use connect, status or repair." ;;
+    *) fail "Use connect, status, repair or rejoin." ;;
 esac
-if [[ ${1:-connect} == repair ]]; then
-    "$bin" connect --repair
+if [[ ${1:-connect} != connect ]]; then
+    "$bin" connect "--$1"
 else
     [[ -f worker.toml && -f join.token ]] || fail "Place the private join.token next to the engine package's worker.toml."
     [[ ! -e "$dir/agent.toml" && ! -e "$dir/node.crt" &&
        ! -e "$HOME/Library/LaunchAgents/io.blastbox.pull-agent.plist" &&
        ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/blastbox-agent.service" ]] ||
-        fail "A worker is already configured. Run status or repair."
+        fail "A worker is already configured. Run status, repair or rejoin."
     if [[ $(uname -s) == Linux ]]; then
         systemctl --user show-environment >/dev/null || fail "Start a login session with systemd user services enabled."
     fi

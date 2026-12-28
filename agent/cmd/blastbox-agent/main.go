@@ -13,7 +13,7 @@ import (
 var version = "dev"
 
 const usage = `usage: blastbox-agent <command>
-  connect [--profile worker.toml] [--token-file join.token] [--repair]
+  connect [--profile worker.toml] [--token-file join.token] [--repair|--rejoin]
                                     enroll, test confinement and start a pull service
   status                            show last local heartbeat and engine readiness
   init   [--ingress URL] [--node-id ID | --token-file F|-] [--dir DIR] [--force]

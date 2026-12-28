@@ -3,7 +3,7 @@
 param(
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$')]
     [string]$Distribution = 'Ubuntu',
-    [ValidateSet('connect', 'status', 'repair')]
+    [ValidateSet('connect', 'status', 'repair', 'rejoin')]
     [string]$Action = 'connect'
 )
 $ErrorActionPreference = 'Stop'

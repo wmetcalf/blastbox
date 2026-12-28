@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/wmetcalf/blastbox/agent/internal/config"
 	"os"
 	"path/filepath"
 	"time"
@@ -19,9 +21,10 @@ func cmdConnect(args []string) int {
 	prepare := fs.Bool("prepare-only", false, "for an external supervisor: stop after enrollment and checks")
 	profile := fs.String("profile", "worker.toml", "trusted engine package profile")
 	token := fs.String("token-file", "join.token", "one-time invitation file or - for stdin")
+	rejoin := fs.Bool("rejoin", false, "use a new invitation after expiry")
 	repair := fs.Bool("repair", false, "recheck and restart this agent's installed service using its existing configuration")
 	ca := fs.String("ca-file", "", "installed ingress TLS CA if separate from the node CA")
-	if fs.Parse(args) != nil || fs.NArg() != 0 {
+	if fs.Parse(args) != nil || fs.NArg() != 0 || (*repair && *rejoin) {
 		return 2
 	}
 	fail := func(err error) int { fmt.Fprintln(os.Stderr, "connect:", err); return 1 }
@@ -45,7 +48,7 @@ func cmdConnect(args []string) int {
 		}
 		original, err := os.ReadFile(u.Path)
 		if err == nil {
-			if !*repair || !bytes.Equal(original, []byte(u.Text)) {
+			if (!*repair && !*rejoin) || !bytes.Equal(original, []byte(u.Text)) {
 				return fail(fmt.Errorf("existing service at %s left intact. Use the installed binary with connect --repair for a matching service", u.Path))
 			}
 			svc.Force = true
@@ -53,7 +56,23 @@ func cmdConnect(args []string) int {
 			return fail(err)
 		}
 	}
-	if !*repair {
+	if *rejoin {
+		cfg, err := config.Load(o.ConfigPath)
+		if err != nil {
+			return fail(err)
+		}
+		token, err := readToken(*token, os.Stdin)
+		if err != nil {
+			return fail(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 11*time.Minute)
+		defer cancel()
+		if err := agent.RejoinExpired(ctx, cfg, token, os.Stdout); err != nil {
+			return fail(err)
+		}
+	}
+	_, configErr := os.Lstat(o.ConfigPath)
+	if !*rejoin && (!*repair || errors.Is(configErr, os.ErrNotExist)) {
 		if _, err := os.Lstat(o.ConfigPath); !errors.Is(err, os.ErrNotExist) {
 			return fail(errors.New("existing config or inaccessible path. Check permissions or use connect --repair"))
 		}
@@ -80,12 +99,30 @@ func cmdConnect(args []string) int {
 		if err != nil {
 			return fail(err)
 		}
-		fmt.Println("Enrolling with the coordinator…")
-		if rc := runJoin(agent.JoinOptions{IngressInterface: iface, Token: tok, Ingress: o.Ingress, Dir: o.Dir, CAFile: o.CAFile, Wait: 10 * time.Minute}, os.Stdout); rc != 0 {
-			return rc
+		if *repair {
+			// A failed publication can leave a complete verified pair without a config.
+			// Resume only with a signed invitation for that exact installed identity.
+			issuer := "ca.crt"
+			if o.CAFile != "" {
+				issuer = "node-ca.crt"
+			}
+			caPEM, _ := os.ReadFile(filepath.Join(o.Dir, issuer))
+			cert, _ := os.ReadFile(filepath.Join(o.Dir, "node.crt"))
+			id, _, err := config.CheckNodeCert(cert, caPEM, time.Now())
+			if err != nil || id != t.Sub {
+				return fail(errors.New("cannot resume: no matching enrolled identity"))
+			}
+			if err = t.Verify(caPEM, time.Now()); err != nil && !errors.Is(err, agent.ErrTokenExpired) {
+				return fail(err)
+			}
+		} else {
+			fmt.Println("Enrolling with the coordinator…")
+			if rc := runJoin(agent.JoinOptions{IngressInterface: iface, Token: tok, Ingress: o.Ingress, Dir: o.Dir, CAFile: o.CAFile, Wait: 10 * time.Minute}, os.Stdout); rc != 0 {
+				return rc
+			}
 		}
 		if err := setup.PublishProfile(o.ConfigPath, data); err != nil {
-			return fail(fmt.Errorf("enrolled, configuration incomplete. Preserve %s and contact the engine administrator: %w", o.Dir, err))
+			return fail(fmt.Errorf("enrolled, configuration incomplete. Preserve %s, fix the error and run connect --repair with the same profile and invitation: %w", o.Dir, err))
 		}
 	}
 	return startChecked(svc, *prepare)

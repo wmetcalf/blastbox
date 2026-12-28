@@ -24,7 +24,10 @@ Run `./setup-worker.command status` or `.\Setup-Worker.ps1 -Action status`. Use
 `repair` instead of `status` to recheck and restart a matching service after fixing a fault.
 Allow active jobs to finish first. A pending invitation can be retried with the same key.
 Services renew online automatically. After a long absence, managed recovery requires
-an independent identity provisioned by the administrator. Without one, contact the issuer.
+an independent identity provisioned by the administrator. Without one, have the issuer retire the expired registration and issue a new invitation for
+the same node and coordinator. Replace join.token and use `rejoin` instead of `repair`.
+If setup failed after issuance but before saving the config, run repair with the original kit
+and token. For separate CAs repeat the original --ca-file flag.
 
 ### For engine administrators
 

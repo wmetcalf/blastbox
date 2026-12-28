@@ -239,6 +239,7 @@ func (t *JoinToken) Verify(caPEM []byte, now time.Time) error {
 
 // JoinOptions are the inputs of JoinEnrol.
 type JoinOptions struct {
+	next             bool // RejoinExpired holds the certificate lock
 	IngressInterface string
 	Token            string        // the token text
 	Ingress          string        // "" = the token's url
@@ -438,6 +439,9 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 		return nil, errors.New("--dir must be an absolute path")
 	}
 	certPath := filepath.Join(o.Dir, "node.crt")
+	if o.next {
+		certPath += ".next"
+	}
 	if _, err := os.Lstat(certPath); err == nil {
 		return nil, fmt.Errorf("%s already exists: this node is enrolled. Renewal is automatic; to re-enrol, have the CA host revoke the node, then remove node.crt and node.key", certPath)
 	}
@@ -455,6 +459,9 @@ func JoinEnrol(ctx context.Context, o JoinOptions, w io.Writer) (*JoinResult, er
 		return nil, err
 	}
 	keyPath := filepath.Join(o.Dir, "node.key")
+	if o.next {
+		keyPath += ".next"
+	}
 	k, reused, err := loadOrCreateKey(keyPath)
 	if err != nil {
 		return nil, err
