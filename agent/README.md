@@ -3,6 +3,55 @@
 Pull worker agent. Build: `CGO_ENABLED=0 go build ./cmd/blastbox-agent` (Go 1.22, stdlib plus
 `BurntSushi/toml`). Checks: `CGO_ENABLED=0 go vet ./... && go test ./... && gofmt -l .`.
 
+## Connect a worker
+
+Use a trusted kit from your engine administrator. The package is executable software.
+Place the private, single-use `join.token` beside `worker.toml`. Keep it out of shared directories.
+
+* **Mac** — open `setup-worker.command` as your login user.
+* **Linux** — run `./setup-worker.command` as the worker user in a systemd login session.
+* **Windows** — run `.\Setup-Worker.ps1` from PowerShell. Use `-Distribution NAME` for a
+  prepared WSL 2 distribution other than Ubuntu. This runs Linux engines inside WSL.
+  The native Authenticode validator stays on its dedicated KVM host with Windows guests.
+
+Setup verifies the signed binary on first install, checks the local engine and sandbox,
+enrolls with the pinned coordinator, runs doctor and the confinement probe, and starts
+the service. It waits for heartbeat and polling. Delete the invitation after success.
+No worker port needs opening. On Mac and Windows, the worker comes back at login.
+Linux requests lingering for boot startup and reports if an administrator must enable it.
+
+Run `./setup-worker.command status` or `.\Setup-Worker.ps1 -Action status`. Use
+`repair` instead of `status` to recheck and restart a matching service after fixing a fault.
+Allow active jobs to finish first. A pending invitation can be retried with the same key.
+Services renew online automatically. After a long absence, managed recovery requires
+an independent identity provisioned by the administrator. Without one, contact the issuer.
+
+### For engine administrators
+
+Install the engine, cosign and platform sandbox prerequisites first. Include a trusted
+worker.toml containing only the [[engine]] tables and the pinned [nsjail] section
+on Linux (including WSL), using the absolute installed paths described below.
+The invitation grants engine names. It cannot install programs or supply command lines.
+
+```sh
+./make-worker-kit.sh /signed/release 1.2.3 darwin-arm64 /profiles/worker.toml /new/kit
+```
+
+Use the actual version and a platform such as linux-amd64. Deliver this kit through
+your trusted software channel. Provide the token separately. Use a release containing
+`connect` and operator status. Upgrade older binaries with install.sh before setup.
+For separate ingress TLS roots use `blastbox-agent connect --ca-file /installed/ca.pem`.
+External supervisors can use `connect --prepare-only` then run the verified configuration.
+The desktop and CLI read the same private status snapshot.
+
+For optional expiry recovery with a shared ingress/node CA, follow
+[managed enrollment](../deploy/macos/managed-enrollment.md) to authorize the individual
+node on the CA host. Provision an SSH alias called blastbox-recovery with a pinned
+host key and a dedicated credential restricted to that node's enrollment command.
+Put just the node ID in recovery-node.txt in that worker's kit. This installs a
+five-minute launchd or systemd timer. Never give a worker general CA shell access.
+
+
 ## One-command enrolment: a join token
 
 On the CA host (it holds the CA key; grants are bound into the token, never added later):
