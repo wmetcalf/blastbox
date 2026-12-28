@@ -154,3 +154,19 @@ def test_resource_samples_are_optional_bounded_and_expire(tmp_path):
     assert monitor.as_json()["nodes"][0]["resources"] == metrics
     now += 100
     assert "resources" not in monitor.as_json()["nodes"][0]
+
+
+def test_engine_claim_and_guest_are_scoped(tmp_path):
+    from blastbox.host.node_liveness import LivenessConfig, LivenessMonitor
+    store = InMemoryLivenessStore()
+    store.record_heartbeat("linux", {"goos": "linux", "engines": [
+        {"name": "validator", "execution_os": "windows"}, {"name": "other"}]}, 100.0)
+    store.record_claim("linux", "validator", 101.0)
+    monitor = LivenessMonitor(liveness=store, job_store=InMemoryJobStore(), pki_dir=tmp_path,
+                              cfg=LivenessConfig(silent_after_s=90), clock=lambda: 102.0)
+    node = monitor.as_json()["nodes"][0]
+    assert node["host_os"] == "linux"
+    engines = {e["name"]: e for e in node["engines"]}
+    assert engines["validator"]["last_claim_at"] == 101.0
+    assert engines["validator"]["execution_os"] == "windows"
+    assert engines["other"]["last_claim_at"] is None

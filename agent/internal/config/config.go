@@ -61,6 +61,9 @@ func (c *Config) ModemEnabled() bool { return c.Sound.OnConnect == "modem" }
 
 // Engine is one engine this node can run.
 type Engine struct {
+	// ExecutionOS is the guest platform for a VM-backed adapter. Native engines
+	// default to the OS on which the agent runs.
+	ExecutionOS  string   `toml:"execution_os"`
 	Name         string   `toml:"name"`
 	Argv         []string `toml:"argv"`
 	Output       string   `toml:"output"` // "stdout-envelope" | "dir"
@@ -259,7 +262,37 @@ func (c *Config) ValidateProfile(goos string) error {
 	return nil
 }
 
+func (e *Engine) RuntimeOS(goos string) string {
+	if e.ExecutionOS != "" {
+		return e.ExecutionOS
+	}
+	return hostOS(goos)
+}
+
+func hostOS(goos string) string {
+	if goos == "darwin" {
+		return "macos"
+	}
+	return goos
+}
+
 func (e *Engine) validate(goos string) error {
+	platform := e.RuntimeOS(goos)
+	if e.ExecutionOS != "" && platform != "linux" && platform != "windows" && platform != "macos" {
+		return fmt.Errorf("invalid execution_os")
+	}
+	if platform == "macos" && goos != "darwin" {
+		return fmt.Errorf("macOS execution requires a native Mac")
+	}
+	if e.Name == "williamtells" && platform != "macos" {
+		return fmt.Errorf("williamtells requires a native Mac")
+	}
+	if e.Name == "authenticode" && platform != "windows" {
+		return fmt.Errorf("authenticode requires Windows execution")
+	}
+	if e.ExecutionOS != "" && platform != hostOS(goos) && len(e.SelftestArgv) == 0 {
+		return fmt.Errorf("guest execution requires selftest_argv")
+	}
 	if !engineNameRE.MatchString(e.Name) {
 		return fmt.Errorf("invalid name")
 	}

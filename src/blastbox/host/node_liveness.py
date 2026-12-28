@@ -644,7 +644,15 @@ class LivenessMonitor:
                 "agent_version": body.get("agent_version") or None,
                 **({"resources": body["resources"]} if lv and body.get("resources")
                    and _within(lv.last_heartbeat_at, v.now, v.cfg) else {}),
-                "engines": _engines_of(lv),
+                "host_os": body.get("goos"),
+                "engines": [
+                    {**e, "last_claim_at": max(
+                        (t for t in (lv.claims.get(e["name"]), lv.claims.get("")) if t is not None),
+                        default=None)}
+                    for e in _engines_of(lv)
+                    if lv and isinstance(e.get("name"), str)
+                    and (ident is None or e["name"] in ident.grants.engines)
+                ],
                 "cert_not_after": ident.not_after.timestamp() if ident else None,
             })
         return {"config": v.cfg.as_json(), "nodes": nodes,

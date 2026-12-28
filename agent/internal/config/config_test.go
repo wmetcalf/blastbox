@@ -43,7 +43,7 @@ claim = false
 
 func eng(extra string) string {
 	return `[[engine]]
-name = "williamtells"
+name = "fixture"
 argv = ["/opt/wt/bin/scan", "blastbox", "{input}"]
 output = "stdout-envelope"
 ` + extra
@@ -309,6 +309,22 @@ func TestPrivateIngressInterface(t *testing.T) {
 		}
 	}
 	if _, err := load(write(t, f, body), "linux"); err == nil || !strings.Contains(err.Error(), "ingress_interface") {
+		t.Fatal(err)
+	}
+}
+
+func TestExecutionOS(t *testing.T) {
+	e := Engine{Name: "williamtells", Argv: []string{"/test"}, Sandbox: "nsjail", Output: "stdout-envelope"}
+	if e.RuntimeOS("darwin") != "macos" || e.validate("linux") == nil {
+		t.Fatal("Mac only")
+	}
+	e.Name = "authenticode"
+	e.ExecutionOS = "windows"
+	if e.validate("linux") == nil {
+		t.Fatal("guest without selftest")
+	}
+	e.SelftestArgv = []string{"/test"}
+	if err := e.validate("linux"); err != nil {
 		t.Fatal(err)
 	}
 }

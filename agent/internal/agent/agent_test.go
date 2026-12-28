@@ -97,7 +97,7 @@ func TestShadowNeverClaims(t *testing.T) {
 		t.Fatal("claimed in shadow mode")
 	}
 	hb := e.in.hbs[0]
-	if len(hb.Engines) != 1 || !hb.Engines[0].SelftestOK || hb.Engines[0].SelftestAt == "" || hb.CertNotAfter == "" ||
+	if len(hb.Engines) != 1 || hb.Engines[0].ExecutionOS == "" || !hb.Engines[0].SelftestOK || hb.Engines[0].SelftestAt == "" || hb.CertNotAfter == "" ||
 		hb.StartedAt == "" || hb.AgentVersion != "1.0.0" || len(hb.BinarySHA256) != 64 {
 		t.Fatalf("%+v", hb)
 	}
