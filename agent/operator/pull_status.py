@@ -13,19 +13,10 @@ def profiles(home):
             if (root / 'operator-status.json').is_file()]
 
 
-def serves_williamtells(path):
-    try:
-        status = read_status(path)
-        return status['pull_fresh'] and any(e['id'] == 'williamtells' for e in status['engines'])
-    except Exception:
-        # A failed read must never hide a working legacy endpoint.
-        return False
-
-
 def project(snapshot, now):
     if snapshot.get('schema') != 1:
         raise ValueError('Update the local operator to read this agent version')
-    stale = not -3 <= now - snapshot['at'] <= 12
+    stale = not -3 <= now - snapshot['at'] <= 8
     link = snapshot['connection']
     if link not in ('connected', 'connecting', 'stopped', 'reconnecting'):
         raise ValueError('Unknown connection state')

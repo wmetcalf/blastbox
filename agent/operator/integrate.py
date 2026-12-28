@@ -9,11 +9,9 @@ def integrate(package):
     for name, replacements in {
         'discovery.py': [
             ("    return [str(path) for path in profiles if path.is_file()] or [str(path) for path in profiles]",
-             """    from .pull_status import profiles as pull_profiles, serves_williamtells
+             """    from .pull_status import profiles as pull_profiles
     pull = pull_profiles(home)
     if pull:
-        if any(serves_williamtells(p) for p in pull):
-            profiles = [p for p in profiles if 'williamtells' not in p.parts]
         profiles = pull + profiles
         return [str(p) for p in profiles if p in pull or p.is_file()]
     return [str(path) for path in profiles if path.is_file()] or [str(path) for path in profiles]""")],
@@ -27,7 +25,18 @@ def integrate(package):
             from .pull_status import read_status
             return read_status(self.endpoint_path)
         connection = None''')],
+        'app.py': [
+            ('start_polling=not args.demo)', """start_polling=not args.demo)
+    window.discover_pull = not args.endpoint and not args.demo""")],
         'widgets.py': [
+            ('    def poll(self):', """    def poll(self):
+        if getattr(self, 'discover_pull', False):
+            from pathlib import Path
+            from .pull_status import profiles
+            for path in profiles(Path.home()):
+                if str(path) not in self.endpoints:
+                    self.endpoints.append(str(path))
+                    self.freshness[str(path)] = 'connecting'"""),
             ('        self.snapshots[endpoint] = data', '''        if endpoint.endswith('/operator-status.json') and endpoint not in self.snapshots and data.get('engines'):
             self.selected = (endpoint, data['engines'][0]['id'])
         self.snapshots[endpoint] = data'''),
