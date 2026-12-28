@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from itertools import product
 
 import pytest
 
@@ -79,7 +80,23 @@ def test_a_field_stays_within_its_bound():
 
 def test_two_entries_whose_names_become_equal_both_stay():
     fields = Record(fields={"\ud800": 1, "\\ud800": 2}).fields
-    assert fields == {"\\ud800'": 1, "\\ud800": 2}
+    assert fields == {"\\ud800'1": 1, "\\ud800": 2}
+
+
+def test_many_names_that_become_equal_stay_short():
+    """Longer and longer names for them would make megabytes of a few kilobytes."""
+    given = {"".join(c): n for n, c in enumerate(product(("\ud800", "\\ud800"), repeat=11))}
+    fields = Record(fields=given).fields
+    assert sorted(fields.values()) == list(range(2048))
+    assert max(map(len, fields)) <= 11 * 6 + 5
+
+
+def test_a_child_given_as_a_dict_keeps_its_own_bounds():
+    child = {"_type": "embedded_resource", "embedded_path": "\ud800" * 4096, "content_type": "x", "depth": 1,
+             "metadata": {"_type": "record", "fields": {"t": HALF}}}
+    root = EmbeddedResource(embedded_path="/", content_type="x", depth=0, children=[child])
+    assert root.children[0].embedded_path == "\ufffd" * 4096
+    assert root.children[0].metadata.fields == {"t": "a\\ud800b"}
 
 
 def test_ordinary_text_is_not_touched():
@@ -101,12 +118,13 @@ def test_a_host_writes_out_what_another_worker_sent():
     assert env.payload.metadata.fields == {"t": "a\\ud800b"}
 
 
-@pytest.mark.parametrize("message", ["x" * 5000, "bad name " + NAME])
+@pytest.mark.parametrize("message", ["x" * 5000, "bad name " + NAME, "\ud800" * 600_000])
 def test_an_engine_that_raises_any_text_still_leaves_a_result(tmp_path, message):
     def make(outdir):
         raise RuntimeError(message)
-    doc, *_ = _run(tmp_path, make)
+    doc, out, sha = _run(tmp_path, make)
     assert doc["status"] == "engine_error" and doc["warnings"][0]["code"] == "engine_error"
+    assert validate_worker_output(output_dir=out, input_sha256=sha, engine="t", limits=Limits())
 
 
 def test_a_result_that_cannot_be_serialized_is_an_engine_error(tmp_path):
@@ -120,10 +138,11 @@ def test_a_result_that_cannot_be_serialized_is_an_engine_error(tmp_path):
 
 
 def test_a_declared_file_whose_name_is_not_utf8_is_an_engine_error(tmp_path):
-    """Its written-out path names no file. The run says so; it does not vanish."""
+    """The run says so; it does not vanish, and no other file is sealed in its place."""
     def make(outdir):
         (outdir / NAME).write_bytes(b"x")
+        (outdir / "rechnung\\udcff.exe").write_bytes(b"another file")
         return DetonationResult(payload=Record(fields={}), detected=_det(),
                                 artifacts=[DeclaredArtifact(id="a", path=NAME, kind="raw")])
     doc, *_ = _run(tmp_path, make)
-    assert doc["status"] == "engine_error" and "missing" in doc["warnings"][0]["message"]
+    assert doc["status"] == "engine_error" and doc["artifacts"] == []

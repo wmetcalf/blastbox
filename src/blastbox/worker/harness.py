@@ -164,7 +164,7 @@ def _engine_error_envelope(
         detected=det,
         declared=[],
         warnings=[Warning(code="engine_error", message=scrubbed[:2000])],   # its bound
-        payload=Record(fields={"error": scrubbed}),
+        payload=Record(fields={"error": scrubbed[:100_000]}),       # within the host's size limit
         status="engine_error",
     )
 

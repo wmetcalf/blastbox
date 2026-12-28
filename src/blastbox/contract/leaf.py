@@ -34,12 +34,17 @@ def written_out(value: Any, limit: int | None = None) -> Any:
         return value if all(a is b for a, b in zip(value, items)) else type(value)(items)
     if isinstance(value, dict):
         fields: dict[Any, Any] = {}
+        used: dict[Any, int] = {}
         changed = False
         for k, v in value.items():
-            key, item = written_out(k), written_out(v)
-            changed |= key is not k or item is not v
+            name, item = written_out(k), written_out(v)
+            changed |= name is not k or item is not v
+            key = name
             while key is not k and (key in value or key in fields):
-                key += "'"                  # another entry has this name: both stay
+                # Another entry has this name: both stay. Counted, since hostile input can name
+                # thousands of entries that all become the same.
+                used[name] = used.get(name, 0) + 1
+                key = f"{name}'{used[name]}"
             fields[key] = item
         return fields if changed else value
     return value
@@ -51,6 +56,11 @@ def _max_length(model: type[BaseModel], name: str) -> int | None:
     return next((m.max_length for m in field.metadata if hasattr(m, "max_length")), None) if field else None
 
 
+def _holds_dict(value: Any) -> bool:
+    return isinstance(value, dict) or (
+        isinstance(value, (list, tuple)) and any(isinstance(v, dict) for v in value))
+
+
 class _WellFormed(BaseModel):
     """Text a contract model is given is written out before any bound looks at it: a bounded
     string refuses a lone surrogate outright."""
@@ -60,7 +70,10 @@ class _WellFormed(BaseModel):
     def _write_out(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        out = {k: written_out(v, _max_length(cls, k)) for k, v in data.items()}
+        # A dict of another field is a model still to be built: it does this itself, with the
+        # bounds of its own fields, which the longer text would break here.
+        out = {k: v if k != "fields" and _holds_dict(v) else written_out(v, _max_length(cls, k))
+               for k, v in data.items()}
         return out if any(out[k] is not v for k, v in data.items()) else data
 
 

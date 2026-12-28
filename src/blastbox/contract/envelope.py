@@ -10,12 +10,15 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .leaf import Detection, Warning, _WellFormed
+from .leaf import Detection, Warning
 from .nodes import ChildNode, _Node, _REBUILD_CALLBACKS, parse_node, write_out_tree
 
 
-class DeclaredArtifact(_WellFormed):
-    """What an engine declares; the SDK turns it into a sealed Artifact."""
+class DeclaredArtifact(BaseModel):
+    """What an engine declares; the SDK turns it into a sealed Artifact.
+
+    Its text is not written out (``leaf.written_out``): a path so changed can name another file.
+    A lone surrogate in ``path`` is refused, by its bound."""
     model_config = ConfigDict(frozen=True, extra="forbid")
     id: str = Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")
     path: str = Field(max_length=4096)   # outdir-relative
