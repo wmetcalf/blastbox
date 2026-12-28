@@ -46,6 +46,7 @@ type JobRunner interface {
 
 // Agent is one node agent. The exported fields are injection points; New fills the defaults.
 type Agent struct {
+	operator  operatorState
 	resources *wire.HostResources // immutable snapshot protected by mu
 	sampledAt time.Time
 	Cfg       *config.Config
@@ -399,6 +400,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer killJobs()
 	var bgWG, slotWG sync.WaitGroup
 	spawn := func(wg *sync.WaitGroup, f func()) { wg.Add(1); go func() { defer wg.Done(); f() }() }
+	spawn(&bgWG, func() { a.operatorLoop(bg) })
 	spawn(&bgWG, func() { a.heartbeatLoop(bg) })
 	spawn(&bgWG, func() { a.resourceLoop(bg) })
 	spawn(&bgWG, func() { a.reprobeLoop(bg) })
@@ -501,6 +503,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		sent := a.Now()
 		resp, err := a.client().Heartbeat(ctx, a.buildHeartbeat())
+		a.operator.heartbeat(err == nil, interval)
 		wait := interval
 		if err != nil {
 			if ctx.Err() != nil {
@@ -723,6 +726,7 @@ func (a *Agent) slotLoop(ctx, jobsCtx context.Context, es *engState) {
 			continue
 		}
 		claim, err := a.client().Claim(ctx, es.eng.Name, nil)
+		a.operator.poll(es.eng.Name, err == nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -801,6 +805,7 @@ func (a *Agent) runClaim(ctx, jobsCtx context.Context, es *engState, c *wire.Cla
 	a.mu.Lock()
 	delete(a.inflight, c.JobID)
 	a.mu.Unlock()
+	a.operator.finished(es.eng.Name, c.JobID, res.Outcome)
 	a.Log.Info("job finished", "job", c.JobID, "engine", es.eng.Name, "outcome", res.Outcome)
 	if res.Unswept {
 		a.mu.Lock()

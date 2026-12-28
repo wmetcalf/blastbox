@@ -223,3 +223,18 @@ capacities only, with no paths, process lists or filenames.
 Sampling runs in the background. The first heartbeat can precede the first sample.
 Unavailable samples are omitted. The controller drops resource readings when a
 node goes silent. Only the operator view shows them. They do not affect scheduling.
+
+### Local operator status
+
+The pull service atomically publishes a private `operator-status.json` in its state directory every
+three seconds. It contains heartbeat and claim health, certificate expiry, resource samples, engine
+checks and up to 32 recent job IDs and outcomes from this process. The file has no credentials or
+job payloads. Treat observations older than twelve seconds as stale.
+
+To build the optional desktop adapter, copy the native BlastboxOperator source tree to a staging
+directory and run `python3 operator/integrate.py /path/to/staging/desktop/operator_app/blastbox_operator`
+from this agent directory. Then use that checkout's normal `build_app.py --output` workflow.
+It supports the November 2026 Qt layout and refuses unfamiliar source. The adapter reads the standard
+per-user state location or the macOS Application Support location. It adds no network listener.
+It reports status only and leaves service management to the installed supervisor.
+Run `python3 -m unittest discover -s operator` to test the projection.
