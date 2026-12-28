@@ -38,3 +38,22 @@ class PullStatusTests(unittest.TestCase):
             root.mkdir(parents=True)
             (root / 'agent.lock').touch()
             self.assertEqual(profiles(Path(home)), [])
+
+
+class MixedTrayTests(unittest.TestCase):
+    def test_partial_failure_keeps_fault_visible(self):
+        from pull_status import mixed_service_summary
+        pull = '/agent/operator-status.json'
+        ready = dict(name='William Tells', state='idle', connection='connected')
+        fault = dict(name='Second service', state='unavailable')
+        snapshots = {pull: {'engines': [ready]}, 'other': {'engines': [fault]}}
+        freshness = {pull: 'fresh', 'other': 'fresh'}
+        self.assertEqual(mixed_service_summary(snapshots, freshness),
+                         'William Tells online · Second service unavailable')
+        for state in ('draining', 'connecting', 'unavailable', 'paused'):
+            ready['state'] = state
+            self.assertIsNone(mixed_service_summary(snapshots, freshness))
+        ready['state'] = 'running'
+        self.assertIsNotNone(mixed_service_summary(snapshots, freshness))
+        for endpoint in freshness:
+            self.assertIsNone(mixed_service_summary(snapshots, {**freshness, endpoint: 'stale'}))
