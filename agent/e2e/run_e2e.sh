@@ -153,6 +153,11 @@ start_agent() {
 start_agent
 sleep 1
 kill -0 "$AGENT_PID" 2>/dev/null || fail "agent exited at start"
+for _ in $(seq 1 45); do
+  "$AGENT_BIN" status >/dev/null 2>&1 && break
+  sleep 1
+done
+"$AGENT_BIN" status || fail "service did not report a heartbeat and poll"
 
 head -c 4096 /dev/urandom >"$T/sample.bin"
 SAMPLE_SHA=$(sha256_of "$T/sample.bin")
