@@ -46,6 +46,7 @@ type JobRunner interface {
 
 // Agent is one node agent. The exported fields are injection points; New fills the defaults.
 type Agent struct {
+	operator  operatorState
 	resources *wire.HostResources // immutable snapshot protected by mu
 	sampledAt time.Time
 	Cfg       *config.Config
@@ -399,6 +400,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer killJobs()
 	var bgWG, slotWG sync.WaitGroup
 	spawn := func(wg *sync.WaitGroup, f func()) { wg.Add(1); go func() { defer wg.Done(); f() }() }
+	spawn(&bgWG, func() { a.operatorLoop(bg) })
 	spawn(&bgWG, func() { a.heartbeatLoop(bg) })
 	spawn(&bgWG, func() { a.resourceLoop(bg) })
 	spawn(&bgWG, func() { a.reprobeLoop(bg) })
@@ -416,6 +418,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	<-ctx.Done()
+	a.operator.draining.Store(true)
 	a.Log.Info("shutting down: no new claims; draining in-flight jobs")
 	a.drain(&slotWG, killJobs)
 	stopBG()
@@ -501,6 +504,9 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		sent := a.Now()
 		resp, err := a.client().Heartbeat(ctx, a.buildHeartbeat())
+		if err != nil {
+			a.operator.heartbeat(false, interval)
+		}
 		wait := interval
 		if err != nil {
 			if ctx.Err() != nil {
@@ -513,6 +519,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 		} else {
 			attempt = 0
 			interval = clampHeartbeat(resp.HeartbeatS)
+			a.operator.heartbeat(true, interval)
 			wait = interval
 			if resp.ServerTime > 0 {
 				skew := time.Duration(resp.ServerTime*1e9)*time.Nanosecond - time.Duration(sent.UnixNano())
@@ -723,6 +730,7 @@ func (a *Agent) slotLoop(ctx, jobsCtx context.Context, es *engState) {
 			continue
 		}
 		claim, err := a.client().Claim(ctx, es.eng.Name, nil)
+		a.operator.poll(es.eng.Name, err == nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -801,6 +809,9 @@ func (a *Agent) runClaim(ctx, jobsCtx context.Context, es *engState, c *wire.Cla
 	a.mu.Lock()
 	delete(a.inflight, c.JobID)
 	a.mu.Unlock()
+	if !res.Keep && !res.Unrecorded {
+		a.operator.finished(es.eng.Name, c.JobID, res.Outcome)
+	}
 	a.Log.Info("job finished", "job", c.JobID, "engine", es.eng.Name, "outcome", res.Outcome)
 	if res.Unswept {
 		a.mu.Lock()
