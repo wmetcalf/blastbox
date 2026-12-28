@@ -44,8 +44,12 @@ func RejoinExpired(ctx context.Context, cfg *config.Config, token string, w io.W
 	if err != nil {
 		return err
 	}
+	// The issuer permits collection of an already-signed response using
+	// the original key after token expiry. Never create a key for that retry.
 	if err = t.Verify(ca, time.Now()); err != nil {
-		return err
+		if !errors.Is(err, ErrTokenExpired) || config.CheckKeyFile(cfg.KeyFile+".next") != nil {
+			return err
+		}
 	}
 	old, err := os.ReadFile(cfg.CertFile)
 	if err != nil {

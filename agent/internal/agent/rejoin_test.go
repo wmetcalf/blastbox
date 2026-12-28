@@ -36,8 +36,18 @@ func TestRejoinAfterExpiry(t *testing.T) {
 	if RejoinExpired(ctx, cfg, wrong, io.Discard) == nil {
 		t.Fatal("different node accepted")
 	}
-	fresh := mintJoin(t, ca, func(m map[string]any) { m["url"] = in.srv.URL })
-	if err := RejoinExpired(ctx, cfg, fresh, io.Discard); err != nil {
+	expiredInvite := mintJoin(t, ca, func(m map[string]any) {
+		m["url"] = in.srv.URL
+		m["iat"] = time.Now().Unix() - 4000
+		m["exp"] = time.Now().Unix() - 400
+	})
+	if RejoinExpired(ctx, cfg, expiredInvite, io.Discard) != ErrTokenExpired {
+		t.Fatal("expired token accepted without a pending key")
+	}
+	if _, err := ensureNextKey(cfg.KeyFile + ".next"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RejoinExpired(ctx, cfg, expiredInvite, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if keyMatches(cfg.KeyFile, &old.PublicKey) {

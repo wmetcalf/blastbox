@@ -7,6 +7,7 @@ param(
     [string]$Action = 'connect'
 )
 $ErrorActionPreference = 'Stop'
+$Action = $Action.ToLowerInvariant()
 $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 if (!(Test-Path $wsl)) { throw 'Install the managed WSL 2 worker distribution first.' }
 $base = @('--distribution', $Distribution, '--exec')
