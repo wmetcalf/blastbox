@@ -1298,3 +1298,8 @@ capacity. No dispatcher port or additional credentials are required.
 Set BLASTBOX_NODE_HEARTBEAT_S consistently on both ingress services.
 Busy node evidence lasts 1.5 heartbeat intervals (at least 45 seconds).
 Poll and completion freshness stay at 45 seconds.
+
+The dispatcher view sets `config.shared_claim_loop` to true. This means
+all capabilities **within each node** use that node's one claim loop, so
+a dispatch lock or completion covers that entire node. Give independent
+loops separate worker IDs. Shared SQL peers serve only one engine.

@@ -202,7 +202,8 @@ def snapshot(workers, shared_store=None):
     if not online and any(max(n["last_claim_at"], n["last_heartbeat_at"]) > now for n in nodes):
         online = None
     return {"generated_at": now, "alerts": [], "nodes": nodes,
-            "config": {"claim_contact": True, "worker_online": online, "busy_window_s": busy_window}}
+            "config": {"claim_contact": True, "shared_claim_loop": True,
+                       "worker_online": online, "busy_window_s": busy_window}}
 
 
 CONFIG = Path("/etc/blastbox/dispatchers.json")

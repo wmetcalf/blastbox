@@ -283,3 +283,14 @@ def test_bootstrap_retries_when_db_recovers(tmp_path, monkeypatch):
     with patch.object(store, "connection", side_effect=OSError("busy")):
         register_dispatchers(app, store, authenticated=True)
     assert TestClient(app).get("/v1/fleet/liveness").status_code == 200
+
+
+def test_multiple_capabilities_share_one_dispatch_loop(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "ROOT", tmp_path)
+    (tmp_path / "worker").mkdir()
+    (tmp_path / "worker/poll").touch()
+    view = live.snapshot({"worker": ["email-convert", "ics-ics-baby"]})
+    assert view["config"]["shared_claim_loop"] is True
+    node, = view["nodes"]
+    assert len(node["engines"]) == 2
+    assert all(cap["last_claim_at"] == node["last_claim_at"] for cap in node["engines"])
