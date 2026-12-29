@@ -1602,6 +1602,9 @@ def build_app(
         if extension.static_ui is not None:
             _mount_static_ui(app, extension.static_ui)
 
+    from blastbox.host.dispatcher_liveness import dispatcher_route
+    install_dispatchers = dispatcher_route(_job_store, authenticated=bool(_api_key))
+
     # LAST, because registration PERSISTS. Proving the API and its dispatchers write to the same
     # blob target is the point of this call -- but build_app still fails closed after this point on
     # an empty required engine allowlist and on malformed scratch/maintenance intervals, and an
@@ -1635,6 +1638,8 @@ def build_app(
     if _monitor is not None:
         from blastbox.host.node_liveness import LivenessCollector
         _host_registry.register(LivenessCollector(_monitor))
+    elif install_dispatchers:
+        install_dispatchers(app)
 
     return app
 
