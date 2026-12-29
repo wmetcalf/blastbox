@@ -100,6 +100,11 @@ def snapshot(workers, shared_store=None):
             return 0
         return now if now < stamp <= now + 1 else stamp
 
+    def newest(*times):
+        # A clock anomaly on one channel cannot cancel fresh independent proof.
+        valid = [t for t in times if 0 < t <= now and now - t <= 45]
+        return max(valid or times)
+
     def add(node, engines, stamp, active=False, heartbeat=None, completed=0):
         # Keep clock anomalies visible to worker_states as unknown.
         stamp = normalize(stamp)
@@ -151,10 +156,10 @@ def snapshot(workers, shared_store=None):
                 if node in workers:
                     # One stable identity can have both local and shared contact.
                     local = next(n for n in nodes if n["node_id"] == node)
-                    stamp = max(stamp, local["last_claim_at"])
+                    stamp = newest(stamp, local["last_claim_at"])
                     local["last_claim_at"] = stamp
-                    local["last_heartbeat_at"] = max(local["last_heartbeat_at"], stamp,
-                                                     heartbeat if active else 0)
+                    local["last_heartbeat_at"] = newest(
+                        local["last_heartbeat_at"], stamp, heartbeat if active else 0)
                     local["dispatch_active"] |= active
                     for cap in local["engines"]:
                         if cap["name"] == engine:
@@ -174,7 +179,7 @@ def snapshot(workers, shared_store=None):
 CONFIG = Path("/etc/blastbox/dispatchers.json")
 
 
-def register_dispatchers(app, store, *, authenticated):
+def dispatcher_route(store, *, authenticated):
     """Opt in on submission servers without a node PKI. Trust only operator config."""
     import re
 
@@ -186,17 +191,27 @@ def register_dispatchers(app, store, *, authenticated):
         raise ValueError("dispatcher telemetry requires an API key")
 
     def valid(value):
-        return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", value)
+        return isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", value)
 
     workers = config["workers"]
     if not isinstance(workers, dict) or not workers or not all(
             valid(worker) and isinstance(names, list) and names and all(map(valid, names))
+            and len(set(names)) == len(names)
             for worker, names in workers.items()):
         raise ValueError("invalid dispatcher map")
     shared = config.get("shared")
     if shared is not None and (not valid(shared) or any(names != [shared] for names in workers.values())):
         raise ValueError("shared queue requires one engine")
 
-    @app.get("/v1/fleet/liveness", tags=["fleet"])
-    def dispatcher_liveness():
-        return snapshot(workers, (shared, store) if shared else None)
+    if shared:
+        from blastbox.host.node_liveness import SqlLivenessStore
+        if not hasattr(store, "connection"):
+            raise ValueError("shared queue requires a SQL job store")
+        SqlLivenessStore(store)  # initialize before the first node ingress poll
+
+    def install(app):
+        @app.get("/v1/fleet/liveness", tags=["fleet"])
+        def dispatcher_liveness():
+            return snapshot(workers, (shared, store) if shared else None)
+
+    return install

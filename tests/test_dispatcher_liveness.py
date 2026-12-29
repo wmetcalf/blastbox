@@ -6,6 +6,12 @@ from unittest.mock import patch
 from blastbox.host import dispatcher_liveness as live
 
 
+def register_dispatchers(app, store, *, authenticated):
+    install = live.dispatcher_route(store, authenticated=authenticated)
+    if install:
+        install(app)
+
+
 class ClaimTests(unittest.TestCase):
     def test_contact_requires_a_successful_read_and_expires(self):
         with tempfile.TemporaryDirectory() as d:
@@ -166,16 +172,16 @@ def test_dispatcher_route(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "CONFIG", config)
     monkeypatch.setattr(live, "ROOT", tmp_path)
     app = FastAPI()
-    live.register_dispatchers(app, None, authenticated=False)
+    register_dispatchers(app, None, authenticated=False)
     client = TestClient(app)
     assert client.get("/v1/fleet/liveness").status_code == 404
     config.write_text('{"workers":{"../bad":["test"]}}')
     with pytest.raises(ValueError):
-        live.register_dispatchers(app, None, authenticated=True)
+        register_dispatchers(app, None, authenticated=True)
     config.write_text('{"workers":{"worker":["test"]}}')
     with pytest.raises(ValueError):
-        live.register_dispatchers(app, None, authenticated=False)
-    live.register_dispatchers(app, None, authenticated=True)
+        register_dispatchers(app, None, authenticated=False)
+    register_dispatchers(app, None, authenticated=True)
     assert client.get("/v1/fleet/liveness").json()["config"]["worker_online"] is False
     (tmp_path / "worker").mkdir()
     (tmp_path / "worker/poll").touch()
@@ -197,3 +203,38 @@ def test_submission_auth_covers_contact(tmp_path, monkeypatch):
     path = "/v1/fleet/liveness"
     assert client.get(path).status_code == 401
     assert client.get(path, headers={"Authorization": "Bearer secret"}).json()["nodes"][0]["node_id"] == "worker"
+
+
+def test_shared_queue_first_boot(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from blastbox.host.jobs.sql_store import SqlJobStore
+    import pytest
+
+    config = tmp_path / "dispatchers.json"
+    monkeypatch.setattr(live, "CONFIG", config)
+    monkeypatch.setattr(live, "ROOT", tmp_path)
+    store = SqlJobStore(f"sqlite:///{tmp_path}/db")
+    for bad in ('{"Worker":["test"]}', '{"worker":["test","test"]}'):
+        config.write_text('{"workers":' + bad + '}')
+        with pytest.raises(ValueError):
+            register_dispatchers(FastAPI(), store, authenticated=True)
+    config.write_text('{"workers":{"worker":["test"]},"shared":"test"}')
+    app = FastAPI()
+    register_dispatchers(app, store, authenticated=True)
+    client = TestClient(app)
+    assert client.get("/v1/fleet/liveness").json()["config"]["worker_online"] is False
+
+
+def test_future_shared_poll_does_not_hide_fresh_local_poll(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    monkeypatch.setattr(live, "ROOT", tmp_path)
+    (tmp_path / "worker").mkdir()
+    poll = tmp_path / "worker/poll"
+    poll.touch()
+    store = MagicMock()
+    db = store.connection.return_value.__enter__.return_value
+    db.execute.return_value = [("worker", poll.stat().st_mtime + 500, None, None)]
+    view = live.snapshot({"worker": ["test"]}, ("test", store))
+    assert view["config"]["worker_online"] is True
+    assert view["nodes"][0]["last_claim_at"] == poll.stat().st_mtime

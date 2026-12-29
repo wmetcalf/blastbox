@@ -1287,7 +1287,7 @@ the API at `/run/loadout-claims/WORKER_ID` (read only). Both processes need
 access under their service UID. Use a local filesystem with flock support.
 Mount `/etc/blastbox/dispatchers.json` read only on the API, for example
 `{"workers":{"worker-1":["clippyshot"]}}`. Require an API key. The existing
-bearer middleware protects GET /v1/fleet/liveness. The node PKI endpoint
+bearer middleware protects GET /v1/fleet/liveness. Configuration is validated at startup. The node PKI endpoint
 takes precedence if enabled.
 
 Only on single-engine SQL queues also polled by a separate node ingress
