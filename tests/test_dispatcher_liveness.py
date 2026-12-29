@@ -262,6 +262,10 @@ def test_long_heartbeat_interval(monkeypatch):
     db = store.connection.return_value.__enter__.return_value
     db.execute.return_value = [("n", 1, 100, '{"engines":[{"name":"test","busy":1,"selftest_ok":true}]}')]
     with patch.object(live.time, "time", return_value=160):
+        db.execute.return_value = [("n", 260, 100, db.execute.return_value[0][-1])]
+        view = live.snapshot({}, ("test", store))
+        assert view["nodes"][0]["last_heartbeat_at"] == 100
+        assert view["nodes"][0]["last_claim_at"] == 0
         assert live.snapshot({}, ("test", store))["config"]["worker_online"] is True
 
 

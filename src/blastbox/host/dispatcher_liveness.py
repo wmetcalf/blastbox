@@ -109,10 +109,19 @@ def snapshot(workers, shared_store=None):
         valid = [t for t in times if 0 < t <= now and now - t <= 45]
         return max(valid or times)
 
+    def evidence(stamp, completed, busy_at):
+        # Only a busy heartbeat has an extended lifetime. Ordinary polls and
+        # completion timestamps cannot borrow it, even during a clock step.
+        recent = newest(stamp, completed)
+        if 0 < busy_at <= now and now - busy_at <= busy_window:
+            return max(busy_at, recent if recent <= now else 0)
+        return newest(recent, busy_at)
+
     def add(node, engines, stamp, active=False, heartbeat=None, completed=0):
         # Keep clock anomalies visible to worker_states as unknown.
         stamp = normalize(stamp)
-        nodes.append({"node_id": node, "last_heartbeat_at": newest(heartbeat or now, stamp, completed) if active else newest(stamp, completed),
+        busy_at = (heartbeat or now) if active else 0
+        nodes.append({"node_id": node, "last_heartbeat_at": evidence(stamp, completed, busy_at),
                       "dispatch_active": active, "last_claim_at": stamp, "last_completed_at": completed,
                       "engines": [{"name": e, "last_claim_at": stamp} for e in engines]})
 
@@ -166,9 +175,10 @@ def snapshot(workers, shared_store=None):
                     local = next(n for n in nodes if n["node_id"] == node)
                     stamp = newest(stamp, local["last_claim_at"])
                     local["last_claim_at"] = stamp
-                    local["last_heartbeat_at"] = newest(
-                        local["last_heartbeat_at"], stamp, heartbeat if active else 0)
-                    local["dispatch_active"] |= active
+                    if not local["dispatch_active"]:
+                        local["last_heartbeat_at"] = evidence(
+                            stamp, local["last_completed_at"], heartbeat if active else 0)
+                        local["dispatch_active"] = active
                     for cap in local["engines"]:
                         if cap["name"] == engine:
                             cap["last_claim_at"] = stamp
@@ -177,6 +187,15 @@ def snapshot(workers, shared_store=None):
                         local["engines"].append({"name": engine, "last_claim_at": stamp})
                 else:
                     add(node, [engine], stamp, active, heartbeat)
+    for node_info in nodes:
+        # No trustworthy claim age, but an independent completion or active
+        # dispatch still proves availability. Leave isolated anomalies unknown.
+        hb = node_info["last_heartbeat_at"]
+        window = busy_window if node_info["dispatch_active"] else 45
+        if node_info["last_claim_at"] > now and 0 < hb <= now and now - hb <= window:
+            node_info["last_claim_at"] = 0
+            for cap in node_info["engines"]:
+                cap["last_claim_at"] = 0
     online = any(0 < n["last_heartbeat_at"] <= now and
                  now - n["last_heartbeat_at"] <= (busy_window if n["dispatch_active"] else 45)
                  for n in nodes)
