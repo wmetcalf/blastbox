@@ -1295,3 +1295,6 @@ sharing the same database, set `"shared":"clippyshot"` alongside workers.
 An empty poll counts as contact for 45 seconds. A lock covers long-running
 dispatch until completion or process exit. Contact does not imply idle
 capacity. No dispatcher port or additional credentials are required.
+Set BLASTBOX_NODE_HEARTBEAT_S consistently on both ingress services.
+Busy node evidence lasts 1.5 heartbeat intervals (at least 45 seconds).
+Poll and completion freshness stay at 45 seconds.

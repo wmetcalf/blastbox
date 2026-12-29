@@ -94,6 +94,10 @@ def snapshot(workers, shared_store=None):
     """workers maps a stable id to the engine names its claim loop serves."""
     now = time.time()
     nodes = []
+    busy_window = 45.0
+    if shared_store is not None:
+        from blastbox.host.node_liveness import heartbeat_interval_s
+        busy_window = max(45.0, 1.5 * heartbeat_interval_s())
 
     def normalize(stamp):
         if not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or stamp <= 0:
@@ -108,7 +112,7 @@ def snapshot(workers, shared_store=None):
     def add(node, engines, stamp, active=False, heartbeat=None, completed=0):
         # Keep clock anomalies visible to worker_states as unknown.
         stamp = normalize(stamp)
-        nodes.append({"node_id": node, "last_heartbeat_at": (heartbeat or now) if active else max(stamp, completed),
+        nodes.append({"node_id": node, "last_heartbeat_at": newest(heartbeat or now, stamp, completed) if active else newest(stamp, completed),
                       "dispatch_active": active, "last_claim_at": stamp, "last_completed_at": completed,
                       "engines": [{"name": e, "last_claim_at": stamp} for e in engines]})
 
@@ -131,10 +135,12 @@ def snapshot(workers, shared_store=None):
         with store.connection() as conn:
             rows = conn.execute(
                 "SELECT c.node_id, c.at, n.last_heartbeat_at, n.body FROM ("
-                "SELECT node_id, max(at) AS at FROM node_liveness_claims "
+                "SELECT node_id, coalesce(max(CASE WHEN "
+                f"at BETWEEN {placeholder} AND {placeholder} THEN at END), max(at)) AS at "
+                "FROM node_liveness_claims "
                 f"WHERE engine IN ('', {placeholder}) GROUP BY node_id "
                 ") c LEFT JOIN node_liveness n ON n.node_id = c.node_id",
-                (engine,))
+                (now - 45, now + 1, engine))
 
             # A node can report while we wait for the connection.
             now = time.time()
@@ -142,13 +148,15 @@ def snapshot(workers, shared_store=None):
             def ranked():
                 for node, stamp, heartbeat, body in rows:
                     heartbeat = normalize(heartbeat)
-                    active = (heartbeat > 0 and 0 <= now - heartbeat <= 45
+                    active = (heartbeat > 0 and 0 <= now - heartbeat <= busy_window
                               and _busy_heartbeat(engine, body))
                     claim = normalize(stamp)
                     if heartbeat > now and _busy_heartbeat(engine, body) and now - claim > 45:
                         # Preserve a clock anomaly as unknown, not a stale veto.
                         active = True
-                    rank = max(claim if claim <= now else 0, heartbeat if active else 0)
+                    # Fresh contact sorts before clock anomalies, then stale peers.
+                    fresh = (0 < claim <= now and now - claim <= 45) or (active and heartbeat <= now)
+                    rank = (fresh, claim > now or (active and heartbeat > now), max(claim, heartbeat if active else 0))
                     yield (rank, node, claim, active, heartbeat)
 
             # Cap the response after considering busy heartbeats as well as polls.
@@ -169,11 +177,13 @@ def snapshot(workers, shared_store=None):
                         local["engines"].append({"name": engine, "last_claim_at": stamp})
                 else:
                     add(node, [engine], stamp, active, heartbeat)
-    online = any(0 <= now - n["last_heartbeat_at"] <= 45 for n in nodes)
+    online = any(0 < n["last_heartbeat_at"] <= now and
+                 now - n["last_heartbeat_at"] <= (busy_window if n["dispatch_active"] else 45)
+                 for n in nodes)
     if not online and any(max(n["last_claim_at"], n["last_heartbeat_at"]) > now for n in nodes):
         online = None
     return {"generated_at": now, "alerts": [], "nodes": nodes,
-            "config": {"claim_contact": True, "worker_online": online}}
+            "config": {"claim_contact": True, "worker_online": online, "busy_window_s": busy_window}}
 
 
 CONFIG = Path("/etc/blastbox/dispatchers.json")
@@ -203,15 +213,18 @@ def dispatcher_route(store, *, authenticated):
     if shared is not None and (not valid(shared) or any(names != [shared] for names in workers.values())):
         raise ValueError("shared queue requires one engine")
 
+    sql = None
     if shared:
         from blastbox.host.node_liveness import SqlLivenessStore
         if not hasattr(store, "connection"):
             raise ValueError("shared queue requires a SQL job store")
-        SqlLivenessStore(store)  # initialize before the first node ingress poll
+        sql = SqlLivenessStore(store)  # initialize before the first node ingress poll
 
     def install(app):
         @app.get("/v1/fleet/liveness", tags=["fleet"])
         def dispatcher_liveness():
+            if sql is not None:
+                sql._ensure()  # retry a transient first-boot DDL failure
             return snapshot(workers, (shared, store) if shared else None)
 
     return install

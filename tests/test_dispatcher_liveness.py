@@ -47,11 +47,14 @@ class ClaimTests(unittest.TestCase):
             db.executemany("INSERT INTO node_liveness_claims VALUES (?, '', 1)",
                            [(f"a{i}",) for i in range(256)])
             db.execute("INSERT INTO node_liveness_claims VALUES ('z', 'redtusk', 100)")
+            db.execute("INSERT INTO node_liveness_claims VALUES ('z', '', 1000)")
             store = SimpleNamespace(connection=lambda: db, param_style="?")
             with patch.object(live.time, "time", return_value=101):
                 view = live.snapshot({}, ("redtusk", store))
             self.assertTrue(view["config"]["worker_online"])
             self.assertEqual(view["nodes"][0]["node_id"], "z")
+            with patch.object(live.time, "time", return_value=98):
+                self.assertIsNone(live.snapshot({}, ("redtusk", store))["config"]["worker_online"])
             db.execute("UPDATE node_liveness_claims SET at=2 WHERE node_id != 'z'")
             db.execute("UPDATE node_liveness_claims SET at=1 WHERE node_id='z'")
             db.execute("INSERT INTO node_liveness VALUES ('z', 100, ?)",
@@ -238,3 +241,41 @@ def test_future_shared_poll_does_not_hide_fresh_local_poll(tmp_path, monkeypatch
     view = live.snapshot({"worker": ["test"]}, ("test", store))
     assert view["config"]["worker_online"] is True
     assert view["nodes"][0]["last_claim_at"] == poll.stat().st_mtime
+
+
+def test_future_completion_with_fresh_poll(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(live, "ROOT", tmp_path)
+    node = tmp_path / "worker"
+    node.mkdir()
+    (node / "poll").touch()
+    (node / "completed").touch()
+    future = live.time.time() + 600
+    os.utime(node / "completed", (future, future))
+    assert live.snapshot({"worker": ["test"]})["config"]["worker_online"] is True
+
+
+def test_long_heartbeat_interval(monkeypatch):
+    from unittest.mock import MagicMock
+    monkeypatch.setenv("BLASTBOX_NODE_HEARTBEAT_S", "60")
+    store = MagicMock()
+    db = store.connection.return_value.__enter__.return_value
+    db.execute.return_value = [("n", 1, 100, '{"engines":[{"name":"test","busy":1,"selftest_ok":true}]}')]
+    with patch.object(live.time, "time", return_value=160):
+        assert live.snapshot({}, ("test", store))["config"]["worker_online"] is True
+
+
+def test_bootstrap_retries_when_db_recovers(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from blastbox.host.jobs.sql_store import SqlJobStore
+
+    config = tmp_path / "dispatchers.json"
+    config.write_text('{"workers":{"worker":["test"]},"shared":"test"}')
+    monkeypatch.setattr(live, "CONFIG", config)
+    monkeypatch.setattr(live, "ROOT", tmp_path)
+    store = SqlJobStore(f"sqlite:///{tmp_path}/db")
+    app = FastAPI()
+    with patch.object(store, "connection", side_effect=OSError("busy")):
+        register_dispatchers(app, store, authenticated=True)
+    assert TestClient(app).get("/v1/fleet/liveness").status_code == 200
