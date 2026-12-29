@@ -1278,3 +1278,20 @@ no escape-only syscall and opens no network egress — run it in CI to catch a d
 that widens the surface. Feed a generated nono profile to `BLASTBOX_WORKER_NONO_PROFILE`
 (outer wrap) or the engine's inner-nono profile knob. Candidate seccomp allowlists are
 **reviewed artifacts**, not auto-shipped — the denylist stays the default.
+
+### Local pull dispatchers
+
+For a Linux queue with a separate submission API and no node PKI, mount a
+private directory per dispatcher at `/run/loadout-claims` (writable) and on
+the API at `/run/loadout-claims/WORKER_ID` (read only). Both processes need
+access under their service UID. Use a local filesystem with flock support.
+Mount `/etc/blastbox/dispatchers.json` read only on the API, for example
+`{"workers":{"worker-1":["clippyshot"]}}`. Require an API key. The existing
+bearer middleware protects GET /v1/fleet/liveness. The node PKI endpoint
+takes precedence if enabled.
+
+Only on single-engine SQL queues also polled by a separate node ingress
+sharing the same database, set `"shared":"clippyshot"` alongside workers.
+An empty poll counts as contact for 45 seconds. A lock covers long-running
+dispatch until completion or process exit. Contact does not imply idle
+capacity. No dispatcher port or additional credentials are required.

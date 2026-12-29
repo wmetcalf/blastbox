@@ -171,11 +171,15 @@ def _setup_job_dirs(job_root: Path, job: Job, *, input_content: bytes = b"malwar
 # ---------------------------------------------------------------------------
 
 
-def test_dispatch_once_empty_store(tmp_path):
+def test_dispatch_once_empty_store(tmp_path, monkeypatch):
     """dispatch_once returns False when no jobs are queued."""
+    from blastbox.host import dispatcher_liveness as live
+    monkeypatch.setattr(live, "ROOT", tmp_path)
+    monkeypatch.setattr(live, "_last", -100)
     store = InMemoryJobStore()
     dispatcher = _make_dispatcher(store, job_root=tmp_path)
     assert dispatcher.dispatch_once() is False
+    assert (tmp_path / "poll").exists()
 
 
 # ---------------------------------------------------------------------------

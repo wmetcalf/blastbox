@@ -1635,6 +1635,9 @@ def build_app(
     if _monitor is not None:
         from blastbox.host.node_liveness import LivenessCollector
         _host_registry.register(LivenessCollector(_monitor))
+    else:
+        from blastbox.host.dispatcher_liveness import register_dispatchers
+        register_dispatchers(app, _job_store, authenticated=bool(_api_key))
 
     return app
 
