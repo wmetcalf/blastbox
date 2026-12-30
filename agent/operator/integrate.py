@@ -30,10 +30,16 @@ def integrate(package):
             ('start_polling=not args.demo)', """start_polling=not args.demo)
     window.discover_pull = not args.endpoint and not args.demo""")],
         'widgets.py': [
+            ("{count} node {connection}", "{count} engine link {connection}"),
+            ("        self.host_label.setText(f", '''        from .pull_status import host_summary
+        summary = None if self.demo else host_summary(self.snapshots, self.freshness)
+        self.host_label.setText(summary or f'''),
+            (" services live'))", " status reports current'))"),
             ("    if counts['unavailable']:", """    from .pull_status import mixed_service_summary
     mixed = mixed_service_summary(snapshots, freshness)
     if mixed:
-        return WARNING, mixed + ' · ' + summary
+        from .pull_status import host_summary
+        return WARNING, host_summary(snapshots, freshness) + ' · ' + mixed
     if counts['unavailable']:"""),
             ('    def poll(self):', """    def poll(self):
         if getattr(self, 'discover_pull', False):

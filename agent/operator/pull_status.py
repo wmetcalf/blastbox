@@ -98,3 +98,29 @@ def mixed_service_summary(snapshots, freshness):
     if active and down:
         return f"{active[0]} online · {down[0]} unavailable"
     return None
+
+
+def host_summary(snapshots, freshness):
+    """Distinguish outbound worker health from local status delivery."""
+    if not any(str(p).endswith('/operator-status.json') for p in freshness):
+        return None
+    ready = total = unknown = 0
+    online = False
+    for path, quality in freshness.items():
+        engines = snapshots.get(path, {}).get('engines') or []
+        if quality != 'fresh' or not engines:
+            unknown += 1
+            continue
+        for engine in engines:
+            total += 1
+            if (engine.get('connection') == 'connected'
+                    and engine.get('state') in ('idle', 'running')):
+                ready += 1
+                if str(path).endswith('/operator-status.json'):
+                    online = True
+    status = 'Host online' if online else 'Pull readiness unconfirmed'
+    if total:
+        status += f' · {ready}/{total} engines active'
+    if unknown:
+        status += f' · {unknown} service' + ('s' if unknown != 1 else '') + ' unconfirmed'
+    return status

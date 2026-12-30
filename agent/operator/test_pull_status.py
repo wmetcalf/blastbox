@@ -57,3 +57,19 @@ class MixedTrayTests(unittest.TestCase):
         self.assertIsNotNone(mixed_service_summary(snapshots, freshness))
         for endpoint in freshness:
             self.assertIsNone(mixed_service_summary(snapshots, {**freshness, endpoint: 'stale'}))
+
+
+class HostSummaryTests(unittest.TestCase):
+    def test_local_status_is_not_a_heartbeat(self):
+        from pull_status import host_summary
+        p = '/agent/operator-status.json'
+        data = {p: {'engines': [dict(state='idle', connection='connected')]},
+                'other': {'engines': [dict(state='unavailable', connection='disconnected')]}}
+        fresh = dict.fromkeys(data, 'fresh')
+        self.assertEqual(host_summary(data, fresh), 'Host online · 1/2 engines active')
+        for quality in ('stale', 'connecting', 'disconnected'):
+            self.assertNotIn('online', host_summary(data, {**fresh, p: quality}))
+            self.assertIn('unconfirmed', host_summary(data, {**fresh, 'other': quality}))
+        data[p]['engines'][0]['connection'] = 'reconnecting'
+        self.assertNotIn('online', host_summary(data, fresh))
+        self.assertIsNone(host_summary(data, {'other': 'fresh'}))
