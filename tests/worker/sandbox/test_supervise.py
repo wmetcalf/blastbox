@@ -43,6 +43,13 @@ def left(tmp_path):
         os.kill(pid, signal.SIGKILL)
 
 
+def _until_started(left, running) -> None:
+    deadline = time.monotonic() + 10
+    while not left():
+        assert running() and time.monotonic() < deadline, "the command never said its pid"
+        time.sleep(0.01)
+
+
 def _run(left, script: str, timeout_s: int = 20):
     return ContainerSandbox().run(SandboxRequest(
         argv=["/bin/sh", "-c", script], env={"PIDS": left.path},
@@ -94,8 +101,7 @@ def test_one_run_does_not_end_the_children_of_another(left):
     slow = threading.Thread(target=lambda: first.update(
         r=_run(left, "echo $$ >> $PIDS; sleep 1.5; echo done")))
     slow.start()
-    while not left():
-        time.sleep(0.01)
+    _until_started(left, slow.is_alive)
     assert ContainerSandbox().run(SandboxRequest(argv=["/bin/true"])).exit_code == 0
     slow.join()
     assert first["r"].stdout == b"done\n" and first["r"].exit_code == 0
@@ -150,6 +156,10 @@ def test_a_survivor_that_holds_the_pipes_does_not_cost_the_output(left):
         ["/bin/sh", "-c", "echo found; " + _OWN_SESSION.format(io="") + "sleep 300"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         env={"PATH": os.environ["PATH"], "PIDS": left.path})
-    while not left():
-        time.sleep(0.01)
-    assert supervise.kill_and_drain(proc, timeout_s=0.3) == (b"found\n", b"")
+    try:
+        _until_started(left, lambda: proc.poll() is None)
+        assert supervise.kill_and_drain(proc, timeout_s=0.3) == (b"found\n", b"")
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(5)
