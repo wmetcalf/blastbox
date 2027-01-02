@@ -30,7 +30,11 @@ def write_out_tree(node: Any, *, max_depth: int) -> None:
         if isinstance(v, BaseModel):        # also one an engine nests in its own node
             for name in type(v).model_fields:
                 old = getattr(v, name)
-                new = written_out(old, _max_length(type(v), name))
+                try:
+                    new = written_out(old, _max_length(type(v), name))
+                except RecursionError:
+                    raise ValueError(
+                        f"payload nesting exceeds maximum depth of {max_depth}") from None
                 if new is not old:
                     v.__dict__[name] = new      # a frozen model too
                 stack.append((new, depth + 1))
