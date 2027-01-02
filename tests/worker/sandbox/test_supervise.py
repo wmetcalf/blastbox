@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -100,13 +101,47 @@ def test_one_run_does_not_end_the_children_of_another(left):
     assert first["r"].stdout == b"done\n" and first["r"].exit_code == 0
 
 
-def test_without_a_subreaper_the_command_still_runs_and_times_out(monkeypatch):
+def test_a_helper_still_writing_when_the_command_exits_is_heard(left):
+    result = _run(left, "(sleep 0.2; echo evidence) & exit 0")
+    assert (result.exit_code, result.killed, result.stdout) == (0, False, b"evidence\n")
+
+
+def test_the_supervisor_of_a_crashed_command_dumps_no_core():
+    """It is a copy of the worker, so its core would hold the worker's memory."""
+    def _no_core() -> None:         # as the backends' own limits do, for the command alone
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+    before = resource.getrlimit(resource.RLIMIT_CORE)
+    if before[1] == 0:
+        pytest.skip("core dumps are off here")
+    resource.setrlimit(resource.RLIMIT_CORE, (before[1], before[1]))
+    try:
+        proc = subprocess.Popen(["/bin/sh", "-c", "kill -SEGV $$"], start_new_session=True,
+                                preexec_fn=supervise.supervised(_no_core))
+    finally:
+        resource.setrlimit(resource.RLIMIT_CORE, before)
+    _pid, status = os.waitpid(proc.pid, 0)
+    proc.returncode = 0
+    assert os.WTERMSIG(status) == signal.SIGSEGV and not os.WCOREDUMP(status)
+
+
+_SAME_GROUP = "sh -c 'echo $$ >> $PIDS; exec sleep 300' >/dev/null 2>&1 & "
+
+
+@pytest.mark.parametrize("trap", ["", "trap '' TERM; "])
+def test_without_a_subreaper_a_timeout_still_ends_the_group(left, monkeypatch, caplog, trap):
     monkeypatch.setattr(supervise, "_prctl", None)
-    monkeypatch.setattr(supervise, "_STOP_WITHIN_S", 0.3)
-    result = ContainerSandbox().run(SandboxRequest(
-        argv=["/bin/sh", "-c", "trap '' TERM; echo found; while :; do sleep 0.05; done"],
-        limits=replace(Limits(), timeout_s=1)))
+    result = _run(left, trap + "echo found; " + _SAME_GROUP + "while :; do sleep 0.05; done", 1)
     assert result.killed and result.stdout == b"found\n"
+    assert os.path.getsize(left.path) and left() == []
+    assert "sandbox.unsupervised" in caplog.text
+
+
+def test_a_command_that_stops_its_supervisor_still_loses_its_group(left, monkeypatch):
+    monkeypatch.setattr(supervise, "_STOP_WITHIN_S", 0.3)
+    result = _run(left, "echo found; " + _SAME_GROUP + "kill -STOP $PPID; sleep 300", 1)
+    assert result.killed and result.stdout == b"found\n"
+    assert os.path.getsize(left.path) and left() == []
 
 
 def test_a_survivor_that_holds_the_pipes_does_not_cost_the_output(left):
