@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from blastbox.worker.sandbox.supervise import end_supervised, supervised
+from blastbox.worker.sandbox.supervise import can_supervise, end_supervised, supervised
 
 MAX_STDOUT = 4 * 1024 * 1024
 MAX_MEMBERS = 256
@@ -131,10 +131,13 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _end(proc: subprocess.Popen[bytes]) -> None:
-    """End the command and all it started, in other sessions too."""
-    if proc.poll() is None:
-        end_supervised(proc)
-    _kill_group(proc)
+    """End the command and all it started, in other sessions too. One caller at a time."""
+    if proc.poll() is None and end_supervised(proc):
+        return
+    # Once it is reaped, its number may be another group's. Only without a supervisor can it have
+    # left anybody behind.
+    if proc.poll() is None or not can_supervise():
+        _kill_group(proc)
 
 
 def bounded_run(
@@ -162,6 +165,7 @@ def bounded_run(
     )
     buf = bytearray()
     capped = threading.Event()
+    ending = threading.Lock()
 
     def reader() -> None:
         assert proc.stdout is not None
@@ -173,7 +177,8 @@ def bounded_run(
             if len(chunk) > room:
                 buf.extend(chunk[:room])
                 capped.set()
-                _end(proc)
+                with ending:
+                    _end(proc)
                 return
             buf.extend(chunk)
 
@@ -187,7 +192,8 @@ def bounded_run(
         timed_out = True
     finally:
         # Reap stragglers (JVM children) whatever happened.
-        _end(proc)
+        with ending:
+            _end(proc)
         proc.wait()
         if keep:
             t.join(timeout=5)

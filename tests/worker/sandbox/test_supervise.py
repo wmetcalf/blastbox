@@ -80,7 +80,7 @@ def test_a_normal_exit_ends_what_the_command_left_running(left):
 
 def test_what_still_holds_the_output_is_waited_for_until_the_timeout(left):
     """It may still have evidence to write. At the timeout it ends like the command itself."""
-    result = _run(left, "echo found; " + _OWN_SESSION.format(io="") + "exit 7", 1)
+    result = _run(left, "echo found; " + _OWN_SESSION.format(io="") + "exit 7", 2)
     assert (result.killed, result.exit_code, result.stdout) == (True, -signal.SIGKILL, b"found\n")
     assert os.path.getsize(left.path) and left() == []
 
@@ -96,6 +96,33 @@ def test_late_output_is_heard(left, late):
 def test_a_command_that_exits_just_in_time_is_not_reported_killed(left):
     result = _run(left, _OWN_SESSION.format(io=">/dev/null 2>&1") + "sleep 1.5; echo done", 2)
     assert (result.exit_code, result.killed, result.stdout) == (0, False, b"done\n")
+    assert left() == []
+
+
+def test_orphans_are_reaped_while_the_output_is_held(left):
+    """Unreaped they use up the container's process limit."""
+    result = _run(left, "P=$PPID; (sleep 0.3; for i in 1 2 3 4 5 6 7 8 9; do (/bin/true &); done; sleep 0.5; "
+                        "cat /proc/[0-9]*/stat 2>/dev/null | grep -c \") Z $P \") & sleep 0.1")
+    assert result.stdout == b"0\n"
+
+
+def test_the_command_ends_when_the_worker_dies(left):
+    """The supervisor reads nothing, but its read end keeps a writer from failing."""
+    worker = subprocess.Popen([sys.executable, "-c", """
+import os
+from blastbox.worker.sandbox.base import SandboxRequest
+from blastbox.worker.sandbox.container import ContainerSandbox
+ContainerSandbox().run(SandboxRequest(argv=["/bin/sh", "-c", "echo $$ >> $PIDS; exec yes"],
+                                      env={"PIDS": os.environ["PIDS"]}))
+"""], env={**os.environ, "PIDS": left.path})
+    try:
+        _until_started(left, lambda: worker.poll() is None)
+    finally:
+        worker.kill()
+        worker.wait()
+    deadline = time.monotonic() + 8
+    while left() and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert left() == []
 
 
@@ -124,7 +151,7 @@ def test_a_kernel_that_reads_but_does_not_set_the_flag_is_no_supervisor(monkeypa
     real = supervise._prctl
     monkeypatch.setattr(supervise, "_prctl", lambda option, *rest: -1 if option
                         == supervise._PR_SET_CHILD_SUBREAPER else real(option, *rest))
-    assert not supervise._can_supervise()
+    assert not supervise.can_supervise()
 
 
 def test_descendants_that_keep_starting_sessions_are_all_ended(left):
@@ -191,6 +218,13 @@ def test_a_command_that_stops_its_supervisor_still_loses_its_group(left, monkeyp
     monkeypatch.setattr(supervise, "_STOP_WITHIN_S", 0.3)
     result = _run(left, "echo found; " + _SAME_GROUP + "kill -STOP $PPID; sleep 300", 1)
     assert result.killed and result.stdout == b"found\n"
+    assert os.path.getsize(left.path) and left() == []
+
+
+def test_a_stopped_supervisor_still_loses_the_sessions_below_the_command(left, monkeypatch):
+    monkeypatch.setattr(supervise, "_STOP_WITHIN_S", 0.3)
+    result = _run(left, _OWN_SESSION.format(io=">/dev/null 2>&1") + "kill -STOP $PPID; sleep 300", 1)
+    assert result.killed
     assert os.path.getsize(left.path) and left() == []
 
 

@@ -9,7 +9,7 @@ everything with their PID namespace. ``container`` and ``nono`` have none: they 
 The process ``Popen`` starts stays behind as a SUPERVISOR, and its child becomes the command. The
 supervisor is a child subreaper, so a descendant whose parent died becomes its child whatever
 session it is in. It waits until the command has exited and nobody is left who could still write to
-its output, as ``communicate`` does, or until SIGTERM asks for a stop; then it kills and reaps every
+its output, as ``communicate`` does, or until SIGTERM asks for a stop or the worker is gone; then it kills and reaps every
 descendant, and ends the way the command did (same exit code or signal).
 
 Not a security boundary: the command runs as the same user, so it can kill its supervisor, just
@@ -38,6 +38,9 @@ _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37
 #: How often the supervisor looks whether the output is still held: no signal tells it.
 _LOOK_EVERY_S = 0.02
+#: How often it looks whether the worker is still there. Without it nobody reads the output, and
+#: the supervisor's read end would let a writer block for ever instead of failing.
+_WORKER_EVERY_S = 1.0
 #: How long the supervisor keeps killing descendants that fork faster than they die.
 _KILL_FOR_S = 3.0
 #: How long the worker waits for it before falling back to the process group.
@@ -48,7 +51,7 @@ _SIGNALS = frozenset({signal.SIGCHLD, signal.SIGTERM})
 _prctl = ctypes.CDLL(None, use_errno=True).prctl if sys.platform == "linux" else None
 
 
-def _can_supervise() -> bool:
+def can_supervise() -> bool:
     """Whether the kernel lets us, and /proc is there: sets this process's own subreaper flag to what it is."""
     now = ctypes.c_int()
     return (_prctl is not None and os.path.isdir("/proc/self/fd")
@@ -63,10 +66,12 @@ def supervised(prepare: Callable[[], None] = lambda: None, *,
     ``wait_for_output=False`` ends what the command left as soon as it exits, whoever still holds
     its output. Where the kernel has no subreaper the command runs unsupervised: its group is
     killed on a timeout, and nothing else."""
-    if not _can_supervise():
+    if not can_supervise():
         _log.warning("sandbox.unsupervised reason=no_child_subreaper_or_proc "
                      "impact=processes_a_command_leaves_in_another_session_survive_it")
         return prepare
+
+    worker = os.getpid()
 
     def _preexec() -> None:
         if _prctl is None or _prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
@@ -77,7 +82,7 @@ def supervised(prepare: Callable[[], None] = lambda: None, *,
         supervisor = os.getpid()
         command = os.fork()
         if command:
-            _supervise(command, wait_for_output)
+            _supervise(command, worker, wait_for_output)
         os.setsid()
         _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
         if os.getppid() != supervisor:
@@ -88,7 +93,7 @@ def supervised(prepare: Callable[[], None] = lambda: None, *,
     return _preexec
 
 
-def _supervise(command: int, wait_for_output: bool) -> NoReturn:
+def _supervise(command: int, worker: int, wait_for_output: bool) -> NoReturn:
     """Never returns: the caller's next step is ``exec``."""
     status = signal.SIGKILL.value
     try:
@@ -97,15 +102,16 @@ def _supervise(command: int, wait_for_output: bool) -> NoReturn:
         # its memory must not become a core dump.
         assert _prctl is not None
         _prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0)
-        exited = False
-        while not (exited and not _held(output)):
-            got = signal.sigtimedwait(_SIGNALS, _LOOK_EVERY_S if exited else 3600)
-            if got is not None and got.si_signo == signal.SIGTERM:
+        ended: int | None = None
+        while ended is None or _held(output):
+            got = signal.sigtimedwait(_SIGNALS, _LOOK_EVERY_S if ended is not None else _WORKER_EVERY_S)
+            if (got is not None and got.si_signo == signal.SIGTERM) or os.getppid() != worker:
                 break
-            exited = exited or _reap_until(command)
-        _kill_with_group(command)
-        os.kill(command, signal.SIGKILL)        # not reaped yet, so the number is still its own
-        status = os.waitpid(command, 0)[1]
+            ended = _reap(command, ended)
+        if ended is None:
+            _kill_with_group(command)       # not reaped yet, so the number is its own
+            ended = os.waitpid(command, 0)[1]
+        status = ended
         _kill_children()
     finally:
         _end_like(status)
@@ -139,26 +145,30 @@ def _held(output: list[int]) -> bool:
     return sum(1 for _fd, event in poll.poll(0) if event & select.POLLHUP) < len(output)
 
 
-def _reap_until(command: int) -> bool:
-    """Reap what was orphaned; whether the command has exited (it is left to be reaped last)."""
+def _reap(command: int, ended: int | None) -> int | None:
+    """Reap whoever has exited, orphans included; the command's status once it has."""
     while True:
-        info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if info is None:
-            return False
-        if info.si_pid == command:
-            return True
-        os.waitpid(info.si_pid, 0)
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return ended
+        if pid == 0:
+            return ended
+        if pid == command:
+            ended = status
 
 
 def _children(parent: int) -> list[int]:
+    """Its living children: one that has exited only waits to be reaped."""
     found = []
     for name in os.listdir("/proc"):
         if name.isdigit():
             try:
                 with open(f"/proc/{name}/stat", "rb") as f:
                     # "pid (comm) state ppid ...", and comm may hold spaces and parentheses.
-                    if int(f.read().rpartition(b")")[2].split()[1]) == parent:
-                        found.append(int(name))
+                    state, ppid = f.read().rpartition(b")")[2].split()[:2]
+                if int(ppid) == parent and state not in (b"Z", b"X"):
+                    found.append(int(name))
             except (OSError, ValueError, IndexError):
                 continue        # gone meanwhile
     return found
@@ -187,6 +197,10 @@ def _kill_with_group(child: int) -> None:
             os.killpg(group, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+    try:
+        os.kill(child, signal.SIGKILL)      # it may have left that group in between
+    except ProcessLookupError:
+        pass
 
 
 def _end_like(status: int) -> NoReturn:
@@ -211,7 +225,7 @@ def stop_supervised(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
 def end_supervised(proc: subprocess.Popen[bytes]) -> bool:
     """Have the supervisor end the command and all it started. False if there is none, or it did
     not answer: then the caller kills the process group."""
-    if not _can_supervise() or os.getpgid(0) == _group_of(proc):
+    if not can_supervise() or os.getpgid(0) == _group_of(proc):
         return False
     proc.terminate()
     try:
@@ -227,8 +241,12 @@ def end_supervised(proc: subprocess.Popen[bytes]) -> bool:
         if time.monotonic() > deadline:
             return False
         time.sleep(0.005)
-    for child in _children(proc.pid):
-        _kill_with_group(child)
+    # It is still the subreaper: whoever loses its parent here becomes its child, and is next.
+    deadline = time.monotonic() + _KILL_FOR_S
+    while (children := _children(proc.pid)) and time.monotonic() < deadline:
+        for child in children:
+            _kill_with_group(child)
+        time.sleep(0.005)
     return False
 
 

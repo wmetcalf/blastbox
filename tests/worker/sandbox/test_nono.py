@@ -194,7 +194,7 @@ def test_run_timeout_kills_and_flags(tmp_path, monkeypatch):
             asked.append(number)
 
     asked: list[object] = []
-    monkeypatch.setattr(supervise, "_can_supervise", lambda: True)
+    monkeypatch.setattr(supervise, "can_supervise", lambda: True)
     monkeypatch.setattr(supervise, "_state", lambda pid: "T")
     monkeypatch.setattr(supervise, "_children", lambda parent: [])
     # The child leads its OWN group -- what start_new_session=True buys -- so these
