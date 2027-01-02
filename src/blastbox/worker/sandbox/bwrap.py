@@ -50,7 +50,8 @@ from blastbox.worker.sandbox.apparmor import (
     find_aa_exec as _find_aa_exec,
     resolve_profile,
 )
-from blastbox.worker.sandbox.base import SandboxRequest, SandboxResult, kill_sandbox_group
+from blastbox.worker.sandbox.base import SandboxRequest, SandboxResult
+from blastbox.worker.sandbox.supervise import kill_and_drain
 
 
 _log = logging.getLogger("blastbox.worker.sandbox.bwrap")
@@ -429,11 +430,7 @@ class BubblewrapSandbox(AppArmorProofMixin):
                 exit_code = proc.returncode
             except subprocess.TimeoutExpired:
                 killed = True
-                kill_sandbox_group(proc)
-                try:
-                    stdout, stderr = proc.communicate(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    stdout, stderr = b"", b""
+                stdout, stderr = kill_and_drain(proc)
                 exit_code = -int(signal.SIGKILL)
 
             return SandboxResult(
