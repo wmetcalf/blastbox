@@ -140,13 +140,14 @@ type Heartbeat struct {
 
 // HeartbeatEngine reports one engine's state.
 type HeartbeatEngine struct {
-	Name       string `json:"name"`
-	Sandbox    string `json:"sandbox"`
-	Floor      string `json:"floor"` // the engine's min_sandbox name
-	Slots      int    `json:"slots"`
-	Busy       int    `json:"busy"`
-	SelftestOK bool   `json:"selftest_ok"`
-	SelftestAt string `json:"selftest_at"`
+	ExecutionOS string `json:"execution_os,omitempty"`
+	Name        string `json:"name"`
+	Sandbox     string `json:"sandbox"`
+	Floor       string `json:"floor"` // the engine's min_sandbox name
+	Slots       int    `json:"slots"`
+	Busy        int    `json:"busy"`
+	SelftestOK  bool   `json:"selftest_ok"`
+	SelftestAt  string `json:"selftest_at"`
 }
 
 // HeartbeatJob reports one in-flight job.

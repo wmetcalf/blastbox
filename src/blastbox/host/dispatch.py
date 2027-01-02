@@ -1019,6 +1019,8 @@ class Dispatcher:
             claim_kw["exclude"] = tuple(dict.fromkeys(placed_away + tuple(cooling)))
         try:
             job = self._job_store.claim_next(**claim_kw)
+            from blastbox.host.dispatcher_liveness import contact
+            contact()
         except BaseException:
             if reserved:
                 self._release_warm_reservation()
@@ -1035,7 +1037,9 @@ class Dispatcher:
         with self._inflight_lock:
             self._inflight[held] = time.monotonic()
         try:
-            self._dispatch_claimed_job(job, warm_reserved=reserved)
+            from blastbox.host.dispatcher_liveness import dispatching
+            with dispatching():
+                self._dispatch_claimed_job(job, warm_reserved=reserved)
         finally:
             with self._inflight_lock:
                 self._inflight.pop(held, None)

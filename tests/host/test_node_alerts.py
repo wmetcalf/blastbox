@@ -150,14 +150,15 @@ def test_route_requires_the_api_key(rig):
 def test_view_shape_and_cert_not_after_from_enrolled_cert(rig):
     app, _, c = rig
     app.state.node_liveness.record_heartbeat(
-        "alpha", {"agent_version": "9.9", "cert_not_after": "bogus",
+        "alpha", {"agent_version": "9.9", "goos": "linux", "cert_not_after": "bogus",
                   "engines": [{"name": "clamav", "selftest_ok": True}]}, time.time())
     j = c.get("/v1/fleet/liveness", headers={"Authorization": "Bearer k"}).json()
     assert set(j) == {"config", "nodes", "alerts", "generated_at"}
     assert {"silent_after_s", "orphaned_after_s", "cert_expiring_s"} <= set(j["config"])
     (n,) = j["nodes"]
     assert set(n) == {"node_id", "last_heartbeat_at", "last_claim_at", "agent_version",
-                      "engines", "cert_not_after"}
+                      "host_os", "engines", "cert_not_after"}
+    assert n["host_os"] == "linux"
     assert n["agent_version"] == "9.9" and isinstance(n["cert_not_after"], float)
     assert j["alerts"] == []
 
