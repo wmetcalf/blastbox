@@ -370,7 +370,8 @@ def seal_envelope(*, engine: str, outdir: Path, input_sha256: str,
         finally:
             os.close(fd)
         artifacts.append(Artifact(id=d.id, path=d.path, kind=d.kind, sha256=sha256, bytes=n))
-    write_out_tree(payload)      # what is serialized, hashed and signed is the written-out text
+    # What is serialized, hashed and signed is the written-out text.
+    write_out_tree(payload, max_depth=_MAX_PAYLOAD_DEPTH)
     unresolved = _collect_refs(payload) - declared_ids
     if unresolved:
         raise ValueError(f"payload has unresolved ArtifactRef(s): {sorted(unresolved)}")

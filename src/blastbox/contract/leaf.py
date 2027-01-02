@@ -17,27 +17,38 @@ _HASH_HEXLEN: dict[str, int | None] = {
 _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
-def written_out(value: Any, limit: int | None = None) -> Any:
+def written_out(value: Any, limit: int | None = None, *, nested: bool = True,
+                _seen: dict[int, Any] | None = None) -> Any:
     """``value`` with every lone surrogate in its text written out as visible text (``\\udcff``).
 
     No UTF-8 JSON can carry one, and hostile input can put one anywhere an engine quotes it (a
     ``&#xD800;`` in a title, a file name that is not UTF-8), so refusing it let a sample suppress
     the whole result. ``limit`` is the field's length bound: where the longer spelling would break
-    it, each surrogate becomes one U+FFFD instead. Returns ``value`` itself if nothing changed."""
+    it, each surrogate becomes one U+FFFD instead. ``nested=False`` leaves the dicts inside a dict
+    alone. Returns ``value`` itself if nothing changed."""
     if isinstance(value, str):
         if not _LONE_SURROGATE_RE.search(value):
             return value
-        out = value.encode("utf-8", "backslashreplace").decode("utf-8")
-        return out if limit is None or len(out) <= limit else _LONE_SURROGATE_RE.sub("\ufffd", value)
-    if isinstance(value, (list, tuple)):
-        items = [written_out(v) for v in value]
-        return value if all(a is b for a, b in zip(value, items)) else type(value)(items)
-    if isinstance(value, dict):
+        text = value.encode("utf-8", "backslashreplace").decode("utf-8")
+        return text if limit is None or len(text) <= limit else _LONE_SURROGATE_RE.sub("\ufffd", value)
+    if not isinstance(value, (list, tuple, dict)):
+        return value
+    # Lists that hold one list twice, level after level, are few objects but very many paths.
+    seen: dict[int, Any] = {} if _seen is None else _seen
+    if id(value) in seen:
+        return seen[id(value)]
+    out: Any = value
+    if not isinstance(value, dict):
+        items = [written_out(v, _seen=seen) for v in value]
+        if any(a is not b for a, b in zip(value, items)):
+            out = type(value)(items)
+    else:
         fields: dict[Any, Any] = {}
         used: dict[Any, int] = {}
         changed = False
         for k, v in value.items():
-            name, item = written_out(k), written_out(v)
+            name = written_out(k)
+            item = written_out(v, _seen=seen) if nested or not isinstance(v, dict) else v
             changed |= name is not k or item is not v
             key = name
             while key is not k and (key in value or key in fields):
@@ -46,8 +57,10 @@ def written_out(value: Any, limit: int | None = None) -> Any:
                 used[name] = used.get(name, 0) + 1
                 key = f"{name}'{used[name]}"
             fields[key] = item
-        return fields if changed else value
-    return value
+        if changed:
+            out = fields
+    seen[id(value)] = out
+    return out
 
 
 def _max_length(model: type[BaseModel], name: str) -> int | None:
@@ -72,7 +85,10 @@ class _WellFormed(BaseModel):
             return data
         # A dict of another field is a model still to be built: it does this itself, with the
         # bounds of its own fields, which the longer text would break here.
-        out = {k: v if k != "fields" and _holds_dict(v) else written_out(v, _max_length(cls, k))
+        # So is a dict inside ``Record.fields``: walking it here as well, at every level, would
+        # make a nested payload cost its depth times its size.
+        out = {k: written_out(v, nested=False) if k == "fields" else
+               v if _holds_dict(v) else written_out(v, _max_length(cls, k))
                for k, v in data.items()}
         return out if any(out[k] is not v for k, v in data.items()) else data
 

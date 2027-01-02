@@ -7,7 +7,9 @@ import os
 from itertools import product
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
+from blastbox.contract import leaf
 from blastbox.contract import Detection, EmbeddedResource, ExtractedText, Record, Warning
 from blastbox.contract.envelope import DeclaredArtifact, envelope_from_json
 from blastbox.host.trust import validate_worker_output
@@ -74,7 +76,7 @@ def test_a_field_stays_within_its_bound():
     assert Warning(code="w", message="x" * 1999 + "\udcff").message == "x" * 1999 + "\ufffd"
     node.embedded_path = "\ud800" * 4096
     from blastbox.contract.nodes import write_out_tree
-    write_out_tree(node)
+    write_out_tree(node, max_depth=128)
     assert node.embedded_path == "\ufffd" * 4096
 
 
@@ -135,6 +137,74 @@ def test_a_result_that_cannot_be_serialized_is_an_engine_error(tmp_path):
     doc, out, sha = _run(tmp_path, make)
     assert doc["status"] == "engine_error" and "secret" not in json.dumps(doc)
     assert validate_worker_output(output_dir=out, input_sha256=sha, engine="t", limits=Limits()).status == "engine_error"
+
+
+def _records(depth, inner):
+    for _ in range(depth):
+        inner = Record(fields={"n": inner})
+    return inner
+
+
+@pytest.mark.parametrize("depth,ok", [(62, True), (63, False), (300, False), (5000, False)])
+def test_nesting_the_host_refuses_is_an_engine_error(tmp_path, depth, ok):
+    """pydantic never finished serializing some hundred levels, and nothing was written."""
+    doc, out, sha = _run(tmp_path, lambda _outdir: DetonationResult(
+        payload=_records(depth, Record(fields={"x": "y"})), detected=_det(),
+        warnings=[], artifacts=[]))
+    assert doc["status"] == ("ok" if ok else "engine_error")
+    assert ok or "nesting exceeds maximum depth" in doc["warnings"][0]["message"]
+    validate_worker_output(output_dir=out, input_sha256=sha, engine="t", limits=Limits())
+
+
+def test_a_nested_payload_is_walked_once(monkeypatch):
+    calls = 0
+    real = leaf.written_out
+
+    def _counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(leaf, "written_out", _counted)
+    data = {"_type": "record", "fields": {"x": ["a\ud800"] * 1000}}
+    for _ in range(40):
+        data = {"_type": "record", "fields": {"n": data}}
+    node = Record.model_validate(data)
+    assert calls < 2500
+    for _ in range(40):
+        node = node.fields["n"]
+    assert node.fields["x"] == ["a\\ud800"] * 1000
+
+
+def test_a_list_shared_at_every_level_is_walked_once():
+    """Some sixty lists, and 2**60 ways to reach the last one."""
+    shared = ["a\ud800"]
+    for _ in range(60):
+        shared = [shared, shared]
+    out = leaf.written_out(shared)
+    for _ in range(60):
+        assert out[0] is out[1]
+        out = out[0]
+    assert out == ["a\\ud800"]
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_an_engines_own_model_inside_a_node_is_written_out(frozen):
+    class Section(BaseModel):
+        model_config = ConfigDict(frozen=frozen)
+        title: str
+        meta: Record
+
+    class Report(Record):
+        section: Section
+
+    from blastbox.contract.nodes import write_out_tree
+    node = Report(section=Section(title=HALF, meta=Record()))
+    node.section.meta.fields["late"] = NAME
+    write_out_tree(node, max_depth=128)
+    assert node.section.title == "a\\ud800b"
+    assert node.section.meta.fields["late"] == "rechnung\\udcff.exe"
+    node.model_dump_json()
 
 
 def test_a_declared_file_whose_name_is_not_utf8_is_an_engine_error(tmp_path):

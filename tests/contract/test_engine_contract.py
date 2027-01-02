@@ -917,16 +917,16 @@ def test_textual_name_with_a_commented_engine_header(tmp_path: Path) -> None:
 
 
 def test_check_envelope_applies_the_host_json_depth_gate(contract_path: Path, tmp_path: Path) -> None:
-    root = cur = Record(fields={"schema_version": "demo/1"})
-    for _ in range(70):
-        nxt = Record()
-        cur.fields["n"] = nxt
-        cur = nxt
     out = _outdir(tmp_path)
     r = _result()
     env = seal_envelope(engine="demo", outdir=out, input_sha256="0" * 64, detected=DET,
-                        declared=r.artifacts, warnings=[], payload=root)
+                        declared=r.artifacts, warnings=[],
+                        payload=Record(fields={"schema_version": "demo/1"}))
     data = json.loads(env.model_dump_json(by_alias=True))
+    cur = data["payload"]       # by hand: sealing refuses it
+    for _ in range(70):
+        cur["fields"]["n"] = {"_type": "record", "fields": {}}
+        cur = cur["fields"]["n"]
     assert "unsealable" in {v.code for v in check_envelope(load_contract(contract_path), data)}
 
 
