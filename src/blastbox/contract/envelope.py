@@ -11,11 +11,14 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .leaf import Detection, Warning
-from .nodes import ChildNode, _Node, _REBUILD_CALLBACKS, parse_node
+from .nodes import ChildNode, _Node, _REBUILD_CALLBACKS, parse_node, write_out_tree
 
 
 class DeclaredArtifact(BaseModel):
-    """What an engine declares; the SDK turns it into a sealed Artifact."""
+    """What an engine declares; the SDK turns it into a sealed Artifact.
+
+    Its text is not written out (``leaf.written_out``): a path so changed can name another file.
+    A lone surrogate in ``path`` is refused, by its bound."""
     model_config = ConfigDict(frozen=True, extra="forbid")
     id: str = Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")
     path: str = Field(max_length=4096)   # outdir-relative
@@ -367,6 +370,8 @@ def seal_envelope(*, engine: str, outdir: Path, input_sha256: str,
         finally:
             os.close(fd)
         artifacts.append(Artifact(id=d.id, path=d.path, kind=d.kind, sha256=sha256, bytes=n))
+    # What is serialized, hashed and signed is the written-out text.
+    write_out_tree(payload, max_depth=_MAX_PAYLOAD_DEPTH)
     unresolved = _collect_refs(payload) - declared_ids
     if unresolved:
         raise ValueError(f"payload has unresolved ArtifactRef(s): {sorted(unresolved)}")

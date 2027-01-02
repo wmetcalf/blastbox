@@ -5,15 +5,39 @@ from typing import Annotated, Any, Callable, Literal, Union, get_args
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter
 
-from .leaf import ArtifactRef, Dimensions, Hash, Lang
+from .leaf import ArtifactRef, Dimensions, Hash, Lang, _max_length, _WellFormed, written_out
 
 Scalar = Union[str, int, float, bool, None]
 # A Record field value is a scalar, a list of scalars, or a nested Record.
 RecordValue = Union[Scalar, list[Scalar], "Record"]
 
 
-class _Node(BaseModel):
+class _Node(_WellFormed):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+def write_out_tree(node: Any, *, max_depth: int) -> None:
+    """:func:`written_out` for a built payload tree, in place: an engine may set a field, or an
+    entry of ``Record.fields``, after the node was validated.
+
+    Raises ``ValueError`` for a tree nested deeper than ``max_depth`` in the envelope's JSON. The
+    host refuses it, and pydantic can take for ever to serialize one some hundred levels deep."""
+    stack: list[tuple[Any, int]] = [(node, 2)]      # the envelope is level 1
+    while stack:
+        v, depth = stack.pop()
+        if depth > max_depth and isinstance(v, (BaseModel, list, tuple, dict)):
+            raise ValueError(f"payload nesting exceeds maximum depth of {max_depth}")
+        if isinstance(v, BaseModel):        # also one an engine nests in its own node
+            for name in type(v).model_fields:
+                old = getattr(v, name)
+                new = written_out(old, _max_length(type(v), name))
+                if new is not old:
+                    v.__dict__[name] = new      # a frozen model too
+                stack.append((new, depth + 1))
+        elif isinstance(v, (list, tuple)):
+            stack.extend((i, depth + 1) for i in v)
+        elif isinstance(v, dict):
+            stack.extend((i, depth + 1) for i in v.values())
 
 
 def _parse_children(value: Any) -> Any:
