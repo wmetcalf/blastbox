@@ -72,6 +72,7 @@ def supervised(prepare: Callable[[], None] = lambda: None, *,
         return prepare
 
     worker = os.getpid()
+    own = {_pipe(1), _pipe(2)}       # inherited, it is held for as long as the worker lives
 
     def _preexec() -> None:
         if _prctl is None or _prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
@@ -82,7 +83,7 @@ def supervised(prepare: Callable[[], None] = lambda: None, *,
         supervisor = os.getpid()
         command = os.fork()
         if command:
-            _supervise(command, worker, wait_for_output)
+            _supervise(command, worker, own if wait_for_output else None)
         os.setsid()
         _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
         if os.getppid() != supervisor:
@@ -93,11 +94,12 @@ def supervised(prepare: Callable[[], None] = lambda: None, *,
     return _preexec
 
 
-def _supervise(command: int, worker: int, wait_for_output: bool) -> NoReturn:
+def _supervise(command: int, worker: int, not_watched: set[int | None] | None) -> NoReturn:
     """Never returns: the caller's next step is ``exec``."""
     status = signal.SIGKILL.value
     try:
-        output = _let_go(watch=(1, 2) if wait_for_output else ())
+        output = _let_go(watch=[] if not_watched is None else
+                         [fd for fd in (1, 2) if _pipe(fd) not in {None, *not_watched}])
         # This is a copy of the worker, and it may end by the signal that crashed the command:
         # its memory must not become a core dump.
         assert _prctl is not None
@@ -117,15 +119,27 @@ def _supervise(command: int, worker: int, wait_for_output: bool) -> NoReturn:
         _end_like(status)
 
 
-def _let_go(watch: tuple[int, ...]) -> list[int]:
+def _pipe(fd: int) -> int | None:
+    """Which pipe it is, or None for anything else."""
+    try:
+        found = os.fstat(fd)
+    except OSError:
+        return None
+    return found.st_ino if stat.S_ISFIFO(found.st_mode) else None
+
+
+def _let_go(watch: list[int]) -> list[int]:
     """Close everything this copy of the worker holds: the output pipes, and the pipe on which
     Popen waits for the command's exec. Returns new READ ends of the pipes among ``watch``, never
     read, which hang up when the last writer is gone."""
     watched = []
-    for fd in watch:
+    # One closed for each opened: the worker may be at its limit of open files.
+    os.close(0)
+    for fd in (1, 2):
         try:
-            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+            if fd in watch:
                 watched.append(os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_NONBLOCK))
+            os.close(fd)
         except OSError:
             continue
     # Listed, not counted up to the limit, which can be a billion.
@@ -159,15 +173,17 @@ def _reap(command: int, ended: int | None) -> int | None:
 
 
 def _children(parent: int) -> list[int]:
-    """Its living children: one that has exited only waits to be reaped."""
+    """Its living children: one that has exited only waits to be reaped. Its state is that of the
+    main thread alone, so one with other threads still lives."""
     found = []
     for name in os.listdir("/proc"):
         if name.isdigit():
             try:
                 with open(f"/proc/{name}/stat", "rb") as f:
                     # "pid (comm) state ppid ...", and comm may hold spaces and parentheses.
-                    state, ppid = f.read().rpartition(b")")[2].split()[:2]
-                if int(ppid) == parent and state not in (b"Z", b"X"):
+                    fields = f.read().rpartition(b")")[2].split()
+                state, ppid, threads = fields[0], int(fields[1]), int(fields[17])
+                if ppid == parent and (state not in (b"Z", b"X") or threads > 1):
                     found.append(int(name))
             except (OSError, ValueError, IndexError):
                 continue        # gone meanwhile
@@ -238,6 +254,8 @@ def end_supervised(proc: subprocess.Popen[bytes]) -> bool:
     proc.send_signal(signal.SIGSTOP)
     deadline = time.monotonic() + 0.5
     while _state(proc.pid) != "T":
+        if proc.returncode is not None:
+            return True         # it did answer, just now
         if time.monotonic() > deadline:
             return False
         time.sleep(0.005)

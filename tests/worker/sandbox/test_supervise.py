@@ -99,11 +99,39 @@ def test_a_command_that_exits_just_in_time_is_not_reported_killed(left):
     assert left() == []
 
 
+def test_a_process_whose_main_thread_has_ended_is_still_ended(left):
+    """It shows as a zombie, and nobody can reap it while its other threads run."""
+    threads = ("import ctypes, os, threading, time\n"
+               "os.setsid()\n"
+               "threading.Thread(target=time.sleep, args=(20,)).start()\n"
+               "open(os.environ['PIDS'], 'a').write(str(os.getpid()))\n"
+               "ctypes.CDLL(None).syscall(60 if os.uname().machine == 'x86_64' else 93, 0)\n")
+    result = ContainerSandbox().run(SandboxRequest(
+        argv=["/bin/sh", "-c", "\"$0\" -c \"$1\" >/dev/null 2>&1 & "
+              "while [ ! -s $PIDS ]; do sleep 0.05; done; sleep 0.3", sys.executable, threads],
+        env={"PIDS": left.path}, limits=replace(Limits(), timeout_s=10)))
+    assert result.exit_code == 0
+    with open(left.path) as f:
+        assert not os.path.exists(f"/proc/{f.read()}")
+
+
 def test_orphans_are_reaped_while_the_output_is_held(left):
     """Unreaped they use up the container's process limit."""
     result = _run(left, "P=$PPID; (sleep 0.3; for i in 1 2 3 4 5 6 7 8 9; do (/bin/true &); done; sleep 0.5; "
                         "cat /proc/[0-9]*/stat 2>/dev/null | grep -c \") Z $P \") & sleep 0.1")
     assert result.stdout == b"0\n"
+
+
+def test_a_pipe_the_worker_itself_writes_to_is_not_waited_for():
+    """It hangs up when the worker ends, not when the command does."""
+    script = """
+import subprocess
+from blastbox.worker.sandbox.supervise import supervised
+subprocess.Popen(["/bin/true"], stdout=subprocess.PIPE, start_new_session=True,
+                 preexec_fn=supervised()).communicate(timeout=5)
+"""
+    assert subprocess.run([sys.executable, "-c", script], stderr=subprocess.PIPE,
+                          timeout=20).returncode == 0
 
 
 def test_the_command_ends_when_the_worker_dies(left):
@@ -130,9 +158,11 @@ def test_a_long_chain_in_one_session_ends_at_once(left, monkeypatch):
     """Killed one generation at a time, a chain can outlast the time there is for it."""
     chain = ("import os,sys,time\n"
              "for _ in range(150):\n"
-             "    if os.fork(): time.sleep(300)\n"
+             "    if os.fork():\n"
+             "        time.sleep(20)\n"        # should the kill ever fail, they end by themselves
+             "        os._exit(0)\n"           # and never fork again
              "open(os.environ['PIDS'],'a').write(str(os.getpid())+' ')\n"
-             "time.sleep(300)\n")
+             "time.sleep(20)\n")
     monkeypatch.setattr(supervise, "_KILL_FOR_S", 0.1)
     result = ContainerSandbox().run(SandboxRequest(
         argv=[sys.executable, "-c", chain], env={"PIDS": left.path},
