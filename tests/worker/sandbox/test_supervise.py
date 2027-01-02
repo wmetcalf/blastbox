@@ -70,17 +70,66 @@ def test_a_timeout_ends_a_child_in_its_own_session_and_keeps_the_output(left):
     assert time.monotonic() - started < 4
 
 
-@pytest.mark.parametrize("io", ["", ">/dev/null 2>&1"])
-def test_a_normal_exit_ends_what_the_command_left_running(left, io):
-    """With the pipes still open it used to wait for the whole timeout, and report a kill."""
-    result = _run(left, "echo found; " + _OWN_SESSION.format(io=io) + "exit 7")
+def test_a_normal_exit_ends_what_the_command_left_running(left):
+    started = time.monotonic()
+    result = _run(left, "echo found; " + _OWN_SESSION.format(io=">/dev/null 2>&1") + "exit 7")
     assert (result.killed, result.exit_code, result.stdout) == (False, 7, b"found\n")
     assert os.path.getsize(left.path) and left() == []
+    assert time.monotonic() - started < 2
+
+
+def test_what_still_holds_the_output_is_waited_for_until_the_timeout(left):
+    """It may still have evidence to write. At the timeout it ends like the command itself."""
+    result = _run(left, "echo found; " + _OWN_SESSION.format(io="") + "exit 7", 1)
+    assert (result.killed, result.exit_code, result.stdout) == (True, -signal.SIGKILL, b"found\n")
+    assert os.path.getsize(left.path) and left() == []
+
+
+@pytest.mark.parametrize("late", ["(sleep 1.5; echo evidence) &", "(sleep 1.5; echo evidence >&2) &",
+                                  "setsid sh -c '(sleep 1.5; echo evidence) & exit 0' &"])
+def test_late_output_is_heard(left, late):
+    result = _run(left, late + " exit 0")
+    assert (result.exit_code, result.killed) == (0, False)
+    assert result.stdout + result.stderr == b"evidence\n"
+
+
+def test_a_command_that_exits_just_in_time_is_not_reported_killed(left):
+    result = _run(left, _OWN_SESSION.format(io=">/dev/null 2>&1") + "sleep 1.5; echo done", 2)
+    assert (result.exit_code, result.killed, result.stdout) == (0, False, b"done\n")
+    assert left() == []
+
+
+def test_a_long_chain_in_one_session_ends_at_once(left, monkeypatch):
+    """Killed one generation at a time, a chain can outlast the time there is for it."""
+    chain = ("import os,sys,time\n"
+             "for _ in range(150):\n"
+             "    if os.fork(): time.sleep(300)\n"
+             "open(os.environ['PIDS'],'a').write(str(os.getpid())+' ')\n"
+             "time.sleep(300)\n")
+    monkeypatch.setattr(supervise, "_KILL_FOR_S", 0.1)
+    result = ContainerSandbox().run(SandboxRequest(
+        argv=[sys.executable, "-c", chain], env={"PIDS": left.path},
+        limits=replace(Limits(), timeout_s=2)))
+    assert result.killed
+    assert os.path.getsize(left.path) and left() == []
+
+
+def test_a_huge_file_limit_does_not_hold_up_the_supervisor(monkeypatch):
+    """Where close_range is refused, closing up to the limit takes minutes."""
+    monkeypatch.setattr(os, "closerange", lambda low, high: pytest.fail("counted"))
+    assert ContainerSandbox().run(SandboxRequest(argv=["/bin/true"])).exit_code == 0
+
+
+def test_a_kernel_that_reads_but_does_not_set_the_flag_is_no_supervisor(monkeypatch):
+    real = supervise._prctl
+    monkeypatch.setattr(supervise, "_prctl", lambda option, *rest: -1 if option
+                        == supervise._PR_SET_CHILD_SUBREAPER else real(option, *rest))
+    assert not supervise._can_supervise()
 
 
 def test_descendants_that_keep_starting_sessions_are_all_ended(left):
     nested = "echo $$ >> $PIDS; setsid sh -c \"echo \\$\\$ >> $PIDS; exec sleep 300\" & sleep 300"
-    result = _run(left, f"setsid sh -c '{nested}' & "
+    result = _run(left, f"setsid sh -c '{nested}' >/dev/null 2>&1 & "
                         "while [ $(cat $PIDS 2>/dev/null | wc -l) -lt 2 ]; do sleep 0.01; done")
     assert result.exit_code == 0 and left() == []
     with open(left.path) as f:
@@ -105,11 +154,6 @@ def test_one_run_does_not_end_the_children_of_another(left):
     assert ContainerSandbox().run(SandboxRequest(argv=["/bin/true"])).exit_code == 0
     slow.join()
     assert first["r"].stdout == b"done\n" and first["r"].exit_code == 0
-
-
-def test_a_helper_still_writing_when_the_command_exits_is_heard(left):
-    result = _run(left, "(sleep 0.2; echo evidence) & exit 0")
-    assert (result.exit_code, result.killed, result.stdout) == (0, False, b"evidence\n")
 
 
 def test_the_supervisor_of_a_crashed_command_dumps_no_core():

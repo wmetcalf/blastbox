@@ -5,9 +5,10 @@ import hashlib
 import json
 import os
 from itertools import product
+from urllib.parse import urlsplit
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from blastbox.contract import leaf
 from blastbox.contract import Detection, EmbeddedResource, ExtractedText, Record, Warning
@@ -186,6 +187,23 @@ def test_a_list_shared_at_every_level_is_walked_once():
         assert out[0] is out[1]
         out = out[0]
     assert out == ["a\\ud800"]
+
+
+def test_a_named_tuple_is_written_out_as_its_items():
+    url = urlsplit("https://x.test/a\ud800")
+    assert Record(fields={"url": url}).fields["url"] == ["https", "x.test", "/a\\ud800", "", ""]
+
+
+def test_a_cycle_is_refused_as_any_bad_value_is():
+    cycle: list = []
+    cycle.append(cycle)
+    with pytest.raises(ValidationError):
+        Record(fields={"v": cycle})
+    node = Record()
+    node.fields["v"] = cycle
+    from blastbox.contract.nodes import write_out_tree
+    with pytest.raises(ValueError, match="nesting exceeds"):
+        write_out_tree(node, max_depth=128)
 
 
 @pytest.mark.parametrize("frozen", [False, True])

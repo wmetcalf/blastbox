@@ -14,6 +14,7 @@ import pytest
 
 from blastbox.errors import SandboxError, SandboxUnavailable
 from blastbox.limits import Limits
+from blastbox.worker.sandbox import supervise
 from blastbox.worker.sandbox.base import Mount, SandboxRequest, SandboxResult
 from blastbox.worker.sandbox.nono import NonoSandbox
 
@@ -179,14 +180,23 @@ def test_run_timeout_kills_and_flags(tmp_path, monkeypatch):
 
         def communicate(self, timeout=None):
             self._calls += 1
-            if self._calls <= 2:        # the run, and the supervisor that was asked to stop it
+            if self._calls == 1:
                 raise subprocess.TimeoutExpired(cmd="nono", timeout=timeout)
             return b"", b""
 
         def terminate(self):
-            asked.append(self.pid)
+            asked.append("stop")
 
-    asked: list[int] = []
+        def wait(self, timeout=None):   # a supervisor that does not answer
+            raise subprocess.TimeoutExpired(cmd="nono", timeout=timeout)
+
+        def send_signal(self, number):
+            asked.append(number)
+
+    asked: list[object] = []
+    monkeypatch.setattr(supervise, "_can_supervise", lambda: True)
+    monkeypatch.setattr(supervise, "_state", lambda pid: "T")
+    monkeypatch.setattr(supervise, "_children", lambda parent: [])
     # The child leads its OWN group -- what start_new_session=True buys -- so these
     # two fakes must give different answers. Returning 999 for every pid (as this
     # test used to) makes the child's group and the worker's indistinguishable, and
@@ -199,7 +209,7 @@ def test_run_timeout_kills_and_flags(tmp_path, monkeypatch):
     sb = NonoSandbox(nono_bin=_FAKE_NONO, state_dir=tmp_path / "s", popen=lambda *a, **k: _Timeouter())
     res = sb.run(SandboxRequest(argv=["/usr/bin/true"], limits=Limits(timeout_s=1)))
     assert res.killed is True and res.exit_code == -int(signal.SIGKILL)
-    assert asked == [999]
+    assert asked == ["stop", signal.SIGSTOP]
     assert killed_groups == [4242], (
         f"the timeout must SIGKILL the sandbox's own group, not {killed_groups}"
     )

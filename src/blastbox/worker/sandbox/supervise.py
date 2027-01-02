@@ -8,9 +8,9 @@ everything with their PID namespace. ``container`` and ``nono`` have none: they 
 
 The process ``Popen`` starts stays behind as a SUPERVISOR, and its child becomes the command. The
 supervisor is a child subreaper, so a descendant whose parent died becomes its child whatever
-session it is in. When the command exits, what it left has a moment to finish (a helper still
-writing output); then, or as soon as SIGTERM asks for a stop, the supervisor kills and reaps until
-it has no child left, and ends the way the command did (same exit code or signal).
+session it is in. It waits until the command has exited and nobody is left who could still write to
+its output, as ``communicate`` does, or until SIGTERM asks for a stop; then it kills and reaps every
+descendant, and ends the way the command did (same exit code or signal).
 
 Not a security boundary: the command runs as the same user, so it can kill its supervisor, just
 as it can kill the worker. What it leaves then lasts until the container is destroyed.
@@ -20,7 +20,9 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -34,8 +36,8 @@ _PR_SET_PDEATHSIG = 1
 _PR_SET_DUMPABLE = 4
 _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37
-#: How long what a command left running may take to finish on its own.
-_FINISH_WITHIN_S = 1.0
+#: How often the supervisor looks whether the output is still held: no signal tells it.
+_LOOK_EVERY_S = 0.02
 #: How long the supervisor keeps killing descendants that fork faster than they die.
 _KILL_FOR_S = 3.0
 #: How long the worker waits for it before falling back to the process group.
@@ -47,17 +49,22 @@ _prctl = ctypes.CDLL(None, use_errno=True).prctl if sys.platform == "linux" else
 
 
 def _can_supervise() -> bool:
-    return _prctl is not None and _prctl(
-        _PR_GET_CHILD_SUBREAPER, ctypes.byref(ctypes.c_int()), 0, 0, 0) == 0
+    """Whether the kernel lets us, and /proc is there: sets this process's own subreaper flag to what it is."""
+    now = ctypes.c_int()
+    return (_prctl is not None and os.path.isdir("/proc/self/fd")
+            and _prctl(_PR_GET_CHILD_SUBREAPER, ctypes.byref(now), 0, 0, 0) == 0
+            and _prctl(_PR_SET_CHILD_SUBREAPER, now.value, 0, 0, 0) == 0)
 
 
-def supervised(prepare: Callable[[], None]) -> Callable[[], None]:
+def supervised(prepare: Callable[[], None] = lambda: None, *,
+               wait_for_output: bool = True) -> Callable[[], None]:
     """A ``preexec_fn`` that leaves a supervisor behind and runs ``prepare`` in the command.
 
-    Where the kernel has no subreaper the command runs unsupervised: its group is killed on a
-    timeout, and nothing else."""
+    ``wait_for_output=False`` ends what the command left as soon as it exits, whoever still holds
+    its output. Where the kernel has no subreaper the command runs unsupervised: its group is
+    killed on a timeout, and nothing else."""
     if not _can_supervise():
-        _log.warning("sandbox.unsupervised reason=no_child_subreaper "
+        _log.warning("sandbox.unsupervised reason=no_child_subreaper_or_proc "
                      "impact=processes_a_command_leaves_in_another_session_survive_it")
         return prepare
 
@@ -70,7 +77,7 @@ def supervised(prepare: Callable[[], None]) -> Callable[[], None]:
         supervisor = os.getpid()
         command = os.fork()
         if command:
-            _supervise(command)
+            _supervise(command, wait_for_output)
         os.setsid()
         _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
         if os.getppid() != supervisor:
@@ -81,36 +88,66 @@ def supervised(prepare: Callable[[], None]) -> Callable[[], None]:
     return _preexec
 
 
-def _supervise(command: int) -> NoReturn:
+def _supervise(command: int, wait_for_output: bool) -> NoReturn:
     """Never returns: the caller's next step is ``exec``."""
     status = signal.SIGKILL.value
     try:
+        output = _let_go(watch=(1, 2) if wait_for_output else ())
         # This is a copy of the worker, and it may end by the signal that crashed the command:
         # its memory must not become a core dump.
         assert _prctl is not None
         _prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0)
-        # The output pipes, and the pipe on which Popen waits for the command's exec.
-        os.closerange(0, os.sysconf("SC_OPEN_MAX"))
-        ended, finish_by = None, 0.0
-        while True:
-            if ended is None:
-                stopping = signal.sigwait(_SIGNALS) == signal.SIGTERM
-            else:
-                left = finish_by - time.monotonic()
-                got = signal.sigtimedwait(_SIGNALS, left) if left > 0 else None
-                stopping = got is None or got.si_signo == signal.SIGTERM
-            if stopping:
+        exited = False
+        while not (exited and not _held(output)):
+            got = signal.sigtimedwait(_SIGNALS, _LOOK_EVERY_S if exited else 3600)
+            if got is not None and got.si_signo == signal.SIGTERM:
                 break
-            try:
-                while (reaped := os.waitpid(-1, os.WNOHANG))[0]:
-                    if reaped[0] == command:
-                        ended, finish_by = reaped[1], time.monotonic() + _FINISH_WITHIN_S
-            except ChildProcessError:
-                break
-        status = status if ended is None else ended
+            exited = exited or _reap_until(command)
+        _kill_with_group(command)
+        os.kill(command, signal.SIGKILL)        # not reaped yet, so the number is still its own
+        status = os.waitpid(command, 0)[1]
         _kill_children()
     finally:
         _end_like(status)
+
+
+def _let_go(watch: tuple[int, ...]) -> list[int]:
+    """Close everything this copy of the worker holds: the output pipes, and the pipe on which
+    Popen waits for the command's exec. Returns new READ ends of the pipes among ``watch``, never
+    read, which hang up when the last writer is gone."""
+    watched = []
+    for fd in watch:
+        try:
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                watched.append(os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_NONBLOCK))
+        except OSError:
+            continue
+    # Listed, not counted up to the limit, which can be a billion.
+    for fd in [int(name) for name in os.listdir("/proc/self/fd")]:
+        if fd not in watched:
+            try:
+                os.close(fd)
+            except OSError:
+                pass            # the listing's own
+    return watched
+
+
+def _held(output: list[int]) -> bool:
+    poll = select.poll()
+    for fd in output:
+        poll.register(fd, 0)
+    return sum(1 for _fd, event in poll.poll(0) if event & select.POLLHUP) < len(output)
+
+
+def _reap_until(command: int) -> bool:
+    """Reap what was orphaned; whether the command has exited (it is left to be reaped last)."""
+    while True:
+        info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if info is None:
+            return False
+        if info.si_pid == command:
+            return True
+        os.waitpid(info.si_pid, 0)
 
 
 def _children(parent: int) -> list[int]:
@@ -138,11 +175,18 @@ def _kill_children() -> None:
         if pid:
             continue
         for child in _children(os.getpid()):
-            try:
-                os.kill(child, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        time.sleep(0.005)
+            _kill_with_group(child)
+        signal.sigtimedwait({signal.SIGCHLD}, 0.005)
+
+
+def _kill_with_group(child: int) -> None:
+    """A whole group at once: one by one, a long chain or a fork bomb outlasts the time for it."""
+    try:
+        group = os.getpgid(child)
+        if group != os.getpgid(os.getpid()):        # a command that has not left ours yet
+            os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _end_like(status: int) -> NoReturn:
@@ -159,21 +203,41 @@ def _end_like(status: int) -> NoReturn:
 
 def stop_supervised(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
     """Stop a command started with :func:`supervised`; what it had printed."""
-    if _can_supervise() and os.getpgid(0) != _group_of(proc):
-        proc.terminate()
-        try:
-            return proc.communicate(timeout=_STOP_WITHIN_S)
-        except subprocess.TimeoutExpired:
-            # The command stopped its supervisor. Its own group is not the supervisor's.
-            for child in _children(proc.pid):
-                try:
-                    if os.getpgid(child) == child:
-                        os.killpg(child, signal.SIGKILL)
-                    else:
-                        os.kill(child, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+    if end_supervised(proc):
+        return _drain(proc, 2.0)
     return kill_and_drain(proc)
+
+
+def end_supervised(proc: subprocess.Popen[bytes]) -> bool:
+    """Have the supervisor end the command and all it started. False if there is none, or it did
+    not answer: then the caller kills the process group."""
+    if not _can_supervise() or os.getpgid(0) == _group_of(proc):
+        return False
+    proc.terminate()
+    try:
+        proc.wait(_STOP_WITHIN_S)
+        return True
+    except subprocess.TimeoutExpired:
+        pass
+    # The command stopped it, or it is overwhelmed. Stopped for certain it reaps nothing, so the
+    # numbers of its children stay theirs.
+    proc.send_signal(signal.SIGSTOP)
+    deadline = time.monotonic() + 0.5
+    while _state(proc.pid) != "T":
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.005)
+    for child in _children(proc.pid):
+        _kill_with_group(child)
+    return False
+
+
+def _state(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rpartition(b")")[2].split()[0].decode()
+    except (OSError, IndexError):
+        return ""
 
 
 def _group_of(proc: subprocess.Popen[bytes]) -> int | None:
@@ -187,6 +251,10 @@ def kill_and_drain(proc: subprocess.Popen[bytes], timeout_s: float = 2.0) -> tup
     """Kill the sandbox's process group and return its output, whole or as far as it was read:
     a survivor that holds the pipes open must not cost what was already printed."""
     kill_sandbox_group(proc)
+    return _drain(proc, timeout_s)
+
+
+def _drain(proc: subprocess.Popen[bytes], timeout_s: float) -> tuple[bytes, bytes]:
     try:
         return proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:

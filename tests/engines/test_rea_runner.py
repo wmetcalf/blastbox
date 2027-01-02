@@ -332,6 +332,16 @@ def test_bounded_run_timeout_kills_group(tmp_path: Path) -> None:
         pytest.fail("grandchild survived")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="a child subreaper is Linux's")
+@pytest.mark.parametrize("script,timed_out", [("echo hi; exit 0", False), ("echo hi; sleep 30", True)])
+def test_bounded_run_ends_a_child_in_its_own_session(tmp_path: Path, script: str, timed_out: bool) -> None:
+    started = time.monotonic()
+    out = bounded_run(["/bin/sh", "-c", "setsid sleep 30 & sleep 0.2; " + script],
+                      env={"PATH": os.environ["PATH"]}, cwd=tmp_path, timeout_s=1, max_stdout=100)
+    assert (out.timed_out, out.stdout) == (timed_out, b"hi\n")
+    assert time.monotonic() - started < 4
+
+
 def test_bounded_run_normal_and_discard(tmp_path: Path) -> None:
     out = bounded_run([sys.executable, "-c", "print('hi')"], env={}, cwd=tmp_path, timeout_s=10, max_stdout=1024)
     assert out.rc == 0 and out.stdout == b"hi\n"
