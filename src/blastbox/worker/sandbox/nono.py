@@ -39,8 +39,9 @@ from typing import Callable
 from blastbox.errors import SandboxError, SandboxUnavailable
 from blastbox.limits import Limits
 from blastbox.worker.sandbox.base import (
-    SandboxRequest, SandboxResult, host_platform, kill_sandbox_group,
+    SandboxRequest, SandboxResult, host_platform,
 )
+from blastbox.worker.sandbox.supervise import stop_supervised, supervised
 
 _MINIMAL_ENV: dict[str, str] = {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -189,7 +190,7 @@ class NonoSandbox:
                 stderr=subprocess.PIPE,
                 close_fds=True,
                 env=nono_env,
-                preexec_fn=_make_apply_rlimits(request.limits),
+                preexec_fn=supervised(_make_apply_rlimits(request.limits)),
                 start_new_session=True,
             )
         except FileNotFoundError as exc:
@@ -200,11 +201,7 @@ class NonoSandbox:
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             killed = True
-            kill_sandbox_group(proc)
-            try:
-                stdout, stderr = proc.communicate(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                stdout, stderr = b"", b""
+            stdout, stderr = stop_supervised(proc)
             exit_code = -int(signal.SIGKILL)
 
         return SandboxResult(

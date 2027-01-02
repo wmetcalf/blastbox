@@ -34,7 +34,8 @@ from typing import Callable
 
 from blastbox.errors import SandboxError
 from blastbox.limits import Limits
-from blastbox.worker.sandbox.base import SandboxRequest, SandboxResult, kill_sandbox_group
+from blastbox.worker.sandbox.base import SandboxRequest, SandboxResult
+from blastbox.worker.sandbox.supervise import stop_supervised, supervised
 
 
 _log = logging.getLogger("blastbox.worker.sandbox.container")
@@ -261,7 +262,7 @@ class ContainerSandbox:
         child_env: dict[str, str] = {**_MINIMAL_ENV, **request.env}
 
         limits = request.limits
-        preexec = _make_apply_rlimits(limits)
+        preexec = supervised(_make_apply_rlimits(limits))
 
         killed = False
         try:
@@ -283,13 +284,7 @@ class ContainerSandbox:
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             killed = True
-            # Kill the entire process group to reap any children.
-            kill_sandbox_group(proc)
-            # Drain any partial output; accept another short timeout.
-            try:
-                stdout, stderr = proc.communicate(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                stdout, stderr = b"", b""
+            stdout, stderr = stop_supervised(proc)
             exit_code = -int(signal.SIGKILL)
 
         return SandboxResult(

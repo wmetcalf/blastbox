@@ -48,7 +48,8 @@ from blastbox.worker.sandbox.apparmor import (
     profile_loaded,
     resolve_profile,
 )
-from blastbox.worker.sandbox.base import SandboxRequest, SandboxResult, kill_sandbox_group
+from blastbox.worker.sandbox.base import SandboxRequest, SandboxResult
+from blastbox.worker.sandbox.supervise import kill_and_drain
 
 
 _log = logging.getLogger("blastbox.worker.sandbox.nsjail")
@@ -417,11 +418,7 @@ class NsjailSandbox(AppArmorProofMixin):
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             killed = True
-            kill_sandbox_group(proc)
-            try:
-                stdout, stderr = proc.communicate(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                stdout, stderr = b"", b""
+            stdout, stderr = kill_and_drain(proc)
             exit_code = -int(signal.SIGKILL)
 
         # nsjail reports a timed-out child with exit code 109 (signal 9 +
