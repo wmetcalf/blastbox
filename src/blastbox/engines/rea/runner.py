@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from blastbox.worker.sandbox.supervise import can_supervise, end_supervised, supervised
+
 MAX_STDOUT = 4 * 1024 * 1024
 MAX_MEMBERS = 256
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
@@ -128,6 +130,16 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _end(proc: subprocess.Popen[bytes]) -> None:
+    """End the command and all it started, in other sessions too. One caller at a time."""
+    if proc.poll() is None and end_supervised(proc):
+        return
+    # Once it is reaped, its number may be another group's. Only without a supervisor can it have
+    # left anybody behind.
+    if proc.poll() is None or not can_supervise():
+        _kill_group(proc)
+
+
 def bounded_run(
     argv: list[str],
     *,
@@ -149,9 +161,11 @@ def bounded_run(
         stdout=subprocess.PIPE if keep else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        preexec_fn=supervised(wait_for_output=False),
     )
     buf = bytearray()
     capped = threading.Event()
+    ending = threading.Lock()
 
     def reader() -> None:
         assert proc.stdout is not None
@@ -163,7 +177,8 @@ def bounded_run(
             if len(chunk) > room:
                 buf.extend(chunk[:room])
                 capped.set()
-                _kill_group(proc)
+                with ending:
+                    _end(proc)
                 return
             buf.extend(chunk)
 
@@ -177,11 +192,13 @@ def bounded_run(
         timed_out = True
     finally:
         # Reap stragglers (JVM children) whatever happened.
-        _kill_group(proc)
+        with ending:
+            _end(proc)
         proc.wait()
         if keep:
             t.join(timeout=5)
-            if proc.stdout is not None:
+            # Closing it would wait for the reader, for as long as a survivor holds the pipe.
+            if proc.stdout is not None and not t.is_alive():
                 proc.stdout.close()
     if capped.is_set():
         return RunOutcome(proc.returncode, bytes(buf), capped=True)
@@ -682,7 +699,8 @@ def watched_run(
     are discarded. A non-zero exit is ``failed`` (the caller decides what a partial tree is worth).
     """
     proc = subprocess.Popen(argv, env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                            preexec_fn=supervised(wait_for_output=False))
     deadline = time.monotonic() + timeout_s
     status: WatchStatus = "failed"
     try:
@@ -702,7 +720,7 @@ def watched_run(
                 status = "timeout"
                 break
     finally:
-        _kill_group(proc)
+        _end(proc)
         proc.wait()
     return status
 

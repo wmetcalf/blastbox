@@ -130,10 +130,14 @@ def validate_worker_output(
     # Step 4: re-seal from disk (do NOT trust worker-reported sha256/bytes)
     # ------------------------------------------------------------------
     # Build DeclaredArtifact list using only id/path/kind — drop sha256/bytes.
-    declared = [
-        DeclaredArtifact(id=a.id, path=a.path, kind=a.kind)
-        for a in parsed.artifacts
-    ]
+    try:
+        declared = [
+            DeclaredArtifact(id=a.id, path=a.path, kind=a.kind)
+            for a in parsed.artifacts
+        ]
+    except ValueError as exc:       # bounds that Artifact lacks; it quotes the worker, as above
+        _log.warning("metadata.json declares an invalid artifact: %s", exc)
+        raise OutputTrustError("metadata.json failed schema validation") from exc
 
     try:
         sealed = seal_envelope(

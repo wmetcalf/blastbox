@@ -41,7 +41,8 @@ def written_out(value: Any, limit: int | None = None, *, nested: bool = True,
     if not isinstance(value, dict):
         items = [written_out(v, _seen=seen) for v in value]
         if any(a is not b for a, b in zip(value, items)):
-            out = type(value)(items)
+            # Not type(value)(items): a named tuple takes its fields one by one.
+            out = items if isinstance(value, list) else tuple(items)
     else:
         fields: dict[Any, Any] = {}
         used: dict[Any, int] = {}
@@ -87,9 +88,12 @@ class _WellFormed(BaseModel):
         # bounds of its own fields, which the longer text would break here.
         # So is a dict inside ``Record.fields``: walking it here as well, at every level, would
         # make a nested payload cost its depth times its size.
-        out = {k: written_out(v, nested=False) if k == "fields" else
-               v if _holds_dict(v) else written_out(v, _max_length(cls, k))
-               for k, v in data.items()}
+        try:
+            out = {k: written_out(v, nested=False) if k == "fields" else
+                   v if _holds_dict(v) else written_out(v, _max_length(cls, k))
+                   for k, v in data.items()}
+        except RecursionError:
+            return data         # a cycle, or lists without end: for pydantic to refuse
         return out if any(out[k] is not v for k, v in data.items()) else data
 
 
